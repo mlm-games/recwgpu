@@ -1,0 +1,601 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
+use naga::ir::{Binding, BuiltIn, Interpolation};
+use wgpu::custom::*;
+
+use crate::interp::*;
+use crate::raster::{ScreenVert, TargetInfo, build_io, extract_io, make_shared, val_to_vec4};
+use crate::texture as tex;
+use crate::types::*;
+
+fn find_interp(module: &naga::Module, ty: naga::Handle<naga::ir::Type>, binding: Option<&Binding>, location: u32) -> Option<Interpolation> {
+    if let Some(Binding::Location { location: l, interpolation, .. }) = binding {
+        if *l == location {
+            return *interpolation;
+        }
+    }
+    if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+        for m in members {
+            if let Some(found) = find_interp(module, m.ty, m.binding.as_ref(), location) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn fragment_interpolation(module: &naga::Module, entry: &naga::ir::EntryPoint, location: u32) -> Option<Interpolation> {
+    for arg in &entry.function.arguments {
+        if let Some(found) = find_interp(module, arg.ty, arg.binding.as_ref(), location) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn compare_fn(cmp: wgpu::CompareFunction, a: f32, b: f32) -> bool {
+    use wgpu::CompareFunction::*;
+    match cmp {
+        Always => true,
+        Never => false,
+        Less => a < b,
+        LessEqual => a <= b,
+        Greater => a > b,
+        GreaterEqual => a >= b,
+        Equal => a == b,
+        NotEqual => a != b,
+    }
+}
+
+fn bary_at(verts: &[ScreenVert; 3], px: f32, py: f32) -> ([f32; 3], f32) {
+    let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[1].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[1].x);
+    if area.abs() < 1e-12 {
+        return ([1.0, 0.0, 0.0], 0.0);
+    }
+    let l0 = ((verts[1].x - px) * (verts[2].y - py) - (verts[1].y - py) * (verts[2].x - px)) / area;
+    let l1 = ((verts[2].x - px) * (verts[0].y - py) - (verts[2].y - py) * (verts[0].x - px)) / area;
+    ([l0, l1, 1.0 - l0 - l1], area)
+}
+
+fn interp_varyings(
+    module: &naga::Module,
+    entry: &naga::ir::EntryPoint,
+    verts: &[ScreenVert; 3],
+    bary: [f32; 3],
+) -> HashMap<u32, Val> {
+    let inv_ws = [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w];
+    let mut out = HashMap::new();
+    for (loc, va) in &verts[0].clip.varyings {
+        let vb = verts[1].clip.varyings.get(loc).unwrap_or(va);
+        let vc = verts[2].clip.varyings.get(loc).unwrap_or(va);
+        let interpolation = fragment_interpolation(module, entry, *loc);
+        let is_flat = matches!(interpolation, Some(Interpolation::Flat))
+            || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
+        out.insert(
+            *loc,
+            if is_flat {
+                va.clone()
+            } else {
+                let perspective = !matches!(interpolation, Some(Interpolation::Linear));
+                crate::raster::interp3(va, vb, vc, bary, inv_ws, perspective)
+            },
+        );
+    }
+    out
+}
+
+fn centre_at(verts: &[ScreenVert; 3], bary: [f32; 3]) -> (f32, f32, f32, f32) {
+    let den = bary[0] * verts[0].inv_w + bary[1] * verts[1].inv_w + bary[2] * verts[2].inv_w;
+    let depth = if den != 0.0 {
+        (bary[0] * verts[0].depth01 * verts[0].inv_w
+            + bary[1] * verts[1].depth01 * verts[1].inv_w
+            + bary[2] * verts[2].depth01 * verts[2].inv_w)
+            / den
+    } else {
+        0.0
+    };
+    (bary[0] * verts[0].x + bary[1] * verts[1].x + bary[2] * verts[2].x,
+     bary[0] * verts[0].y + bary[1] * verts[1].y + bary[2] * verts[2].y,
+     depth,
+     den)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_and_write(
+    state: &Arc<DeviceState>,
+    pass: &RenderPassState,
+    pipeline: &Arc<RenderPipelineBody>,
+    module: &Arc<naga::Module>,
+    bind_groups: &HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
+    immediates: &[u8],
+    verts: [ScreenVert; 3],
+    bary: [f32; 3],
+    centre: ScreenVert,
+    px: u32,
+    py: u32,
+    prim_index: u32,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    scissor: (u32, u32, u32, u32),
+    occlusion_counter: &Arc<AtomicU64>,
+    front_facing: bool,
+) {
+    if px < scissor.0 || py < scissor.1 || px >= scissor.0 + scissor.2 || py >= scissor.1 + scissor.3 {
+        return;
+    }
+    let depth_state = pipeline.depth_stencil.as_ref();
+    let frag_depth_interp = centre.depth01;
+
+    let Some(frag) = &pipeline.fragment else {
+        if let Some(dt) = depth_target {
+            if depth_stencil_test(pipeline, depth_state, dt, px, py, frag_depth_interp, front_facing, pass.stencil_reference, &verts) {
+                occlusion_counter.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            occlusion_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    };
+    let Some(fmodule) = frag.module.module.clone() else {
+        state.note_unsupported(format!("fragment shader failed to parse: {:?}", frag.module.error));
+        return;
+    };
+    let Some((fentry_idx, fentry)) = fmodule
+        .entry_points
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.stage == naga::ShaderStage::Fragment && e.name == frag.entry_point)
+        .map(|(i, e)| (i, e.clone()))
+    else {
+        state.note_unsupported(format!("fragment entry {} not found", frag.entry_point));
+        return;
+    };
+    let fentry = &fentry;
+
+    let area_for_interp = {
+        let a = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
+        a.abs()
+    };
+    let varyings = if area_for_interp < 1e-12 {
+        centre.clip.varyings.clone()
+    } else {
+        interp_varyings(&fmodule, fentry, &verts, bary)
+    };
+
+    let build_args = |pxc: u32, pyc: u32, interp: &HashMap<u32, Val>, depth_at: f32, invw_at: f32, bary_at_p: [f32; 3]| -> Vec<Val> {
+        let resolver = |binding: &Binding| -> Option<Val> {
+            match binding {
+                Binding::BuiltIn(BuiltIn::Position { .. }) => Some(Val::Vec(vec![
+                    Val::F32(pxc as f32 + 0.5),
+                    Val::F32(pyc as f32 + 0.5),
+                    Val::F32(depth_at),
+                    Val::F32(invw_at),
+                ])),
+                Binding::BuiltIn(BuiltIn::FrontFacing) => Some(Val::Bool(front_facing)),
+                Binding::BuiltIn(BuiltIn::PrimitiveIndex) => Some(Val::U32(prim_index)),
+                Binding::BuiltIn(BuiltIn::SampleIndex) => Some(Val::U32(0)),
+                Binding::BuiltIn(BuiltIn::SampleMask) => Some(Val::U32(u32::MAX)),
+                Binding::BuiltIn(BuiltIn::Barycentric { perspective }) => {
+                    let den = bary_at_p[0] * verts[0].inv_w + bary_at_p[1] * verts[1].inv_w + bary_at_p[2] * verts[2].inv_w;
+                    let vals = if *perspective && den != 0.0 {
+                        [
+                            bary_at_p[0] * verts[0].inv_w / den,
+                            bary_at_p[1] * verts[1].inv_w / den,
+                            bary_at_p[2] * verts[2].inv_w / den,
+                        ]
+                    } else {
+                        bary_at_p
+                    };
+                    Some(Val::Vec(vals.iter().map(|v| Val::F32(*v)).collect()))
+                }
+                Binding::BuiltIn(BuiltIn::PointCoord) => Some(Val::Vec(vec![Val::F32(0.5), Val::F32(0.5)])),
+                Binding::BuiltIn(BuiltIn::LocalInvocationId) => Some(Val::Vec(vec![Val::U32(pxc % 2), Val::U32(pyc % 2), Val::U32(0)])),
+                Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => Some(Val::U32((pyc % 2) * 2 + (pxc % 2))),
+                Binding::BuiltIn(BuiltIn::ViewIndex) => Some(Val::U32(0)),
+                Binding::Location { location, .. } => interp.get(location).cloned(),
+                _ => None,
+            }
+        };
+        fentry
+            .function
+            .arguments
+            .iter()
+            .map(|a| build_io(&fmodule, a.ty, a.binding.as_ref(), &resolver))
+            .collect()
+    };
+
+    let shared = make_shared(fmodule.clone(), bind_groups, Some(&*pipeline.layout), &pipeline.constants, immediates);
+    let mut runner = Runner::new(shared.clone());
+    if crate::raster::module_has_derivative(&fmodule) && area_for_interp >= 1e-12 {
+        let (bary_x, _) = bary_at(&verts, px as f32 + 1.5, py as f32 + 0.5);
+        let (bary_y, _) = bary_at(&verts, px as f32 + 0.5, py as f32 + 1.5);
+        let interp_x = interp_varyings(&fmodule, fentry, &verts, bary_x);
+        let interp_y = interp_varyings(&fmodule, fentry, &verts, bary_y);
+        let (_, _, depth_x, invw_x) = centre_at(&verts, bary_x);
+        let (_, _, depth_y, invw_y) = centre_at(&verts, bary_y);
+        let args_x = build_args(px + 1, py, &interp_x, depth_x, invw_x, bary_x);
+        let args_y = build_args(px, py + 1, &interp_y, depth_y, invw_y, bary_y);
+        runner.neighbour = Some(Arc::new(Neighbour::new(
+            shared.clone(),
+            fentry_idx,
+            fentry as *const naga::ir::EntryPoint as usize,
+            args_x,
+            args_y,
+        )));
+    }
+    let args = build_args(px, py, &varyings, centre.depth01, centre.inv_w, bary);
+    let (result, killed) = runner.run_entry_idx(fentry, fentry_idx, args);
+    if killed {
+        return;
+    }
+    let Some(result_val) = result else { return };
+    let outputs = match &fentry.function.result {
+        Some(r) => extract_io(&fmodule, r.ty, r.binding.as_ref(), result_val),
+        None => Vec::new(),
+    };
+    let mut colors: HashMap<u32, [f32; 4]> = HashMap::new();
+    let mut second: HashMap<u32, [f32; 4]> = HashMap::new();
+    let mut frag_depth: Option<f32> = None;
+    for (binding, val) in outputs {
+        match &binding {
+            Binding::Location { location, blend_src, .. } => {
+                let c = val_to_vec4(&val);
+                if *blend_src == Some(1) {
+                    second.insert(*location, c);
+                } else {
+                    colors.insert(*location, c);
+                }
+            }
+            Binding::BuiltIn(BuiltIn::FragDepth) => {
+                frag_depth = Some(val.as_f32());
+            }
+            _ => {}
+        }
+    }
+    let depth_value = frag_depth.unwrap_or(frag_depth_interp);
+    let passed = if let Some(dt) = depth_target {
+        depth_stencil_test(pipeline, depth_state, dt, px, py, depth_value, front_facing, pass.stencil_reference, &verts)
+    } else {
+        true
+    };
+    if !passed {
+        return;
+    }
+    occlusion_counter.fetch_add(1, Ordering::Relaxed);
+    let _ = module;
+    for (i, target) in targets.iter().enumerate() {
+        let Some(target) = target else { continue };
+        let Some(state_opt) = frag.targets.get(i) else { continue };
+        let Some(target_state) = state_opt else { continue };
+        let Some(color) = colors.get(&(i as u32)) else { continue };
+        blend_write(
+            target,
+            target_state,
+            *color,
+            second.get(&(i as u32)).copied(),
+            pass.blend_constant,
+            px,
+            py,
+        );
+    }
+}
+
+fn depth_stencil_test(
+    pipeline: &Arc<RenderPipelineBody>,
+    ds: Option<&wgpu::DepthStencilState>,
+    target: &TargetInfo,
+    px: u32,
+    py: u32,
+    depth: f32,
+    front_facing: bool,
+    stencil_ref_in: u32,
+    verts: &[ScreenVert; 3],
+) -> bool {
+    let Some(ds) = ds else { return true };
+    let tex = &target.tex;
+    let mip = target.mip;
+    let layer = target.layer;
+    // slope bias
+    let biased = {
+        let denom = (verts[1].y - verts[2].y) * (verts[0].x - verts[2].x)
+            + (verts[2].y - verts[0].y) * (verts[1].x - verts[2].x);
+        let (dzdx, dzdy) = if denom.abs() < 1e-12 {
+            (0.0, 0.0)
+        } else {
+            let dzdx = ((verts[1].y - verts[2].y) * (verts[0].depth01 - verts[2].depth01)
+                + (verts[2].y - verts[0].y) * (verts[1].depth01 - verts[2].depth01))
+                / denom;
+            let dzdy = ((verts[2].x - verts[1].x) * (verts[0].depth01 - verts[2].depth01)
+                + (verts[0].x - verts[2].x) * (verts[1].depth01 - verts[2].depth01))
+                / denom;
+            (dzdx, dzdy)
+        };
+        let slope = dzdx.abs().max(dzdy.abs());
+        let r: f32 = match tex.format {
+            wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8 => {
+                f32::from_bits(0x39800000)
+            }
+            _ => 1.0 / 16777216.0,
+        };
+        let mut bias = ds.bias.constant as f32 * r + ds.bias.slope_scale * slope;
+        if ds.bias.clamp > 0.0 {
+            bias = bias.clamp(0.0, ds.bias.clamp);
+        }
+        (depth + bias).clamp(0.0, 1.0)
+    };
+    let _ = pipeline;
+    let face = if front_facing { &ds.stencil.front } else { &ds.stencil.back };
+    let read_mask = ds.stencil.read_mask;
+    let write_mask = ds.stencil.write_mask;
+    let has_stencil = tex::is_stencil(tex.format);
+    let stored_stencil = if has_stencil { tex::stencil_read(tex, mip, px, py, layer) as u32 } else { 0 };
+    let stencil_ref = stencil_ref_in;
+    let stencil_pass = if has_stencil {
+        compare_fn(face.compare, (stored_stencil & read_mask) as f32, (stencil_ref & read_mask) as f32)
+    } else {
+        true
+    };
+    if has_stencil && !stencil_pass {
+        apply_stencil_op(tex, mip, px, py, layer, face.fail_op, stored_stencil, stencil_ref, write_mask);
+        return false;
+    }
+    let stored_depth = tex::depth_read(tex, mip, px, py, layer);
+    let depth_pass = match ds.depth_compare {
+        Some(c) => compare_fn(c, biased, stored_depth),
+        None => true,
+    };
+    if !depth_pass {
+        if has_stencil {
+            apply_stencil_op(tex, mip, px, py, layer, face.depth_fail_op, stored_stencil, stencil_ref, write_mask);
+        }
+        return false;
+    }
+    if has_stencil {
+        apply_stencil_op(tex, mip, px, py, layer, face.pass_op, stored_stencil, stencil_ref, write_mask);
+    }
+    if ds.depth_write_enabled.unwrap_or(false) {
+        tex::depth_write(tex, mip, px, py, layer, biased);
+    }
+    true
+}
+
+fn apply_stencil_op(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, op: wgpu::StencilOperation, stored: u32, reference: u32, write_mask: u32) {
+    use wgpu::StencilOperation::*;
+    let result = match op {
+        Keep => stored,
+        Zero => 0,
+        Replace => reference,
+        IncrementWrap => stored.wrapping_add(1) & 0xff,
+        DecrementWrap => stored.wrapping_sub(1) & 0xff,
+        IncrementClamp => (stored + 1).min(0xff),
+        DecrementClamp => stored.saturating_sub(1),
+        Invert => (!stored) & 0xff,
+    };
+    let combined = (stored & !write_mask) | (result & write_mask);
+    tex::stencil_write(tex, mip, x, y, layer, combined as u8);
+}
+
+fn factor_vec(f: wgpu::BlendFactor, src: [f32; 4], dst: [f32; 4], src1: Option<[f32; 4]>, blend_color: [f32; 4]) -> [f32; 4] {
+    use wgpu::BlendFactor::*;
+    match f {
+        Zero => [0.0; 4],
+        One => [1.0; 4],
+        Src => src,
+        OneMinusSrc => [1.0 - src[0], 1.0 - src[1], 1.0 - src[2], 1.0 - src[3]],
+        SrcAlpha => [src[3]; 4],
+        OneMinusSrcAlpha => [1.0 - src[3]; 4],
+        Dst => dst,
+        OneMinusDst => [1.0 - dst[0], 1.0 - dst[1], 1.0 - dst[2], 1.0 - dst[3]],
+        DstAlpha => [dst[3]; 4],
+        OneMinusDstAlpha => [1.0 - dst[3]; 4],
+        SrcAlphaSaturated => {
+            let v = src[3].min(1.0 - dst[3]);
+            [v, v, v, 1.0]
+        }
+        Constant => blend_color,
+        OneMinusConstant => [1.0 - blend_color[0], 1.0 - blend_color[1], 1.0 - blend_color[2], 1.0 - blend_color[3]],
+        Src1 => src1.unwrap_or(src),
+        OneMinusSrc1 => {
+            let s = src1.unwrap_or(src);
+            [1.0 - s[0], 1.0 - s[1], 1.0 - s[2], 1.0 - s[3]]
+        }
+        Src1Alpha => [src1.unwrap_or(src)[3]; 4],
+        OneMinusSrc1Alpha => [1.0 - src1.unwrap_or(src)[3]; 4],
+    }
+}
+
+fn blend_op(operation: wgpu::BlendOperation, s: f32, d: f32) -> f32 {
+    use wgpu::BlendOperation::*;
+    match operation {
+        Add => s + d,
+        Subtract => s - d,
+        ReverseSubtract => d - s,
+        Min => s.min(d),
+        Max => s.max(d),
+    }
+}
+
+fn blend_write(
+    target: &TargetInfo,
+    target_state: &wgpu::ColorTargetState,
+    color: [f32; 4],
+    src1: Option<[f32; 4]>,
+    blend_constant: wgpu::Color,
+    px: u32,
+    py: u32,
+) {
+    let tex = &target.tex;
+    if tex::is_bc(tex.format) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::SeqCst) {
+            eprintln!("recwgpu: colour writes to BC textures unsupported (Phase 3)");
+        }
+        return;
+    }
+    if tex::is_depth(tex.format) || tex::is_stencil(tex.format) {
+        return;
+    }
+    // Fast u8 paths (non-sRGB unorm only): premultiplied src-over and additive.
+    if matches!(tex.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm)
+        && target_state.write_mask == wgpu::ColorWrites::ALL
+    {
+        if let Some(blend) = &target_state.blend {
+            let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
+                && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            let is_plus = blend.color.src_factor == wgpu::BlendFactor::One
+                && blend.color.dst_factor == wgpu::BlendFactor::One
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::One
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            if is_premult || is_plus {
+                let level = &tex.levels[target.mip as usize];
+                let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
+                let src_bytes = tex::encode_texel_raw(tex.format, color);
+                let mut data = level.data.lock().unwrap();
+                if off + 4 <= data.len() && src_bytes.len() == 4 {
+                    let mut dst_px: [u8; 4] = data[off..off + 4].try_into().unwrap();
+                    if is_premult {
+                        crate::blend::src_over_pixel(&mut dst_px, src_bytes.as_slice().try_into().unwrap());
+                    } else {
+                        for i in 0..4 {
+                            dst_px[i] = dst_px[i].saturating_add(src_bytes[i]);
+                        }
+                    }
+                    data[off..off + 4].copy_from_slice(&dst_px);
+                }
+                return;
+            }
+        }
+    }
+    let level = &tex.levels[target.mip as usize];
+    let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
+    let result: [f32; 4] = {
+        let dst_bytes: Vec<u8> = {
+            let data = level.data.lock().unwrap();
+            let end = (off + texel_bytes(tex.format)).min(data.len());
+            if off >= data.len() { vec![0u8; texel_bytes(tex.format)] } else {
+                let mut v = data[off..end].to_vec();
+                v.resize(texel_bytes(tex.format), 0);
+                v
+            }
+        };
+        let dst = tex::decode_texel_linear(tex.format, &dst_bytes);
+        let mut result = match &target_state.blend {
+            None => color,
+            Some(blend) => {
+                let bc = [blend_constant.r as f32, blend_constant.g as f32, blend_constant.b as f32, blend_constant.a as f32];
+                let cf = factor_vec(blend.color.src_factor, color, dst, src1, bc);
+                let df = factor_vec(blend.color.dst_factor, color, dst, src1, bc);
+                let af = factor_vec(blend.alpha.src_factor, color, dst, src1, bc);
+                let adf = factor_vec(blend.alpha.dst_factor, color, dst, src1, bc);
+                let mut out = [0.0f32; 4];
+                for i in 0..3 {
+                    out[i] = blend_op(blend.color.operation, color[i] * cf[i], dst[i] * df[i]);
+                }
+                out[3] = blend_op(blend.alpha.operation, color[3] * af[3], dst[3] * adf[3]);
+                out
+            }
+        };
+        let mask = target_state.write_mask;
+        if !mask.contains(wgpu::ColorWrites::RED) { result[0] = dst[0]; }
+        if !mask.contains(wgpu::ColorWrites::GREEN) { result[1] = dst[1]; }
+        if !mask.contains(wgpu::ColorWrites::BLUE) { result[2] = dst[2]; }
+        if !mask.contains(wgpu::ColorWrites::ALPHA) { result[3] = dst[3]; }
+        result
+    };
+    let bytes = tex::encode_texel_linear(tex.format, result);
+    let mut data = level.data.lock().unwrap();
+    let end = (off + bytes.len()).min(data.len());
+    if off < data.len() && end > off {
+        data[off..end].copy_from_slice(&bytes[..end - off]);
+    }
+}
+
+pub fn present_surface(state: &Arc<DeviceState>, detail: &SurfaceOutputDetailBody, damage: &[wgpu::Rect<u32>]) {
+    if detail.surface.discarded.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let Some(texture) = &detail.texture else { return };
+    let Some(cfg) = detail.surface.config.lock().unwrap().clone() else { return };
+    let (w, h, _) = texture.level_dims(0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let display = detail.surface.display.unwrap_or(crate::types::WrapDisplay(None));
+    let ctx = match softbuffer::Context::new(display) {
+        Ok(c) => c,
+        Err(e) => {
+            state.note_unsupported(format!("softbuffer context failed: {e:?}"));
+            return;
+        }
+    };
+    let window = detail.surface.window;
+    let mut surface = match softbuffer::Surface::new(&ctx, window) {
+        Ok(s) => s,
+        Err(e) => {
+            state.note_unsupported(format!("softbuffer surface failed: {e:?}"));
+            return;
+        }
+    };
+    let surface = &mut surface;
+    if surface.resize(std::num::NonZeroU32::new(w).unwrap(), std::num::NonZeroU32::new(h).unwrap()).is_err() {
+        return;
+    }
+    let pixels_to_copy = {
+        let level = &texture.levels[0];
+        let data = level.data.lock().unwrap();
+        let rb = row_bytes(texture.format, w);
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y as usize) * rb + (x as usize) * texel_bytes(texture.format);
+                let texel: [f32; 4] = if tex::is_bc(texture.format) {
+                    [0.0, 0.0, 0.0, 1.0]
+                } else if off + texel_bytes(texture.format) <= data.len() {
+                    tex::decode_texel_linear(texture.format, &data[off..off + texel_bytes(texture.format)])
+                } else {
+                    [0.0; 4]
+                };
+                let r = (tex::linear_to_srgb(texel[0]).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let g = (tex::linear_to_srgb(texel[1]).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let b = (tex::linear_to_srgb(texel[2]).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let a = (texel[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+                out.push((a << 24) | (r << 16) | (g << 8) | b);
+            }
+        }
+        out
+    };
+    let _ = cfg;
+    if let Ok(mut buffer) = surface.buffer_mut() {
+        buffer.copy_from_slice(&pixels_to_copy);
+        if damage.is_empty() {
+            let _ = buffer.present();
+        } else {
+            let rects: Vec<softbuffer::Rect> = damage
+                .iter()
+                .filter_map(|r| {
+                    Some(softbuffer::Rect {
+                        x: r.x,
+                        y: r.y,
+                        width: std::num::NonZeroU32::new(r.w)?,
+                        height: std::num::NonZeroU32::new(r.h)?,
+                    })
+                })
+                .collect();
+            if rects.is_empty() {
+                let _ = buffer.present();
+            } else {
+                let _ = buffer.present_with_damage(&rects);
+            }
+        }
+    }
+}
+

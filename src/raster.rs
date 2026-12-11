@@ -1,0 +1,1481 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use naga::ir::{Binding, BuiltIn};
+use naga::{Arena, Module};
+use naga::Handle;
+use wgpu::custom::*;
+
+use crate::interp::*;
+use crate::texture as tex;
+use crate::types::*;
+
+pub use crate::texture::texture_format_features;
+
+fn buffer_snapshot(buf: &BufferInner, offset: u64, size: u64) -> Vec<u8> {
+    let data = buf.data.lock().unwrap();
+    let start = offset as usize;
+    let end = (start + size as usize).min(data.len());
+    let mut out = vec![0u8; size as usize];
+    if end > start {
+        out[..end - start].copy_from_slice(&data[start..end]);
+    }
+    out
+}
+
+fn buffer_write(buf: &BufferInner, offset: u64, data: &[u8]) {
+    let mut guard = buf.data.lock().unwrap();
+    let start = offset as usize;
+    let end = (start + data.len()).min(guard.len());
+    if end > start {
+        guard[start..end].copy_from_slice(&data[..end - start]);
+    }
+}
+
+fn plane_texel_bytes(format: wgpu::TextureFormat, aspect: wgpu::TextureAspect) -> usize {
+    match aspect {
+        wgpu::TextureAspect::DepthOnly => 4,
+        wgpu::TextureAspect::StencilOnly => 1,
+        _ => texel_bytes(format),
+    }
+}
+
+fn plane_row_bytes(format: wgpu::TextureFormat, width: u32, aspect: wgpu::TextureAspect) -> usize {
+    match aspect {
+        wgpu::TextureAspect::DepthOnly => width as usize * 4,
+        wgpu::TextureAspect::StencilOnly => width as usize,
+        _ => row_bytes(format, width),
+    }
+}
+
+fn plane_layer_stride(tex: &TextureInner, mip: u32, aspect: wgpu::TextureAspect) -> usize {
+    let level = &tex.levels[mip as usize];
+    let (bw, bh) = format_block_dims(tex.format);
+    let block_rows = if aspect == wgpu::TextureAspect::All {
+        level.height.div_ceil(bh)
+    } else {
+        level.height
+    };
+    let _ = bw;
+    plane_row_bytes(tex.format, level.width, aspect) * block_rows as usize
+}
+
+pub fn write_texture_data(
+    tex: &TextureInner,
+    mip: u32,
+    origin: wgpu::Origin3d,
+    aspect: wgpu::TextureAspect,
+    data: &[u8],
+    layout: &TexelCopyBufferLayoutOwned,
+    size: wgpu::Extent3d,
+) {
+    write_texture_data_correct(tex, mip, origin, aspect, data, layout, size);
+}
+
+fn write_texture_data_correct(
+    tex: &TextureInner,
+    mip: u32,
+    origin: wgpu::Origin3d,
+    aspect: wgpu::TextureAspect,
+    data: &[u8],
+    layout: &TexelCopyBufferLayoutOwned,
+    size: wgpu::Extent3d,
+) {
+    let level = &tex.levels[mip as usize];
+    let (bw, bh) = format_block_dims(tex.format);
+    let block_cols = size.width.div_ceil(bw);
+    let block_rows = size.height.div_ceil(bh);
+    let src_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * plane_texel_bytes(tex.format, aspect) as u32) as u32) as usize;
+    let src_rows_per_image = layout.rows_per_image.unwrap_or(block_rows) as usize;
+    let dst_row_bytes = plane_row_bytes(tex.format, level.width, aspect);
+    let dst_layer_stride = plane_layer_stride(tex, mip, aspect);
+    let block_bytes = plane_texel_bytes(tex.format, aspect);
+    let mut guard = level.data.lock().unwrap();
+    for layer in 0..size.depth_or_array_layers.max(1) {
+        let dst_layer = origin.z + layer;
+        for row in 0..block_rows {
+            let src_off = layout.offset as usize
+                + (layer as usize * src_rows_per_image + row as usize) * src_row_bytes;
+            let dst_off = dst_layer as usize * dst_layer_stride
+                + ((origin.y / bh) + row) as usize * dst_row_bytes
+                + (origin.x / bw) as usize * block_bytes;
+            let copy_len = (block_cols as usize) * block_bytes;
+            if src_off + copy_len <= data.len() && dst_off + copy_len <= guard.len() {
+                guard[dst_off..dst_off + copy_len].copy_from_slice(&data[src_off..src_off + copy_len]);
+            }
+        }
+    }
+}
+
+fn copy_buffer_to_texture(
+    src: &BufferInner,
+    layout: &TexelCopyBufferLayoutOwned,
+    dst: &TextureInner,
+    mip: u32,
+    origin: wgpu::Origin3d,
+    aspect: wgpu::TextureAspect,
+    size: wgpu::Extent3d,
+) {
+    let needed = texture_copy_bytes_needed(dst.format, layout, size, aspect);
+    let data = buffer_snapshot(src, layout.offset, (needed as u64).saturating_sub(layout.offset) + 64);
+    write_texture_data_correct(dst, mip, origin, aspect, &data, &TexelCopyBufferLayoutOwned { offset: 0, ..layout.clone() }, size);
+}
+
+fn texture_copy_bytes_needed(
+    format: wgpu::TextureFormat,
+    layout: &TexelCopyBufferLayoutOwned,
+    size: wgpu::Extent3d,
+    aspect: wgpu::TextureAspect,
+) -> usize {
+    let (bw, bh) = format_block_dims(format);
+    let block_cols = size.width.div_ceil(bw) as usize;
+    let block_rows = size.height.div_ceil(bh) as usize;
+    let src_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * plane_texel_bytes(format, aspect)) as u32) as usize;
+    let rows_per_image = layout.rows_per_image.unwrap_or(block_rows as u32) as usize;
+    layout.offset as usize
+        + (size.depth_or_array_layers.max(1) as usize).saturating_sub(1) * rows_per_image * src_row_bytes
+        + (block_rows - 1) * src_row_bytes
+        + block_cols * plane_texel_bytes(format, aspect)
+}
+
+fn copy_texture_to_buffer(
+    src: &TextureInner,
+    mip: u32,
+    origin: wgpu::Origin3d,
+    aspect: wgpu::TextureAspect,
+    dst: &BufferInner,
+    layout: &TexelCopyBufferLayoutOwned,
+    size: wgpu::Extent3d,
+) {
+    let (bw, bh) = format_block_dims(src.format);
+    let level = &src.levels[mip as usize];
+    let block_cols = size.width.div_ceil(bw);
+    let block_rows = size.height.div_ceil(bh);
+    let dst_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * plane_texel_bytes(src.format, aspect) as u32) as u32) as usize;
+    let dst_rows_per_image = layout.rows_per_image.unwrap_or(block_rows) as usize;
+    let src_row = plane_row_bytes(src.format, level.width, aspect);
+    let layer_stride = plane_layer_stride(src, mip, aspect);
+    let block_bytes = plane_texel_bytes(src.format, aspect);
+    let mut out = vec![0u8; texture_copy_bytes_needed(src.format, layout, size, aspect)];
+    let data = level.data.lock().unwrap();
+    for layer in 0..size.depth_or_array_layers.max(1) {
+        let src_layer = origin.z + layer;
+        for row in 0..block_rows {
+            let src_off = src_layer as usize * layer_stride
+                + ((origin.y / bh) + row) as usize * src_row
+                + (origin.x / bw) as usize * block_bytes;
+            let dst_off = layout.offset as usize
+                + (layer as usize * dst_rows_per_image + row as usize) * dst_row_bytes;
+            let copy_len = (block_cols as usize) * block_bytes;
+            if src_off + copy_len <= data.len() && dst_off + copy_len <= out.len() {
+                out[dst_off..dst_off + copy_len].copy_from_slice(&data[src_off..src_off + copy_len]);
+            }
+        }
+    }
+    drop(data);
+    buffer_write(dst, 0, &out);
+}
+
+fn copy_texture_to_texture(
+    src: &TextureInner,
+    src_mip: u32,
+    src_origin: wgpu::Origin3d,
+    src_aspect: wgpu::TextureAspect,
+    dst: &TextureInner,
+    dst_mip: u32,
+    dst_origin: wgpu::Origin3d,
+    dst_aspect: wgpu::TextureAspect,
+    size: wgpu::Extent3d,
+) {
+    let format = src.format;
+    let (bw, bh) = format_block_dims(format);
+    let block_cols = size.width.div_ceil(bw);
+    let block_rows = size.height.div_ceil(bh);
+    let src_level = &src.levels[src_mip as usize];
+    let dst_level = &dst.levels[dst_mip as usize];
+    let src_row = plane_row_bytes(format, src_level.width, src_aspect);
+    let dst_row = plane_row_bytes(format, dst_level.width, dst_aspect);
+    let src_stride = plane_layer_stride(src, src_mip, src_aspect);
+    let dst_stride = plane_layer_stride(dst, dst_mip, dst_aspect);
+    let block_bytes = plane_texel_bytes(format, src_aspect);
+    let src_data = src_level.data.lock().unwrap().clone();
+    let mut dst_data = dst_level.data.lock().unwrap();
+    for layer in 0..size.depth_or_array_layers.max(1) {
+        for row in 0..block_rows {
+            let src_off = (src_origin.z + layer) as usize * src_stride
+                + ((src_origin.y / bh) + row) as usize * src_row
+                + (src_origin.x / bw) as usize * block_bytes;
+            let dst_off = (dst_origin.z + layer) as usize * dst_stride
+                + ((dst_origin.y / bh) + row) as usize * dst_row
+                + (dst_origin.x / bw) as usize * block_bytes;
+            let copy_len = (block_cols as usize) * block_bytes;
+            if src_off + copy_len <= src_data.len() && dst_off + copy_len <= dst_data.len() {
+                dst_data[dst_off..dst_off + copy_len].copy_from_slice(&src_data[src_off..src_off + copy_len]);
+            }
+        }
+    }
+}
+
+fn clear_texture_region(tex: &TextureInner, range: &wgpu::ImageSubresourceRange) {
+    let mip_count = range.mip_level_count.unwrap_or(tex.mip_level_count.saturating_sub(range.base_mip_level).max(1));
+    let layer_count = range.array_layer_count.unwrap_or_else(|| {
+        let total = match tex.dimension {
+            wgpu::TextureDimension::D3 => tex.size.depth_or_array_layers,
+            _ => tex.size.depth_or_array_layers,
+        };
+        total.saturating_sub(range.base_array_layer).max(1)
+    });
+    for mip in range.base_mip_level..range.base_mip_level + mip_count {
+        for aspect in [range.aspect] {
+            let level = &tex.levels[mip as usize];
+            let stride = plane_layer_stride(tex, mip, aspect);
+            let mut data = level.data.lock().unwrap();
+            for layer in range.base_array_layer..range.base_array_layer + layer_count {
+                let start = layer as usize * stride;
+                let end = (start + stride).min(data.len());
+                if start < data.len() {
+                    // depth/stencil clear values are handled by render pass loads; encoder clear is zero fill
+                    for b in &mut data[start..end] {
+                        *b = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn execute_commands(state: &Arc<DeviceState>, cmds: Vec<Command>) {
+    for cmd in cmds {
+        match cmd {
+            Command::CopyBufferToBuffer { src, src_offset, dst, dst_offset, size } => {
+                let data = buffer_snapshot(&src, src_offset, size);
+                buffer_write(&dst, dst_offset, &data);
+            }
+            Command::CopyBufferToTexture { src, layout, dst, dst_mip, dst_origin, aspect, size } => {
+                copy_buffer_to_texture(&src, &layout, &dst, dst_mip, dst_origin, aspect, size);
+            }
+            Command::CopyTextureToBuffer { src, src_mip, src_origin, aspect, dst, layout, size } => {
+                copy_texture_to_buffer(&src, src_mip, src_origin, aspect, &dst, &layout, size);
+            }
+            Command::CopyTextureToTexture { src, src_mip, src_origin, src_aspect, dst, dst_mip, dst_origin, dst_aspect, size } => {
+                copy_texture_to_texture(&src, src_mip, src_origin, src_aspect, &dst, dst_mip, dst_origin, dst_aspect, size);
+            }
+            Command::ClearTexture { tex, range } => clear_texture_region(&tex, &range),
+            Command::ClearBuffer { buf, offset, size } => {
+                let n = size.unwrap_or_else(|| buf.size.saturating_sub(offset));
+                let zeros = vec![0u8; n as usize];
+                buffer_write(&buf, offset, &zeros);
+            }
+            Command::ResolveQuerySet { query_set, destination, destination_offset } => {
+                let data = query_set.data.lock().unwrap();
+                let mut bytes = Vec::with_capacity(data.len() * 8);
+                for v in data.iter() {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                buffer_write(&destination, destination_offset, &bytes);
+            }
+            Command::ComputePass(pass) => execute_compute_pass(state, *pass),
+            Command::RenderPass(pass) => execute_render_pass(state, *pass),
+        }
+    }
+}
+
+fn find_entry<'m>(module: &'m Module, stage: naga::ShaderStage, name: &str) -> Option<(usize, &'m naga::ir::EntryPoint)> {
+    module
+        .entry_points
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.stage == stage && e.name == name)
+}
+
+pub(crate) fn build_io(
+    module: &Module,
+    ty: Handle<naga::ir::Type>,
+    binding: Option<&Binding>,
+    resolver: &dyn Fn(&Binding) -> Option<Val>,
+) -> Val {
+    if let Some(b) = binding {
+        if let Some(v) = resolver(b) {
+            return v;
+        }
+        return zero_val(module, ty);
+    }
+    match &module.types[ty].inner {
+        naga::ir::TypeInner::Struct { members, .. } => Val::Struct(
+            members
+                .iter()
+                .map(|m| build_io(module, m.ty, m.binding.as_ref(), resolver))
+                .collect(),
+        ),
+        _ => panic!("recwgpu: IO value without binding for non-struct type"),
+    }
+}
+
+pub(crate) fn extract_io(
+    module: &Module,
+    ty: Handle<naga::ir::Type>,
+    binding: Option<&Binding>,
+    val: Val,
+) -> Vec<(Binding, Val)> {
+    if let Some(b) = binding {
+        return vec![(b.clone(), val)];
+    }
+    match &module.types[ty].inner {
+        naga::ir::TypeInner::Struct { members, .. } => {
+            let fields = match &val {
+                Val::Struct(f) => f.clone(),
+                _ => vec![val],
+            };
+            members
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.binding.as_ref().map(|b| (b.clone(), fields.get(i).cloned().unwrap_or(Val::U32(0)))))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn make_shared(
+    module: Arc<Module>,
+    pass_groups: &HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
+    layout: Option<&PipelineLayoutBody>,
+    overrides: &HashMap<String, f64>,
+    immediates: &[u8],
+) -> Arc<ExecShared> {
+    Arc::new(ExecShared {
+        module,
+        bindings: Bindings::from_pass(pass_groups, layout),
+        overrides: overrides.clone(),
+        immediates: Arc::new(Mutex::new(immediates.to_vec())),
+    })
+}
+
+fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
+    let Some(pipeline) = pass.pipeline.clone() else {
+        state.note_unsupported("compute pass without pipeline");
+        return;
+    };
+    let Some(module) = pipeline.module.module.clone() else {
+        state.note_unsupported(format!("compute shader failed to parse: {:?}", pipeline.module.error));
+        return;
+    };
+    let Some((entry_idx, entry)) = find_entry(&module, naga::ShaderStage::Compute, &pipeline.entry_point) else {
+        state.note_unsupported(format!("compute entry point {} not found", pipeline.entry_point));
+        return;
+    };
+    let shared = make_shared(module.clone(), &pass.bind_groups, Some(&pipeline.layout), &pipeline.constants, &pass.immediates);
+    let mut workgroup_size = entry.workgroup_size;
+    if let Some(overrides) = &entry.workgroup_size_overrides {
+        let runner = Runner::new(shared.clone());
+        for i in 0..3 {
+            if let Some(h) = overrides[i] {
+                let v = runner.eval(None, &module.global_expressions, h);
+                workgroup_size[i] = v.as_u64() as u32;
+            }
+        }
+    }
+    if module_has_barrier(entry) {
+        state.note_unsupported("compute workgroup barriers execute sequentially (workgroup-shared reductions may be incorrect)");
+    }
+    let mut dispatch_list: Vec<[u32; 3]> = Vec::new();
+    for d in &pass.dispatches {
+        match d {
+            DispatchRec::Workgroups { x, y, z } => dispatch_list.push([*x, *y, *z]),
+            DispatchRec::Indirect { buffer, offset } => {
+                let data = buffer_snapshot(buffer, *offset, 12);
+                let gx = u32::from_le_bytes(data[0..4].try_into().unwrap_or([0; 4]));
+                let gy = u32::from_le_bytes(data[4..8].try_into().unwrap_or([0; 4]));
+                let gz = u32::from_le_bytes(data[8..12].try_into().unwrap_or([0; 4]));
+                dispatch_list.push([gx, gy, gz]);
+            }
+        }
+    }
+    for [dx, dy, dz] in dispatch_list {
+        for wz in 0..dz.max(1) {
+            for wy in 0..dy.max(1) {
+                for wx in 0..dx.max(1) {
+                    let wg_map = Runner::fresh_workgroup();
+                    for lz in 0..workgroup_size[2].max(1) {
+                        for ly in 0..workgroup_size[1].max(1) {
+                            for lx in 0..workgroup_size[0].max(1) {
+                                let local_id = [lx, ly, lz];
+                                let global_id = [
+                                    wx * workgroup_size[0] + lx,
+                                    wy * workgroup_size[1] + ly,
+                                    wz * workgroup_size[2] + lz,
+                                ];
+                                let local_idx = (lz * workgroup_size[0] * workgroup_size[1] + ly * workgroup_size[0] + lx) as u32;
+                                let resolver = |binding: &Binding| -> Option<Val> {
+                                    match binding {
+                                        Binding::BuiltIn(BuiltIn::GlobalInvocationId) => Some(Val::Vec(global_id.iter().map(|v| Val::U32(*v)).collect())),
+                                        Binding::BuiltIn(BuiltIn::LocalInvocationId) => Some(Val::Vec(local_id.iter().map(|v| Val::U32(*v)).collect())),
+                                        Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => Some(Val::U32(local_idx)),
+                                        Binding::BuiltIn(BuiltIn::WorkGroupId) => Some(Val::Vec([wx, wy, wz].iter().map(|v| Val::U32(*v)).collect())),
+                                        Binding::BuiltIn(BuiltIn::NumWorkGroups) => Some(Val::Vec([dx, dy, dz].iter().map(|v| Val::U32(*v)).collect())),
+                                        Binding::BuiltIn(BuiltIn::WorkGroupSize) => Some(Val::Vec(workgroup_size.iter().map(|v| Val::U32(*v)).collect())),
+                                        _ => None,
+                                    }
+                                };
+                                let args: Vec<Val> = entry
+                                    .function
+                                    .arguments
+                                    .iter()
+                                    .map(|a| build_io(&module, a.ty, a.binding.as_ref(), &resolver))
+                                    .collect();
+                                let runner = Runner::with_workgroup(shared.clone(), wg_map.clone());
+                                let _ = runner.run_entry_idx(entry, entry_idx, args);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn module_has_barrier(entry: &naga::ir::EntryPoint) -> bool {
+    fn block_has(block: &naga::ir::Block) -> bool {
+        block.iter().any(|s| match s {
+            naga::ir::Statement::ControlBarrier(_) | naga::ir::Statement::MemoryBarrier(_) => true,
+            naga::ir::Statement::Block(b) => block_has(b),
+            naga::ir::Statement::If { accept, reject, .. } => block_has(accept) || block_has(reject),
+            naga::ir::Statement::Loop { body, continuing, .. } => block_has(body) || block_has(continuing),
+            naga::ir::Statement::Switch { cases, .. } => cases.iter().any(|c| block_has(&c.body)),
+            _ => false,
+        })
+    }
+    block_has(&entry.function.body)
+}
+
+pub(crate) fn module_has_derivative(module: &Module) -> bool {
+    let mut found = false;
+    let mut scan = |arena: &Arena<naga::ir::Expression>| {
+        for (_, e) in arena.iter() {
+            match e {
+                naga::ir::Expression::Derivative { .. } => found = true,
+                naga::ir::Expression::ImageSample { level, .. } => {
+                    if matches!(level, naga::ir::SampleLevel::Auto | naga::ir::SampleLevel::Bias(_) | naga::ir::SampleLevel::Gradient { .. }) {
+                        found = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    scan(&module.global_expressions);
+    for (_, f) in module.functions.iter() {
+        scan(&f.expressions);
+    }
+    for e in &module.entry_points {
+        scan(&e.function.expressions);
+    }
+    found
+}
+
+#[derive(Clone)]
+pub(crate) struct ClipVert {
+    pub(crate) pos: [f32; 4],
+    pub(crate) varyings: HashMap<u32, Val>,
+}
+
+fn lerp_val(a: &Val, b: &Val, t: f32) -> Val {
+    lerp_rec(a, b, t)
+}
+
+fn lerp_rec(a: &Val, b: &Val, t: f32) -> Val {
+    match (a, b) {
+        (Val::F32(x), Val::F32(y)) => Val::F32(x + (y - x) * t),
+        (Val::F64(x), Val::F64(y)) => Val::F64(*x + (*y - *x) * t as f64),
+        (Val::Vec(x), Val::Vec(y)) => Val::Vec(x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect()),
+        (Val::Mat { cols, rows, elems: x }, Val::Mat { elems: y, .. }) => Val::Mat {
+            cols: *cols,
+            rows: *rows,
+            elems: x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect(),
+        },
+        (Val::Arr(x), Val::Arr(y)) => Val::Arr(x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect()),
+        (Val::Struct(x), Val::Struct(y)) => Val::Struct(x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect()),
+        _ => a.clone(),
+    }
+}
+
+pub(crate) fn interp3(a: &Val, b: &Val, c: &Val, bary: [f32; 3], inv_w: [f32; 3], perspective: bool) -> Val {
+    match (a, b, c) {
+        (Val::F32(x), Val::F32(y), Val::F32(z)) => {
+            if perspective {
+                let den = bary[0] * inv_w[0] + bary[1] * inv_w[1] + bary[2] * inv_w[2];
+                let num = bary[0] * x * inv_w[0] + bary[1] * y * inv_w[1] + bary[2] * z * inv_w[2];
+                Val::F32(if den != 0.0 { num / den } else { 0.0 })
+            } else {
+                Val::F32(bary[0] * x + bary[1] * y + bary[2] * z)
+            }
+        }
+        (Val::F64(x), Val::F64(y), Val::F64(z)) => {
+            match interp3(&Val::F32(*x as f32), &Val::F32(*y as f32), &Val::F32(*z as f32), bary, inv_w, perspective) {
+                Val::F32(v) => Val::F64(v as f64),
+                other => other,
+            }
+        }
+        (Val::Vec(x), Val::Vec(y), Val::Vec(z)) => Val::Vec(
+            x.iter()
+                .zip(y.iter())
+                .zip(z.iter())
+                .map(|((p, q), r)| interp3(p, q, r, bary, inv_w, perspective))
+                .collect(),
+        ),
+        (Val::Mat { cols, rows, elems: x }, Val::Mat { elems: y, .. }, Val::Mat { elems: z, .. }) => Val::Mat {
+            cols: *cols,
+            rows: *rows,
+            elems: x
+                .iter()
+                .zip(y.iter())
+                .zip(z.iter())
+                .map(|((p, q), r)| interp3(p, q, r, bary, inv_w, perspective))
+                .collect(),
+        },
+        (Val::Arr(x), Val::Arr(y), Val::Arr(z)) => Val::Arr(
+            x.iter()
+                .zip(y.iter())
+                .zip(z.iter())
+                .map(|((p, q), r)| interp3(p, q, r, bary, inv_w, perspective))
+                .collect(),
+        ),
+        (Val::Struct(x), Val::Struct(y), Val::Struct(z)) => Val::Struct(
+            x.iter()
+                .zip(y.iter())
+                .zip(z.iter())
+                .map(|((p, q), r)| interp3(p, q, r, bary, inv_w, perspective))
+                .collect(),
+        ),
+        _ => a.clone(),
+    }
+}
+
+fn plane_dist(v: &ClipVert, plane: usize) -> f32 {
+    let [x, y, z, w] = v.pos;
+    match plane {
+        0 => x + w,
+        1 => w - x,
+        2 => y + w,
+        3 => w - y,
+        4 => z + w,
+        _ => w - z,
+    }
+}
+
+fn clip_polygon(poly: Vec<ClipVert>, unclipped_depth: bool, lerp_fn: &dyn Fn(&ClipVert, &ClipVert, f32) -> ClipVert) -> Vec<ClipVert> {
+    let mut current = poly;
+    let last_plane = if unclipped_depth { 4 } else { 6 };
+    for plane in 0..last_plane {
+        if current.is_empty() {
+            break;
+        }
+        let mut out: Vec<ClipVert> = Vec::new();
+        let n = current.len();
+        for i in 0..n {
+            let cur = &current[i];
+            let prev = &current[(i + n - 1) % n];
+            let d_cur = plane_dist(cur, plane);
+            let d_prev = plane_dist(prev, plane);
+            let cur_in = d_cur >= 0.0;
+            let prev_in = d_prev >= 0.0;
+            if cur_in != prev_in {
+                let t = d_prev / (d_prev - d_cur);
+                out.push(lerp_fn(prev, cur, t));
+            }
+            if cur_in {
+                out.push(cur.clone());
+            }
+        }
+        current = out;
+    }
+    current
+}
+
+fn lerp_clip(a: &ClipVert, b: &ClipVert, t: f32) -> ClipVert {
+    ClipVert {
+        pos: [
+            a.pos[0] + (b.pos[0] - a.pos[0]) * t,
+            a.pos[1] + (b.pos[1] - a.pos[1]) * t,
+            a.pos[2] + (b.pos[2] - a.pos[2]) * t,
+            a.pos[3] + (b.pos[3] - a.pos[3]) * t,
+        ],
+        varyings: a
+            .varyings
+            .iter()
+            .map(|(k, v)| (*k, lerp_val(v, b.varyings.get(k).unwrap_or(v), t)))
+            .collect(),
+    }
+}
+
+fn decode_vertex_attr(format: wgpu::VertexFormat, bytes: &[u8]) -> Val {
+    use wgpu::VertexFormat::*;
+    let f32v = |off: usize| {
+        if off + 4 <= bytes.len() {
+            f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        } else {
+            0.0
+        }
+    };
+    let u32v = |off: usize| {
+        if off + 4 <= bytes.len() {
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        } else {
+            0
+        }
+    };
+    let i32v = |off: usize| u32v(off) as i32;
+    match format {
+        Float32 => Val::F32(f32v(0)),
+        Float32x2 => Val::Vec(vec![Val::F32(f32v(0)), Val::F32(f32v(4))]),
+        Float32x3 => Val::Vec(vec![Val::F32(f32v(0)), Val::F32(f32v(4)), Val::F32(f32v(8))]),
+        Float32x4 => Val::Vec(vec![Val::F32(f32v(0)), Val::F32(f32v(4)), Val::F32(f32v(8)), Val::F32(f32v(12))]),
+        Sint8x2 => Val::Vec((0..2).map(|i| Val::I32(bytes.get(i).copied().unwrap_or(0) as i8 as i32)).collect()),
+        Sint8x4 => Val::Vec((0..4).map(|i| Val::I32(bytes.get(i).copied().unwrap_or(0) as i8 as i32)).collect()),
+        Sint16x2 => Val::Vec((0..2).map(|i| Val::I32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as i32)).collect()),
+        Sint16x4 => Val::Vec((0..4).map(|i| Val::I32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as i32)).collect()),
+        Sint32 => Val::I32(i32v(0)),
+        Sint32x2 => Val::Vec(vec![Val::I32(i32v(0)), Val::I32(i32v(4))]),
+        Sint32x3 => Val::Vec(vec![Val::I32(i32v(0)), Val::I32(i32v(4)), Val::I32(i32v(8))]),
+        Sint32x4 => Val::Vec(vec![Val::I32(i32v(0)), Val::I32(i32v(4)), Val::I32(i32v(8)), Val::I32(i32v(12))]),
+        Uint8x2 => Val::Vec((0..2).map(|i| Val::U32(bytes.get(i).copied().unwrap_or(0) as u32)).collect()),
+        Uint8x4 => Val::Vec((0..4).map(|i| Val::U32(bytes.get(i).copied().unwrap_or(0) as u32)).collect()),
+        Uint16x2 => Val::Vec((0..2).map(|i| Val::U32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as u32)).collect()),
+        Uint16x4 => Val::Vec((0..4).map(|i| Val::U32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as u32)).collect()),
+        Uint32 => Val::U32(u32v(0)),
+        Uint32x2 => Val::Vec(vec![Val::U32(u32v(0)), Val::U32(u32v(4))]),
+        Uint32x3 => Val::Vec(vec![Val::U32(u32v(0)), Val::U32(u32v(4)), Val::U32(u32v(8))]),
+        Uint32x4 => Val::Vec(vec![Val::U32(u32v(0)), Val::U32(u32v(4)), Val::U32(u32v(8)), Val::U32(u32v(12))]),
+        Unorm8x2 => Val::Vec((0..2).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as f32 / 255.0)).collect()),
+        Unorm8x4 => Val::Vec((0..4).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as f32 / 255.0)).collect()),
+        Unorm16x2 => Val::Vec((0..2).map(|i| Val::F32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 65535.0)).collect()),
+        Unorm16x4 => Val::Vec((0..4).map(|i| Val::F32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 65535.0)).collect()),
+        Snorm8x2 => Val::Vec((0..2).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as i8 as f32 / 127.0)).collect()),
+        Snorm8x4 => Val::Vec((0..4).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as i8 as f32 / 127.0)).collect()),
+        Snorm16x2 => Val::Vec((0..2).map(|i| Val::F32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 32767.0)).collect()),
+        Snorm16x4 => Val::Vec((0..4).map(|i| Val::F32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 32767.0)).collect()),
+        Float16x2 => Val::Vec((0..2).map(|i| Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)])))).collect()),
+        Float16x4 => Val::Vec((0..4).map(|i| Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)])))).collect()),
+        _ => panic!("recwgpu: unsupported vertex format {format:?}"),
+    }
+}
+
+fn read_u32(buf: &BufferInner, offset: u64) -> u32 {
+    let data = buffer_snapshot(buf, offset, 4);
+    u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4]))
+}
+
+fn expand_draws(pass: &RenderPassState) -> Vec<(DrawSnapshot, Draw)> {
+    let mut out = Vec::new();
+    for pd in &pass.draws {
+        match pd {
+            PassDraw::Own(sd) => out.push((sd.snap.clone(), sd.draw.clone())),
+            PassDraw::Bundle(bundle) => {
+                for sd in &bundle.draws {
+                    out.push((sd.snap.clone(), sd.draw.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn expand_indirect(state: &Arc<DeviceState>, snap: &DrawSnapshot, draw: &Draw) -> Vec<Draw> {
+    match draw {
+        Draw::DrawIndirect { buffer, offset, indexed } => {
+            let stride = if *indexed { 5 } else { 4 };
+            let data = buffer_snapshot(buffer, *offset, stride * 4);
+            let g = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+            if *indexed {
+                vec![Draw::DrawIndexed {
+                    indices: g(3)..g(3) + g(0),
+                    base_vertex: g(4) as i32,
+                    instances: g(1)..g(1) + g(2),
+                }]
+            } else {
+                vec![Draw::Draw {
+                    vertices: g(2)..g(2) + g(0),
+                    instances: g(3)..g(3) + g(1),
+                }]
+            }
+        }
+        Draw::MultiDrawIndirect { buffer, offset, count, indexed, count_buffer, max_count } => {
+            let stride = if *indexed { 20usize } else { 16usize };
+            let n = if let Some((cb, coff)) = count_buffer {
+                (read_u32(cb, *coff) as usize).min(*max_count as usize)
+            } else {
+                *count as usize
+            };
+            let mut out = Vec::new();
+            for i in 0..n {
+                let off = offset + (i * stride) as u64;
+                out.extend(expand_indirect(state, snap, &Draw::DrawIndirect {
+                    buffer: buffer.clone(),
+                    offset: off,
+                    indexed: *indexed,
+                }));
+            }
+            out
+        }
+        other => vec![other.clone()],
+    }
+}
+
+pub(crate) struct TargetInfo {
+    pub(crate) view: Arc<TextureViewInner>,
+    pub(crate) tex: Arc<TextureInner>,
+    pub(crate) mip: u32,
+    pub(crate) layer: u32,
+}
+
+struct FragOut {
+    colors: HashMap<u32, [f32; 4]>,
+    second_sources: HashMap<u32, [f32; 4]>,
+    frag_depth: Option<f32>,
+}
+
+pub(crate) fn val_to_vec4(v: &Val) -> [f32; 4] {
+    let e = v.flat_scalars();
+    let mut out = [0.0f32, 0.0, 0.0, 1.0];
+    for (i, x) in e.iter().enumerate().take(4) {
+        out[i] = x.as_f32();
+    }
+    out
+}
+
+pub(crate) struct DrawCtx {
+    pub(crate) pipeline: Arc<RenderPipelineBody>,
+    pub(crate) module: Arc<Module>,
+    pub(crate) bind_groups: HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
+    pub(crate) immediates: Vec<u8>,
+}
+
+pub(crate) enum PrimKind {
+    Point(ScreenVert),
+    Line(ScreenVert, ScreenVert),
+    Tri([ScreenVert; 3], bool),
+}
+
+pub(crate) struct CollectedPrim {
+    pub(crate) ctx: Arc<DrawCtx>,
+    pub(crate) kind: PrimKind,
+    pub(crate) prim_index: u32,
+    pub(crate) y0: i32,
+    pub(crate) y1: i32,
+}
+
+fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
+    let mut targets: Vec<Option<TargetInfo>> = Vec::new();
+    for att in &pass.desc.color_attachments {
+        targets.push(att.as_ref().map(|a| TargetInfo {
+            view: a.view.clone(),
+            tex: a.view.texture.clone(),
+            mip: a.view.base_mip_level,
+            layer: a.view.base_array_layer,
+        }));
+    }
+    let depth_target = pass.desc.depth_stencil_attachment.as_ref().map(|a| TargetInfo {
+        view: a.view.clone(),
+        tex: a.view.texture.clone(),
+        mip: a.view.base_mip_level,
+        layer: a.view.base_array_layer,
+    });
+
+    if let Some(ds) = &pass.desc.depth_stencil_attachment {
+        if let Some(dt) = &depth_target {
+            apply_depth_load(state, dt, ds);
+        }
+    }
+    for (i, att) in pass.desc.color_attachments.iter().enumerate() {
+        if let Some(att) = att {
+            if i < targets.len() {
+                if let Some(t) = &targets[i] {
+                    apply_color_load(t, att);
+                }
+            }
+        }
+    }
+
+    let viewport = pass.viewport.unwrap_or_else(|| {
+        let (w, h) = targets.iter().flatten().next().map(|t| {
+            let (lw, lh, _) = t.tex.level_dims(t.mip);
+            (lw as f32, lh as f32)
+        }).or_else(|| depth_target.as_ref().map(|t| {
+            let (lw, lh, _) = t.tex.level_dims(t.mip);
+            (lw as f32, lh as f32)
+        })).unwrap_or((1.0, 1.0));
+        (0.0, 0.0, w, h, 0.0, 1.0)
+    });
+    let scissor = pass.scissor.unwrap_or_else(|| {
+        let (w, h) = targets.iter().flatten().next().map(|t| {
+            let (lw, lh, _) = t.tex.level_dims(t.mip);
+            (lw, lh)
+        }).or_else(|| depth_target.as_ref().map(|t| {
+            let (lw, lh, _) = t.tex.level_dims(t.mip);
+            (lw, lh)
+        })).unwrap_or((0, 0));
+        (0, 0, w, h)
+    });
+
+    let occlusion_counter = Arc::new(AtomicU64::new(0));
+    let expanded = expand_draws(&pass);
+    let mut collected: Vec<CollectedPrim> = Vec::new();
+    let mut draw_ordinal: u32 = 0;
+    for (snap, draw) in &expanded {
+        let concrete_draws = expand_indirect(state, snap, draw);
+        for cd in &concrete_draws {
+            collect_draw(state, snap, cd, viewport, draw_ordinal, &mut collected);
+            draw_ordinal += 1;
+        }
+    }
+    rasterize_collected(state, &pass, &collected, &targets, depth_target.as_ref(), viewport, scissor, &occlusion_counter);
+    if let Some((qs, idx)) = &pass.occlusion_query {
+        let mut data = qs.data.lock().unwrap();
+        if (*idx as usize) < data.len() {
+            data[*idx as usize] = occlusion_counter.load(Ordering::SeqCst);
+        }
+    } else if let Some(qs) = &pass.desc.occlusion_query {
+        let mut data = qs.data.lock().unwrap();
+        if !data.is_empty() {
+            data[0] = occlusion_counter.load(Ordering::SeqCst);
+        }
+    }
+}
+
+fn adaptive_band_h(width: u32, bytes_per_px: usize) -> u32 {
+    const BUDGET: usize = 256 * 1024;
+    let denom = (width.max(1) as usize) * bytes_per_px.max(1);
+    let raw = BUDGET / denom.max(1);
+    let clamped = raw.clamp(4, 64);
+    ((clamped / 4) * 4).max(4) as u32
+}
+
+fn rasterize_collected(
+    state: &Arc<DeviceState>,
+    pass: &RenderPassState,
+    collected: &[CollectedPrim],
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    viewport: (f32, f32, f32, f32, f32, f32),
+    scissor: (u32, u32, u32, u32),
+    occlusion_counter: &Arc<AtomicU64>,
+) {
+    if collected.is_empty() {
+        return;
+    }
+    let dims = targets
+        .iter()
+        .flatten()
+        .next()
+        .map(|t| t.tex.level_dims(t.mip))
+        .or_else(|| depth_target.map(|t| t.tex.level_dims(t.mip)));
+    let Some((tw, th, _)) = dims else { return };
+    if tw == 0 || th == 0 {
+        return;
+    }
+    let bpp = targets
+        .iter()
+        .flatten()
+        .next()
+        .map(|t| texel_bytes(t.tex.format))
+        .or_else(|| depth_target.map(|t| texel_bytes(t.tex.format)))
+        .unwrap_or(4);
+    let band_h = adaptive_band_h(tw, bpp);
+    let n_bands = th.div_ceil(band_h) as usize;
+    let use_parallel = state.pool.is_some() && collected.len() >= 64 && n_bands > 1;
+    if !use_parallel {
+        for prim in collected {
+            rasterize_one(state, pass, prim, targets, depth_target, viewport, scissor, occlusion_counter, None);
+        }
+        return;
+    }
+    // Per-band index lists in original draw order: painter order is preserved
+    // within each (disjoint) band.
+    let mut band_indices: Vec<Vec<u32>> = vec![Vec::new(); n_bands];
+    for (idx, prim) in collected.iter().enumerate() {
+        if prim.y1 <= prim.y0 {
+            continue;
+        }
+        let b0 = ((prim.y0.max(0) as u32) / band_h).min((n_bands - 1) as u32) as usize;
+        let b1 = ((((prim.y1 - 1).max(0)) as u32) / band_h).min((n_bands - 1) as u32) as usize;
+        for b in b0..=b1 {
+            band_indices[b].push(idx as u32);
+        }
+    }
+    let pool = state.pool.as_ref().unwrap();
+    pool.scope(|scope| {
+        for (band, indices) in band_indices.iter().enumerate() {
+            let y0 = (band as u32 * band_h) as i32;
+            let y1 = ((band as u32 + 1) * band_h).min(th) as i32;
+            let collected_ref = collected;
+            scope.spawn(move |_| {
+                for &i in indices {
+                    rasterize_one(
+                        state,
+                        pass,
+                        &collected_ref[i as usize],
+                        targets,
+                        depth_target,
+                        viewport,
+                        scissor,
+                        occlusion_counter,
+                        Some((y0, y1)),
+                    );
+                }
+            });
+        }
+    });
+}
+
+fn rasterize_one(
+    state: &Arc<DeviceState>,
+    pass: &RenderPassState,
+    prim: &CollectedPrim,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    viewport: (f32, f32, f32, f32, f32, f32),
+    scissor: (u32, u32, u32, u32),
+    occlusion_counter: &Arc<AtomicU64>,
+    band: Option<(i32, i32)>,
+) {
+    let _ = viewport;
+    let ctx = &prim.ctx;
+    match &prim.kind {
+        PrimKind::Point(sv) => {
+            let x = sv.x.floor() as i32;
+            let y = sv.y.floor() as i32;
+            if x < 0 || y < 0 {
+                return;
+            }
+            if let Some((by0, by1)) = band {
+                if y < by0 || y >= by1 {
+                    return;
+                }
+            }
+            shade_and_write(
+                state, pass, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                [sv.clone(), sv.clone(), sv.clone()], [1.0, 0.0, 0.0], sv.clone(),
+                x as u32, y as u32, prim.prim_index, targets, depth_target, scissor, occlusion_counter, true,
+            );
+        }
+        PrimKind::Line(sa, sb) => {
+            let a = &sa.clip;
+            let b = &sb.clip;
+            let n = ((sa.x - sb.x).abs().max((sa.y - sb.y).abs()).ceil() as i32).max(1);
+            for i in 0..=n {
+                let t = i as f32 / n as f32;
+                let mid = lerp_clip(a, b, t);
+                let s = to_screen(&mid, viewport);
+                let x = s.x.floor() as i32;
+                let y = s.y.floor() as i32;
+                if x < 0 || y < 0 {
+                    continue;
+                }
+                if let Some((by0, by1)) = band {
+                    if y < by0 || y >= by1 {
+                        continue;
+                    }
+                }
+                shade_and_write(
+                    state, pass, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                    [sa.clone(), sb.clone(), sa.clone()], [1.0 - t, t, 0.0], s.clone(),
+                    x as u32, y as u32, prim.prim_index, targets, depth_target, scissor, occlusion_counter, false,
+                );
+            }
+        }
+        PrimKind::Tri(verts, front_is_front) => {
+            rasterize_triangle_band(
+                state, pass, ctx, verts, *front_is_front, prim.prim_index,
+                targets, depth_target, viewport, scissor, occlusion_counter, band,
+            );
+        }
+    }
+}
+
+fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
+    match att.load_op {
+        wgpu::LoadOp::Clear(color) => {
+            let level = &t.tex.levels[t.mip as usize];
+            let bytes = tex::encode_texel_linear(t.tex.format, [color.r as f32, color.g as f32, color.b as f32, color.a as f32]);
+            let mut data = level.data.lock().unwrap();
+            if texel_bytes(t.tex.format) == bytes.len() && !tex::is_bc(t.tex.format) {
+                let layer_stride = plane_layer_stride(&t.tex, t.mip, wgpu::TextureAspect::All);
+                let start = t.layer as usize * layer_stride;
+                let end = (start + layer_stride).min(data.len());
+                if start < data.len() {
+                    for chunk in data[start..end].chunks_exact_mut(bytes.len()) {
+                        chunk.copy_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencilAttachmentOwned) {
+    if let Some(clear) = ds.depth_clear_value {
+        if matches!(ds.depth_load_op, wgpu::LoadOp::Clear(_)) {
+            let level = &t.tex.levels[t.mip as usize];
+            let (w, h, _) = t.tex.level_dims(t.mip);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = tex::texel_offset(&t.tex, t.mip, x, y, t.layer);
+                    let data = level.data.lock().unwrap();
+                    let _ = clear;
+                    let _ = off;
+                    drop(data);
+                    tex::depth_write(&t.tex, t.mip, x, y, t.layer, clear);
+                }
+            }
+        }
+    }
+    if let Some(clear) = ds.stencil_clear_value {
+        if matches!(ds.stencil_load_op, wgpu::LoadOp::Clear(_)) {
+            let _level = &t.tex.levels[t.mip as usize];
+            let (w, h, _) = t.tex.level_dims(t.mip);
+            for y in 0..h {
+                for x in 0..w {
+                    tex::stencil_write(&t.tex, t.mip, x, y, t.layer, clear as u8);
+                }
+            }
+        }
+    }
+}
+
+fn collect_draw(
+    state: &Arc<DeviceState>,
+    snap: &DrawSnapshot,
+    draw: &Draw,
+    viewport: (f32, f32, f32, f32, f32, f32),
+    draw_ordinal: u32,
+    out: &mut Vec<CollectedPrim>,
+) {
+    let Some(pipeline) = snap.pipeline.clone() else {
+        state.note_unsupported("draw without pipeline");
+        return;
+    };
+    if matches!(draw, Draw::MeshTasks { .. }) {
+        state.note_unsupported("mesh task draws");
+        return;
+    }
+    let Some(module) = pipeline.vertex_module.module.clone() else {
+        state.note_unsupported(format!("vertex shader failed to parse: {:?}", pipeline.vertex_module.error));
+        return;
+    };
+    let Some((ventry_idx, ventry)) = find_entry(&module, naga::ShaderStage::Vertex, &pipeline.vertex_entry) else {
+        state.note_unsupported(format!("vertex entry {} not found", pipeline.vertex_entry));
+        return;
+    };
+
+    let (vertex_indices, instance_indices, _indexed, base_vertex, first_instance): (Vec<u32>, Vec<u32>, bool, i32, u32) = match draw {
+        Draw::Draw { vertices, instances } => (vertices.clone().collect(), instances.clone().collect(), false, 0, instances.start),
+        Draw::DrawIndexed { indices, base_vertex, instances } => {
+            let Some((ibuf, ifmt, ioff, _isz)) = &snap.index_buffer else {
+                state.note_unsupported("indexed draw without index buffer");
+                return;
+            };
+            let idx_size = match ifmt { wgpu::IndexFormat::Uint16 => 2, wgpu::IndexFormat::Uint32 => 4, _ => 4 };
+            let mut idxs = Vec::new();
+            for k in indices.clone() {
+                let off = *ioff + (k as u64) * idx_size;
+                let val = if idx_size == 2 {
+                    let d = buffer_snapshot(ibuf, off, 2);
+                    u16::from_le_bytes([d[0], d[1]]) as u32
+                } else {
+                    read_u32(ibuf, off)
+                };
+                idxs.push(val);
+            }
+            (idxs, instances.clone().collect(), true, *base_vertex, instances.start)
+        }
+        _ => return,
+    };
+
+    let shared = make_shared(module.clone(), &snap.bind_groups, Some(&pipeline.layout), &pipeline.constants, &snap.immediates);
+    let runner = Runner::new(shared.clone());
+
+    let mut seq: Vec<ClipVert> = Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
+    let mut seq_meta: Vec<(u32, u32)> = Vec::new(); // (vertex_index, instance_index) per seq item, flattened per instance loop below
+
+    let ctx = Arc::new(DrawCtx {
+        pipeline: pipeline.clone(),
+        module: module.clone(),
+        bind_groups: snap.bind_groups.clone(),
+        immediates: snap.immediates.clone(),
+    });
+
+    for &instance_index in &instance_indices {
+        for &raw_index in &vertex_indices {
+            let fetch_index = (raw_index as i32 + base_vertex) as u32;
+            let vertex_index_val = fetch_index;
+            let resolver = |binding: &Binding| -> Option<Val> {
+                match binding {
+                    Binding::BuiltIn(BuiltIn::VertexIndex) => Some(Val::U32(vertex_index_val)),
+                    Binding::BuiltIn(BuiltIn::InstanceIndex) => Some(Val::U32(instance_index)),
+                    Binding::BuiltIn(BuiltIn::BaseInstance) => Some(Val::U32(first_instance)),
+                    Binding::BuiltIn(BuiltIn::BaseVertex) => Some(Val::I32(base_vertex)),
+                    Binding::BuiltIn(BuiltIn::DrawIndex) => Some(Val::I32(draw_ordinal as i32)),
+                    Binding::Location { location, .. } => {
+                        decode_attribute(snap, &pipeline, *location, fetch_index, instance_index)
+                    }
+                    _ => None,
+                }
+            };
+            let args: Vec<Val> = ventry
+                .function
+                .arguments
+                .iter()
+                .map(|a| build_io(&module, a.ty, a.binding.as_ref(), &resolver))
+                .collect();
+            let (result, killed) = runner.run_entry_idx(ventry, ventry_idx, args);
+            if killed {
+                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: HashMap::new() });
+                seq_meta.push((vertex_index_val, instance_index));
+                continue;
+            }
+            let Some(result_val) = result else {
+                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: HashMap::new() });
+                seq_meta.push((vertex_index_val, instance_index));
+                continue;
+            };
+            let outputs = match &ventry.function.result {
+                Some(r) => extract_io(&module, r.ty, r.binding.as_ref(), result_val),
+                None => Vec::new(),
+            };
+            let mut pos = [0.0f32, 0.0, 0.0, 1.0];
+            let mut varyings: HashMap<u32, Val> = HashMap::new();
+            for (binding, val) in outputs {
+                match &binding {
+                    Binding::BuiltIn(BuiltIn::Position { .. }) => {
+                        let e = val.flat_scalars();
+                        for i in 0..4 {
+                            pos[i] = e.get(i).map(|x| x.as_f32()).unwrap_or(if i == 3 { 1.0 } else { 0.0 });
+                        }
+                    }
+                    Binding::Location { location, .. } => {
+                        varyings.insert(*location, val);
+                    }
+                    _ => {}
+                }
+            }
+            seq.push(ClipVert { pos, varyings });
+            seq_meta.push((vertex_index_val, instance_index));
+        }
+        let _ = &seq_meta;
+        // per-instance primitive assembly is handled below by processing seq slices;
+        // to keep assembly correct, process this instance's chunk immediately:
+        let chunk_start = seq.len().saturating_sub(vertex_indices.len());
+        let chunk: Vec<ClipVert> = seq[chunk_start..].to_vec();
+        assemble_collect(&ctx, &chunk, viewport, out);
+        seq.truncate(chunk_start);
+    }
+    if instance_indices.is_empty() {
+        // zero-instance draw: nothing
+    }
+}
+
+fn decode_attribute(
+    snap: &DrawSnapshot,
+    pipeline: &RenderPipelineBody,
+    location: u32,
+    vertex_index: u32,
+    instance_index: u32,
+) -> Option<Val> {
+    for (slot, layout) in pipeline.vertex_buffers.iter().enumerate() {
+        let Some(layout) = layout else { continue };
+        for attr in &layout.attributes {
+            if attr.shader_location != location {
+                continue;
+            }
+            let (buf, base_offset, _sz) = snap.vertex_buffers.get(slot).cloned().flatten()?;
+            let elem_index = match layout.step_mode {
+                wgpu::VertexStepMode::Vertex => vertex_index as u64,
+                wgpu::VertexStepMode::Instance => instance_index as u64,
+            };
+            let off = base_offset + elem_index * layout.array_stride + attr.offset;
+            let needed = vertex_format_size(attr.format);
+            let bytes = buffer_snapshot(&buf, off, needed);
+            return Some(decode_vertex_attr(attr.format, &bytes));
+        }
+    }
+    None
+}
+
+fn vertex_format_size(format: wgpu::VertexFormat) -> u64 {
+    use wgpu::VertexFormat::*;
+    match format {
+        Float32 | Sint32 | Uint32 => 4,
+        Float32x2 | Sint32x2 | Uint32x2 => 8,
+        Float32x3 | Sint32x3 | Uint32x3 => 12,
+        Float32x4 | Sint32x4 | Uint32x4 => 16,
+        Sint8x2 | Uint8x2 | Snorm8x2 | Unorm8x2 => 2,
+        Sint8x4 | Uint8x4 | Snorm8x4 | Unorm8x4 => 4,
+        Sint16x2 | Uint16x2 | Snorm16x2 | Unorm16x2 | Float16x2 => 4,
+        Sint16x4 | Uint16x4 | Snorm16x4 | Unorm16x4 | Float16x4 => 8,
+        _ => 4,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ScreenVert {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) depth01: f32,
+    pub(crate) inv_w: f32,
+    pub(crate) ndc: [f32; 2],
+    pub(crate) clip: ClipVert,
+}
+
+fn assemble_collect(
+    ctx: &Arc<DrawCtx>,
+    seq: &[ClipVert],
+    viewport: (f32, f32, f32, f32, f32, f32),
+    out: &mut Vec<CollectedPrim>,
+) {
+    let topology = ctx.pipeline.primitive.topology;
+    let mut prim_index: u32 = 0;
+    match topology {
+        wgpu::PrimitiveTopology::TriangleList => {
+            for tri in seq.chunks_exact(3) {
+                prim_index += 1;
+                collect_primitive(ctx, tri, prim_index, viewport, out);
+            }
+        }
+        wgpu::PrimitiveTopology::TriangleStrip => {
+            for w in seq.windows(3) {
+                let local_idx = prim_index as usize;
+                prim_index += 1;
+                if local_idx % 2 == 0 {
+                    collect_primitive(ctx, w, prim_index, viewport, out);
+                } else {
+                    let swapped = [w[1].clone(), w[0].clone(), w[2].clone()];
+                    collect_primitive(ctx, &swapped, prim_index, viewport, out);
+                }
+            }
+        }
+        wgpu::PrimitiveTopology::LineList => {
+            for seg in seq.chunks_exact(2) {
+                prim_index += 1;
+                collect_primitive(ctx, seg, prim_index, viewport, out);
+            }
+        }
+        wgpu::PrimitiveTopology::LineStrip => {
+            for seg in seq.windows(2) {
+                prim_index += 1;
+                collect_primitive(ctx, seg, prim_index, viewport, out);
+            }
+        }
+        wgpu::PrimitiveTopology::PointList => {
+            for p in seq {
+                prim_index += 1;
+                collect_primitive(ctx, std::slice::from_ref(p), prim_index, viewport, out);
+            }
+        }
+    }
+}
+
+fn collect_primitive(
+    ctx: &Arc<DrawCtx>,
+    prim: &[ClipVert],
+    prim_index: u32,
+    viewport: (f32, f32, f32, f32, f32, f32),
+    out: &mut Vec<CollectedPrim>,
+) {
+    let unclipped = ctx.pipeline.primitive.unclipped_depth;
+    if prim.len() == 1 {
+        let v = &prim[0];
+        let inside = (0..if unclipped { 4 } else { 6 }).all(|p| plane_dist(v, p) >= 0.0);
+        if !inside || v.pos[3] == 0.0 {
+            return;
+        }
+        let sv = to_screen(v, viewport);
+        let y0 = sv.y.floor() as i32;
+        out.push(CollectedPrim {
+            ctx: ctx.clone(),
+            kind: PrimKind::Point(sv),
+            prim_index,
+            y0,
+            y1: y0 + 1,
+        });
+        return;
+    }
+    if prim.len() == 2 {
+        let Some((a, b)) = clip_segment(&prim[0], &prim[1], unclipped) else { return };
+        let sa = to_screen(&a, viewport);
+        let sb = to_screen(&b, viewport);
+        let y0 = sa.y.min(sb.y).floor() as i32;
+        let y1 = sa.y.max(sb.y).ceil() as i32;
+        out.push(CollectedPrim {
+            ctx: ctx.clone(),
+            kind: PrimKind::Line(sa, sb),
+            prim_index,
+            y0,
+            y1: y1.max(y0 + 1),
+        });
+        return;
+    }
+    let clipped = clip_polygon(prim.to_vec(), unclipped, &lerp_clip);
+    if clipped.len() < 3 {
+        return;
+    }
+    for i in 1..clipped.len() - 1 {
+        let tri = [clipped[0].clone(), clipped[i].clone(), clipped[i + 1].clone()];
+        let verts: Vec<ScreenVert> = tri.iter().map(|v| to_screen(v, viewport)).collect();
+        let area_ndc = (verts[1].ndc[0] - verts[0].ndc[0]) * (verts[2].ndc[1] - verts[0].ndc[1])
+            - (verts[1].ndc[1] - verts[0].ndc[1]) * (verts[2].ndc[0] - verts[0].ndc[0]);
+        if area_ndc == 0.0 {
+            continue;
+        }
+        let front_facing = area_ndc > 0.0;
+        let is_front = match ctx.pipeline.primitive.front_face {
+            wgpu::FrontFace::Ccw => front_facing,
+            wgpu::FrontFace::Cw => !front_facing,
+        };
+        match ctx.pipeline.primitive.cull_mode {
+            Some(wgpu::Face::Front) if is_front => continue,
+            Some(wgpu::Face::Back) if !is_front => continue,
+            _ => {}
+        }
+        let y0 = verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min).floor() as i32;
+        let y1 = verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
+        out.push(CollectedPrim {
+            ctx: ctx.clone(),
+            kind: PrimKind::Tri([verts[0].clone(), verts[1].clone(), verts[2].clone()], is_front),
+            prim_index,
+            y0,
+            y1: y1.max(y0 + 1),
+        });
+    }
+}
+
+fn clip_segment(a: &ClipVert, b: &ClipVert, unclipped_depth: bool) -> Option<(ClipVert, ClipVert)> {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let last = if unclipped_depth { 4 } else { 6 };
+    for plane in 0..last {
+        let d0 = plane_dist(a, plane);
+        let d1 = plane_dist(b, plane);
+        let dd = d1 - d0;
+        if dd == 0.0 {
+            if d0 < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let t = -d0 / dd;
+        if dd > 0.0 {
+            t0 = t0.max(t);
+        } else {
+            t1 = t1.min(t);
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((lerp_clip(a, b, t0), lerp_clip(a, b, t1)))
+}
+
+fn to_screen(v: &ClipVert, viewport: (f32, f32, f32, f32, f32, f32)) -> ScreenVert {
+    let (vx, vy, vw, vh, vmin, vmax) = viewport;
+    let w = v.pos[3];
+    let inv_w = if w != 0.0 { 1.0 / w } else { 0.0 };
+    let ndcx = if w != 0.0 { v.pos[0] * inv_w } else { 0.0 };
+    let ndcy = if w != 0.0 { v.pos[1] * inv_w } else { 0.0 };
+    let ndcz = if w != 0.0 { v.pos[2] * inv_w } else { 0.0 };
+    ScreenVert {
+        x: vx + (ndcx * 0.5 + 0.5) * vw,
+        y: vy + (0.5 - ndcy * 0.5) * vh,
+        depth01: vmin + (ndcz * 0.5 + 0.5) * (vmax - vmin),
+        inv_w,
+        ndc: [ndcx, ndcy],
+        clip: v.clone(),
+    }
+}
+
+fn rasterize_triangle_band(
+    state: &Arc<DeviceState>,
+    pass: &RenderPassState,
+    ctx: &DrawCtx,
+    tri: &[ScreenVert; 3],
+    front_is_front: bool,
+    prim_index: u32,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    _viewport: (f32, f32, f32, f32, f32, f32),
+    scissor: (u32, u32, u32, u32),
+    occlusion_counter: &Arc<AtomicU64>,
+    band: Option<(i32, i32)>,
+) {
+    let mut verts = [tri[0].clone(), tri[1].clone(), tri[2].clone()];
+    let area2_screen = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y)
+        - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
+    if area2_screen == 0.0 {
+        return;
+    }
+    if area2_screen < 0.0 {
+        verts.swap(1, 2);
+    }
+    let (tw, th) = targets
+        .iter()
+        .flatten()
+        .next()
+        .map(|t| t.tex.level_dims(t.mip))
+        .map(|(w, h, _)| (w, h))
+        .or_else(|| depth_target.map(|t| { let (w, h, _) = t.tex.level_dims(t.mip); (w, h) }))
+        .unwrap_or((0, 0));
+    let mut min_y = (verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min).floor() as i32).max(scissor.1 as i32).max(0);
+    let mut max_y = (verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(scissor.1 as i32 + scissor.3 as i32).min(th as i32);
+    if let Some((by0, by1)) = band {
+        min_y = min_y.max(by0);
+        max_y = max_y.min(by1);
+    }
+    let min_x = (verts.iter().map(|v| v.x).fold(f32::INFINITY, f32::min).floor() as i32).max(scissor.0 as i32).max(0);
+    let max_x = (verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(scissor.0 as i32 + scissor.2 as i32).min(tw as i32);
+    let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
+    if area == 0.0 || min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            let cx = px as f32 + 0.5;
+            let cy = py as f32 + 0.5;
+            let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) / area;
+            let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) / area;
+            let l2 = 1.0 - l0 - l1;
+            if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
+                continue;
+            }
+            let bary = [l0, l1, l2];
+            let centre = interp_screen(&verts, bary);
+            shade_and_write(
+                state, pass, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                [verts[0].clone(), verts[1].clone(), verts[2].clone()], bary, centre,
+                px as u32, py as u32, prim_index, targets, depth_target, scissor, occlusion_counter, front_is_front,
+            );
+        }
+    }
+}
+
+fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
+    let den = bary[0] * verts[0].inv_w + bary[1] * verts[1].inv_w + bary[2] * verts[2].inv_w;
+    let inv_w = den;
+    let mix = |a: &dyn Fn(&ScreenVert) -> f32| -> f32 {
+        (bary[0] * a(&verts[0]) * verts[0].inv_w + bary[1] * a(&verts[1]) * verts[1].inv_w + bary[2] * a(&verts[2]) * verts[2].inv_w)
+            / if den != 0.0 { den } else { 1.0 }
+    };
+    let mix_lin = |a: &dyn Fn(&ScreenVert) -> f32| -> f32 {
+        bary[0] * a(&verts[0]) + bary[1] * a(&verts[1]) + bary[2] * a(&verts[2])
+    };
+    ScreenVert {
+        x: mix_lin(&|v| v.x),
+        y: mix_lin(&|v| v.y),
+        depth01: mix(&|v| v.depth01),
+        inv_w,
+        ndc: [mix_lin(&|v| v.ndc[0]), mix_lin(&|v| v.ndc[1])],
+        clip: verts[0].clip.clone(),
+    }
+}
+
+pub(crate) use crate::shade::{present_surface, shade_and_write};
