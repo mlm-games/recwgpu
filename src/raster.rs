@@ -467,7 +467,12 @@ pub(crate) fn module_has_derivative(module: &Module) -> bool {
 #[derive(Clone)]
 pub(crate) struct ClipVert {
     pub(crate) pos: [f32; 4],
-    pub(crate) varyings: Vec<(u32, Val)>,
+    pub(crate) varyings: Arc<Vec<(u32, Val)>>,
+}
+
+pub(crate) fn empty_varyings() -> Arc<Vec<(u32, Val)>> {
+    static EMPTY: std::sync::OnceLock<Arc<Vec<(u32, Val)>>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
 }
 
 impl ClipVert {
@@ -597,11 +602,12 @@ fn lerp_clip(a: &ClipVert, b: &ClipVert, t: f32) -> ClipVert {
             a.pos[2] + (b.pos[2] - a.pos[2]) * t,
             a.pos[3] + (b.pos[3] - a.pos[3]) * t,
         ],
-        varyings: a
-            .varyings
-            .iter()
-            .map(|(k, v)| (*k, lerp_val(v, b.varying_get(*k).unwrap_or(v), t)))
-            .collect(),
+        varyings: Arc::new(
+            a.varyings
+                .iter()
+                .map(|(k, v)| (*k, lerp_val(v, b.varying_get(*k).unwrap_or(v), t)))
+                .collect(),
+        ),
     }
 }
 
@@ -1798,18 +1804,39 @@ fn collect_draw(
                 .collect();
             let (result, killed) = match &pipeline.vertex_jit {
                 Some(jit) => {
-                    let (r, k, _) = jit.invoke(&args, None);
-                    (r, k)
+                    thread_local! {
+                        static VERTEX_JIT_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                    }
+                    VERTEX_JIT_SCRATCH.with(|scratch| {
+                        let mut g = scratch.borrow_mut();
+                        let (inp, outp) = &mut *g;
+                        inp.clear();
+                        inp.resize(jit.total_in_slots(), 0);
+                        let zero = Val::U32(0);
+                        let mut pos = 0usize;
+                        for (i, ty) in jit.arg_tys().iter().enumerate() {
+                            let v = args.get(i).unwrap_or(&zero);
+                            let n = ty.lane_count();
+                            crate::jit::val_to_slots_into(v, ty, &mut inp[pos..pos + n]);
+                            pos += n;
+                        }
+                        jit.fills_deriv_packets(inp, None);
+                        outp.clear();
+                        outp.resize(jit.out_slots(), 0);
+                        let killed = jit.run_jit(inp, outp);
+                        let result = jit.result_ty().map(|ty| crate::jit::slots_to_val(outp, ty));
+                        (result, killed)
+                    })
                 }
                 None => runner.run_entry_idx(ventry, ventry_idx, args),
             };
             if killed {
-                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: Vec::new() });
+                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: empty_varyings() });
                 seq_meta.push((vertex_index_val, instance_index));
                 continue;
             }
             let Some(result_val) = result else {
-                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: Vec::new() });
+                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: empty_varyings() });
                 seq_meta.push((vertex_index_val, instance_index));
                 continue;
             };
@@ -1837,7 +1864,7 @@ fn collect_draw(
                     _ => {}
                 }
             }
-            seq.push(ClipVert { pos, varyings });
+            seq.push(ClipVert { pos, varyings: Arc::new(varyings) });
             seq_meta.push((vertex_index_val, instance_index));
         }
         let _ = &seq_meta;
@@ -1873,6 +1900,18 @@ fn decode_attribute(
             };
             let off = base_offset + elem_index * layout.array_stride + attr.offset;
             let needed = vertex_format_size(attr.format);
+            if needed <= 32 {
+                let mut bytes = [0u8; 32];
+                {
+                    let data = buf.data.lock().unwrap();
+                    let start = off as usize;
+                    let end = (start + needed as usize).min(data.len());
+                    if end > start {
+                        bytes[..end - start].copy_from_slice(&data[start..end]);
+                    }
+                }
+                return Some(decode_vertex_attr(attr.format, &bytes[..needed as usize]));
+            }
             let bytes = buffer_snapshot(&buf, off, needed);
             return Some(decode_vertex_attr(attr.format, &bytes));
         }
@@ -2329,6 +2368,25 @@ fn rasterize_triangle_band(
         return;
     }
     if ctx.frag.probe_span && !ctx.frag.tile_ok && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
+        if ctx.frag.interval_ok {
+            let mut first: Option<(i32, i32)> = None;
+            for py in min_y..max_y {
+                if let Some((x0, _)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
+                    first = Some((py, x0));
+                    break;
+                }
+            }
+            if let Some((fpy, fx0)) = first {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front).filter(|o| !o.killed) {
+                    for py in min_y..max_y {
+                        if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
+                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let mut probe_cache: Vec<((i32, i32), FragOutcome)> = Vec::new();
         for py in min_y..max_y {
             if (py - min_y) % 2 == 0 {
@@ -2336,7 +2394,7 @@ fn rasterize_triangle_band(
             }
             let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
             if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, py, x0, x1, prim_index, front_is_front) {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front) {
                     if !outcome.killed {
                         shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
                     }
@@ -2365,6 +2423,26 @@ fn rasterize_triangle_band(
     }
     if ctx.frag.tile_ok && area.abs() >= 1e-12 {
         let probe_ok = ctx.frag.probe_span && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target);
+        let interval_gate = ctx.frag.interval_ok && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target);
+        if interval_gate {
+            let mut first: Option<(i32, i32)> = None;
+            for py in min_y..max_y {
+                if let Some((x0, _)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
+                    first = Some((py, x0));
+                    break;
+                }
+            }
+            if let Some((fpy, fx0)) = first {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front).filter(|o| !o.killed) {
+                    for py in min_y..max_y {
+                        if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
+                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let mut ty = min_y;
         while ty < max_y {
             let mut probe_cache: Vec<((i32, i32), FragOutcome)> = Vec::new();
@@ -2377,7 +2455,7 @@ fn rasterize_triangle_band(
                     }
                     let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
                     let interval_fill = if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                        try_interval_fill(ctx, &verts, py, x0, x1, prim_index, front_is_front).filter(|o| !o.killed)
+                        try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front).filter(|o| !o.killed)
                     } else {
                         None
                     };
@@ -2465,7 +2543,7 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
         depth01: mix(&|v| v.depth01),
         inv_w,
         ndc: [mix_lin(&|v| v.ndc[0]), mix_lin(&|v| v.ndc[1])],
-        clip: ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
+        clip: ClipVert { pos: verts[0].clip.pos, varyings: empty_varyings() },
     }
 }
 

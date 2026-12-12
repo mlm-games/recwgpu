@@ -223,7 +223,7 @@ fn pointee_jtype(module: &NagaModule, ty: Handle<naga::ir::Type>) -> Option<JTyp
     }
 }
 
-fn val_to_slots_into(v: &Val, ty: &JType, dst: &mut [u64]) -> usize {
+pub(crate) fn val_to_slots_into(v: &Val, ty: &JType, dst: &mut [u64]) -> usize {
     if let JType::Scalar(lane) = ty {
         if !dst.is_empty() {
             dst[0] = scalar_slot(v, *lane);
@@ -374,7 +374,7 @@ fn scalar_slot(v: &Val, lane: Lane) -> u64 {
     }
 }
 
-fn slots_to_val(slots: &[u64], ty: &JType) -> Val {
+pub(crate) fn slots_to_val(slots: &[u64], ty: &JType) -> Val {
     fn scalar(slot: u64, lane: Lane) -> Val {
         match lane {
             Lane::F32 => Val::F32(f32::from_bits(slot as u32)),
@@ -525,6 +525,10 @@ impl CompiledEntry {
 
     pub fn arg_slots_total(&self) -> usize {
         self.arg_tys.iter().map(|t| t.lane_count()).sum()
+    }
+
+    pub fn result_ty(&self) -> Option<&JType> {
+        self.result_ty.as_ref()
     }
 
     pub fn arg_tys(&self) -> &[JType] {

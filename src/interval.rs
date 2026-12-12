@@ -28,6 +28,52 @@ impl DLane {
     }
 }
 
+fn find_varying<'v>(verts: &'v [(u32, Val)], location: u32) -> Option<&'v Val> {
+    verts.iter().find(|(l, _)| *l == location).map(|(_, v)| v)
+}
+
+fn count_scalars(v: &Val) -> usize {
+    match v {
+        Val::Vec(e) | Val::Arr(e) | Val::Struct(e) => e.iter().map(count_scalars).sum(),
+        Val::Mat { elems, .. } => elems.iter().map(count_scalars).sum(),
+        _ => 1,
+    }
+}
+
+fn scalar_f64_at(v: &Val, idx: usize) -> Option<f64> {
+    match v {
+        Val::Vec(e) | Val::Arr(e) | Val::Struct(e) => {
+            let mut rest = idx;
+            for elem in e {
+                let n = count_scalars(elem);
+                if rest < n {
+                    return scalar_f64_at(elem, rest);
+                }
+                rest -= n;
+            }
+            None
+        }
+        Val::Mat { elems, .. } => {
+            let mut rest = idx;
+            for elem in elems {
+                let n = count_scalars(elem);
+                if rest < n {
+                    return scalar_f64_at(elem, rest);
+                }
+                rest -= n;
+            }
+            None
+        }
+        _ => {
+            if idx == 0 {
+                Some(v.as_f64())
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn widen(lo: f64, hi: f64) -> (f64, f64) {
     let e = (hi - lo).abs() * 1e-9 + 1e-12;
     (lo - e, hi + e)
@@ -139,7 +185,8 @@ pub struct CertifyCtx<'a> {
     pub entry_idx: usize,
     pub x0: i32,
     pub x1: i32,
-    pub py: i32,
+    pub y0: i32,
+    pub y1: i32,
     pub prim_index: u32,
     pub front_facing: bool,
     pub verts_varyings: &'a [&'a [(u32, Val)]],
@@ -216,8 +263,8 @@ impl<'a> Evaluator<'a> {
                         kind: Lane::F32,
                     };
                     let y_lane = DLane {
-                        lo: self.ctx.py as f64 + 0.5,
-                        hi: self.ctx.py as f64 + 0.5,
+                        lo: self.ctx.y0 as f64 + 0.5,
+                        hi: (self.ctx.y1 - 1) as f64 + 0.5,
                         dx: (0.0, 0.0),
                         dy: (1.0, 1.0),
                         konst: false,
@@ -252,28 +299,19 @@ impl<'a> Evaluator<'a> {
                     let kinds = jt.lane_kinds();
                     let flat = self.ctx.interp_map.get(location).copied().flatten();
                     let is_flat = matches!(flat, Some(Interpolation::Flat));
-                    let mut lane_vals: Vec<Vec<f64>> = vec![Vec::new(); kinds.len()];
-                    for (vi, verts) in self.ctx.verts_varyings.iter().enumerate() {
-                        let val = verts.iter().find(|(l, _)| l == location).map(|(_, v)| v)?;
-                        let scalars = val.flat_scalars();
-                        if scalars.len() != kinds.len() {
-                            return None;
-                        }
-                        for (li, s) in scalars.iter().enumerate() {
-                            lane_vals[li].push(s.as_f64());
-                        }
-                        if is_flat && vi > 0 {
-                            break;
-                        }
-                        let _ = vi;
-                    }
+                    let first = find_varying(self.ctx.verts_varyings.first()?, *location)?;
                     let mut out = Vec::with_capacity(kinds.len());
                     for (li, kind) in kinds.iter().enumerate() {
-                        let vals = &lane_vals[li];
-                        if vals.is_empty() || vals.iter().any(|v| *v != vals[0]) {
-                            return None;
+                        let v0 = scalar_f64_at(first, li)?;
+                        if !is_flat {
+                            for verts in self.ctx.verts_varyings.iter().skip(1) {
+                                let val = find_varying(verts, *location)?;
+                                if scalar_f64_at(val, li)? != v0 {
+                                    return None;
+                                }
+                            }
                         }
-                        out.push(DLane::konst(*kind, vals[0]));
+                        out.push(DLane::konst(*kind, v0));
                     }
                     return Some(out);
                 }
@@ -362,6 +400,67 @@ impl<'a> Evaluator<'a> {
                 };
                 Some(crate::jit::JType::Vector(n, lane))
             }
+            Expression::Binary { op, left, right } => {
+                let lt = self.ty_of_expr(arena, *left)?;
+                let rt = self.ty_of_expr(arena, *right)?;
+                let wider = if lt.lane_count() >= rt.lane_count() { lt } else { rt };
+                use naga::ir::BinaryOperator::*;
+                match op {
+                    Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
+                        Some(shape_with_lane(&wider, Lane::Bool))
+                    }
+                    ShiftLeft | ShiftRight => Some(self.ty_of_expr(arena, *left)?),
+                    _ => Some(wider),
+                }
+            }
+            Expression::Unary { op, expr } => {
+                let ot = self.ty_of_expr(arena, *expr)?;
+                if matches!(op, naga::ir::UnaryOperator::LogicalNot) {
+                    Some(shape_with_lane(&ot, Lane::Bool))
+                } else {
+                    Some(ot)
+                }
+            }
+            Expression::Select { accept, .. } => self.ty_of_expr(arena, *accept),
+            Expression::Derivative { expr, .. } => self.ty_of_expr(arena, *expr),
+            Expression::Relational { fun, argument } => {
+                let at = self.ty_of_expr(arena, *argument)?;
+                match fun {
+                    naga::ir::RelationalFunction::All | naga::ir::RelationalFunction::Any => {
+                        Some(crate::jit::JType::Scalar(Lane::Bool))
+                    }
+                    _ => Some(shape_with_lane(&at, Lane::Bool)),
+                }
+            }
+            Expression::As { expr, target } => {
+                let ot = self.ty_of_expr(arena, *expr)?;
+                let kind = Lane::from_scalar(target)?;
+                Some(shape_with_lane(&ot, kind))
+            }
+            Expression::Math { fun, arg, arg1, .. } => {
+                let at = self.ty_of_expr(arena, *arg)?;
+                let b_ty = match arg1 {
+                    Some(h) => Some(self.ty_of_expr(arena, *h)?),
+                    None => None,
+                };
+                Some(math_result_shape(*fun, &at, b_ty))
+            }
+            Expression::Bitcast { ty, .. } => crate::jit::jtype_of(self.ctx.module, *ty),
+            Expression::Literal(lit) => {
+                use naga::ir::Literal;
+                let lane = match lit {
+                    Literal::F32(_) | Literal::F16(_) | Literal::AbstractFloat(_) => Lane::F32,
+                    Literal::F64(_) => Lane::F64,
+                    Literal::I32(_) => Lane::S32,
+                    Literal::I16(_) => Lane::S16,
+                    Literal::U16(_) => Lane::U16,
+                    Literal::U32(_) => Lane::U32,
+                    Literal::AbstractInt(_) => Lane::S32,
+                    Literal::Bool(_) => Lane::Bool,
+                    _ => return None,
+                };
+                Some(crate::jit::JType::Scalar(lane))
+            }
             _ => None,
         }
     }
@@ -441,13 +540,13 @@ impl<'a> Evaluator<'a> {
             Expression::AccessIndex { base, index } => {
                 let bv = self.eval(arena, *base)?;
                 let bt = self.ty_of_expr(arena, *base)?;
-                let elem = crate::jit::elem_type(&bt)?;
-                let n = elem.lane_count();
-                let offset = match &bt {
+                let (n, offset) = match &bt {
                     crate::jit::JType::Struct(members) => {
                         let mut off = 0usize;
+                        let mut n = 0usize;
                         for (mi, m) in members.iter().enumerate() {
                             if mi == *index as usize {
+                                n = m.lane_count();
                                 break;
                             }
                             off += m.lane_count();
@@ -455,9 +554,13 @@ impl<'a> Evaluator<'a> {
                         if *index as usize >= members.len() {
                             return None;
                         }
-                        off
+                        (n, off)
                     }
-                    _ => *index as usize * n,
+                    _ => {
+                        let elem = crate::jit::elem_type(&bt)?;
+                        let n = elem.lane_count();
+                        (n, *index as usize * n)
+                    }
                 };
                 let end = offset + n;
                 if end > bv.len() {
@@ -544,7 +647,9 @@ impl<'a> Evaluator<'a> {
                         | BinaryOperator::LogicalAnd
                         | BinaryOperator::LogicalOr => {
                             let (lo, hi) = cmp_interval(*op, &x, &y);
-                            DLane { lo, hi, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: konst && lo == hi, kind: Lane::Bool }
+                            let k = konst && lo == hi;
+                            let jump = if k { (0.0, 0.0) } else { (-1.0, 1.0) };
+                            DLane { lo, hi, dx: jump, dy: jump, konst: k, kind: Lane::Bool }
                         }
                         BinaryOperator::And | BinaryOperator::InclusiveOr | BinaryOperator::ExclusiveOr | BinaryOperator::Modulo => return None,
                         BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => return None,
@@ -601,7 +706,11 @@ impl<'a> Evaluator<'a> {
                                 (0.0, w, x.konst)
                             }
                         };
-                        DLane { lo: dlo, hi: dhi, dx: (0.0, 0.0), dy: (0.0, 0.0), konst, kind: x.kind }
+                        // Second derivatives are unknown here; use a huge
+                        // bound so downstream fwidth uses cannot falsely
+                        // certify (unless the operand is truly constant).
+                        let big = if konst { (0.0, 0.0) } else { (-1e18, 1e18) };
+                        DLane { lo: dlo, hi: dhi, dx: big, dy: big, konst, kind: x.kind }
                     })
                     .collect()
             }
@@ -660,14 +769,19 @@ impl<'a> Evaluator<'a> {
                     } else {
                         (x.konst && y.konst) || (x.konst && x.lo >= y.hi) || (y.konst && y.lo >= x.hi)
                     };
-                    out.push(DLane {
-                        lo,
-                        hi,
-                        dx: (x.dx.0.min(y.dx.0).min(x.dx.1).min(y.dx.1), x.dx.0.max(y.dx.0).max(x.dx.1).max(y.dx.1)),
-                        dy: (x.dy.0.min(y.dy.0).min(x.dy.1).min(y.dy.1), x.dy.0.max(y.dy.0).max(x.dy.1).max(y.dy.1)),
-                        konst,
-                        kind: x.kind,
-                    });
+                    // Branch-aware derivative bounds: when one operand always
+                    // wins, the derivative is exactly that operand's.
+                    let (dx, dy) = match fun {
+                        Min if x.hi <= y.lo => (x.dx, x.dy),
+                        Min if y.hi <= x.lo => (y.dx, y.dy),
+                        Max if x.lo >= y.hi => (x.dx, x.dy),
+                        Max if y.lo >= x.hi => (y.dx, y.dy),
+                        _ => (
+                            (x.dx.0.min(y.dx.0).min(x.dx.1).min(y.dx.1), x.dx.0.max(y.dx.0).max(x.dx.1).max(y.dx.1)),
+                            (x.dy.0.min(y.dy.0).min(x.dy.1).min(y.dy.1), x.dy.0.max(y.dy.0).max(x.dy.1).max(y.dy.1)),
+                        ),
+                    };
+                    out.push(DLane { lo, hi, dx, dy, konst, kind: x.kind });
                 }
                 Some(out)
             }
@@ -740,6 +854,11 @@ impl<'a> Evaluator<'a> {
                         out.push(DLane::konst(x.kind, t * t * (3.0 - 2.0 * t)));
                         continue;
                     }
+                    // Edge derivatives enter the smoothstep slope; bail
+                    // unless edges are position-independent.
+                    if e0.deriv_max() > 0.0 || e1.deriv_max() > 0.0 {
+                        return None;
+                    }
                     let (lo, hi) = iv(0.0, 1.0);
                     let denom = (e1.lo - e0.hi).max(f64::MIN_POSITIVE);
                     let gx = 1.5 * x.dx.0.abs().max(x.dx.1.abs()) / denom;
@@ -769,6 +888,18 @@ impl<'a> Evaluator<'a> {
                     by += v.dy.0.abs().max(v.dy.1.abs());
                 }
                 let (lo, hi) = iv(slo.sqrt(), shi.sqrt());
+                // Euclidean derivative bound: |grad length(v)| <= |grad v|_2
+                // per axis (Cauchy-Schwarz), tighter than the sum bound.
+                let bx = bx; // placeholder replaced below
+                let _ = bx;
+                let mut ex = 0.0f64;
+                let mut ey = 0.0f64;
+                for v in &a {
+                    ex += v.dx.0.abs().max(v.dx.1.abs()).powi(2);
+                    ey += v.dy.0.abs().max(v.dy.1.abs()).powi(2);
+                }
+                let bx = ex.sqrt();
+                let by = ey.sqrt();
                 Some(vec![DLane {
                     lo,
                     hi,
@@ -840,13 +971,58 @@ impl<'a> Evaluator<'a> {
                     };
                     match konst_val {
                         Some(v) => out.push(DLane::konst(x.kind, v)),
-                        None => out.push(DLane { lo: 0.0, hi: 1.0, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: false, kind: x.kind }),
+                        None => out.push(DLane { lo: 0.0, hi: 1.0, dx: (-1.0, 1.0), dy: (-1.0, 1.0), konst: false, kind: x.kind }),
                     }
                 }
                 Some(out)
             }
             _ => None,
         }
+    }
+}
+
+fn shape_with_lane(ty: &crate::jit::JType, lane: Lane) -> crate::jit::JType {
+    match ty {
+        crate::jit::JType::Scalar(_) => crate::jit::JType::Scalar(lane),
+        crate::jit::JType::Vector(n, _) => crate::jit::JType::Vector(*n, lane),
+        crate::jit::JType::Matrix { cols, rows, .. } => crate::jit::JType::Matrix { cols: *cols, rows: *rows, lane },
+        other => other.clone(),
+    }
+}
+
+fn math_result_shape(fun: MathFunction, a: &crate::jit::JType, b: Option<crate::jit::JType>) -> crate::jit::JType {
+    use MathFunction::*;
+    let a_lane = a.lane_kinds().first().copied().unwrap_or(Lane::F32);
+    match fun {
+        Dot | Length | Distance | Determinant => crate::jit::JType::Scalar(a_lane),
+        Outer => {
+            let rows = match a {
+                crate::jit::JType::Vector(n, _) => *n,
+                _ => 1,
+            };
+            let cols = match &b {
+                Some(crate::jit::JType::Vector(n, _)) => *n,
+                _ => 1,
+            };
+            crate::jit::JType::Matrix { cols, rows, lane: a_lane }
+        }
+        Transpose => match a {
+            crate::jit::JType::Matrix { cols, rows, lane } => crate::jit::JType::Matrix { cols: *rows, rows: *cols, lane: *lane },
+            _ => a.clone(),
+        },
+        Modf => crate::jit::JType::Struct(vec![a.clone(), a.clone()]),
+        Frexp => crate::jit::JType::Struct(vec![a.clone(), shape_with_lane(a, Lane::S32)]),
+        Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float | Pack4xU8 | Pack4xU8Clamp => {
+            crate::jit::JType::Scalar(Lane::U32)
+        }
+        Pack4xI8 | Pack4xI8Clamp => crate::jit::JType::Scalar(Lane::S32),
+        Unpack4x8snorm | Unpack4x8unorm => crate::jit::JType::Vector(4, Lane::F32),
+        Unpack2x16snorm | Unpack2x16unorm | Unpack2x16float => crate::jit::JType::Vector(2, Lane::F32),
+        Unpack4xI8 => crate::jit::JType::Vector(4, Lane::S32),
+        Unpack4xU8 => crate::jit::JType::Vector(4, Lane::U32),
+        CountTrailingZeros | CountLeadingZeros | CountOneBits | ReverseBits => shape_with_lane(a, Lane::U32),
+        FirstTrailingBit | FirstLeadingBit => shape_with_lane(a, Lane::S32),
+        _ => a.clone(),
     }
 }
 

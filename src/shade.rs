@@ -67,7 +67,7 @@ fn interp_varyings(
 ) -> Vec<(u32, Val)> {
     let inv_ws = [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w];
     let mut out: Vec<(u32, Val)> = Vec::with_capacity(verts[0].clip.varyings.len());
-    for (loc, va) in &verts[0].clip.varyings {
+    for (loc, va) in verts[0].clip.varyings.iter() {
         let vb = verts[1].clip.varying_get(*loc).unwrap_or(va);
         let vc = verts[2].clip.varying_get(*loc).unwrap_or(va);
         let interpolation = interp_map.get(loc).copied().flatten();
@@ -672,7 +672,7 @@ fn capture_only_map(
         depth01: depth,
         inv_w: den,
         ndc: [0.0, 0.0],
-        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
+        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
     };
     let outcome = execute_fragment(ctx, setup, verts, bary, &centre, px.max(0) as u32, py.max(0) as u32, prim_index, front_facing, &ExecMode::CaptureOnly);
     let map = std::rc::Rc::new(outcome.captures);
@@ -786,9 +786,12 @@ pub(crate) fn outcomes_equal(a: &FragOutcome, b: &FragOutcome) -> bool {
 pub(crate) fn try_interval_fill(
     ctx: &DrawCtx,
     verts: &[ScreenVert; 3],
-    py: i32,
-    x0: i32,
-    x1: i32,
+    cert_x0: i32,
+    cert_x1: i32,
+    cert_y0: i32,
+    cert_y1: i32,
+    exec_px: i32,
+    exec_py: i32,
     prim_index: u32,
     front_is_front: bool,
 ) -> Option<FragOutcome> {
@@ -802,9 +805,10 @@ pub(crate) fn try_interval_fill(
         module: &setup.fmodule,
         arena: &setup.fentry.function.expressions,
         entry_idx: setup.fentry_idx,
-        x0,
-        x1,
-        py,
+        x0: cert_x0,
+        x1: cert_x1,
+        y0: cert_y0,
+        y1: cert_y1,
         prim_index,
         front_facing: front_is_front,
         verts_varyings: &varying_slices,
@@ -816,40 +820,33 @@ pub(crate) fn try_interval_fill(
         return None;
     }
     if ctx.frag.jit.is_some() {
-        let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
-        for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
-            let px = x0 + dx;
-            let py2 = py + dy;
-            let (bary, _) = bary_at(verts, px as f32 + 0.5, py2 as f32 + 0.5);
-            let (_, _, depth, den) = centre_at(verts, bary);
-            pixels[i] = Some(TilePixel {
-                px: px as u32,
-                py: py2 as u32,
-                bary,
-                centre: ScreenVert {
-                    x: px as f32 + 0.5,
-                    y: py2 as f32 + 0.5,
-                    depth01: depth,
-                    inv_w: den,
-                    ndc: [0.0, 0.0],
-                    clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
-                },
-            });
-        }
-        let outcomes = crate::shade::execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front);
-        return outcomes.into_iter().next().flatten();
+        let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+        let x_map = capture_only_map(ctx, &setup, verts, exec_px as i64 + 1, exec_py as i64, prim_index, front_is_front, &mut outside);
+        let y_map = capture_only_map(ctx, &setup, verts, exec_px as i64, exec_py as i64 + 1, prim_index, front_is_front, &mut outside);
+        let values = std::rc::Rc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
+        let (bary, _) = bary_at(verts, exec_px as f32 + 0.5, exec_py as f32 + 0.5);
+        let (_, _, depth, den) = centre_at(verts, bary);
+        let centre = ScreenVert {
+            x: exec_px as f32 + 0.5,
+            y: exec_py as f32 + 0.5,
+            depth01: depth,
+            inv_w: den,
+            ndc: [0.0, 0.0],
+            clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
+        };
+        return Some(execute_fragment(ctx, &setup, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front, &ExecMode::Tile(values)));
     }
-    let (bary, _) = bary_at(verts, x0 as f32 + 0.5, py as f32 + 0.5);
+    let (bary, _) = bary_at(verts, exec_px as f32 + 0.5, exec_py as f32 + 0.5);
     let (_, _, depth, den) = centre_at(verts, bary);
     let centre = ScreenVert {
-        x: x0 as f32 + 0.5,
-        y: py as f32 + 0.5,
+        x: exec_px as f32 + 0.5,
+        y: exec_py as f32 + 0.5,
         depth01: depth,
         inv_w: den,
         ndc: [0.0, 0.0],
-        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
+        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
     };
-    execute_once(ctx, verts, bary, &centre, x0 as u32, py as u32, prim_index, front_is_front)
+    execute_once(ctx, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front)
 }
 
 pub(crate) fn execute_once(
@@ -972,11 +969,14 @@ fn blend_span_write(
             if is_premult || is_plus {
                 let mode = if is_premult { crate::blend::U8Blend::SrcOverPremult } else { crate::blend::U8Blend::Plus };
                 with_texel_segment(target, x0, x1, py, |seg| {
-                    let mut src_row = vec![0u8; seg.len()];
-                    for chunk in src_row.chunks_exact_mut(4) {
+                    let mut src_chunk = [0u8; 256];
+                    for chunk in src_chunk.chunks_exact_mut(4) {
                         chunk.copy_from_slice(&src_px);
                     }
-                    crate::blend::blend_span(seg, &src_row, mode);
+                    for dst_chunk in seg.chunks_mut(256) {
+                        let n = dst_chunk.len();
+                        crate::blend::blend_span(dst_chunk, &src_chunk[..n], mode);
+                    }
                 });
             } else {
                 per_pixel(x0, x1);
@@ -1015,6 +1015,34 @@ pub(crate) fn shade_solid_span(
     }
     occlusion_counter.fetch_add((x1 - x0) as u64, Ordering::Relaxed);
     let Some(frag) = &pipeline.fragment else { return };
+    // Transparent-zero outcome under premultiplied/plus blending leaves
+    // the destination untouched: skip the span blend entirely.
+    let identity_zero = frag.targets.iter().enumerate().all(|(i, state_opt)| {
+        let Some(ts) = state_opt else { return true };
+        let Some(color) = outcome.colors.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| c) else {
+            return true;
+        };
+        if *color != [0.0, 0.0, 0.0, 0.0] {
+            return false;
+        }
+        let Some(blend) = &ts.blend else { return false };
+        let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
+            && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+            && blend.color.operation == wgpu::BlendOperation::Add
+            && blend.alpha.src_factor == wgpu::BlendFactor::One
+            && blend.alpha.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+            && blend.alpha.operation == wgpu::BlendOperation::Add;
+        let is_plus = blend.color.src_factor == wgpu::BlendFactor::One
+            && blend.color.dst_factor == wgpu::BlendFactor::One
+            && blend.color.operation == wgpu::BlendOperation::Add
+            && blend.alpha.src_factor == wgpu::BlendFactor::One
+            && blend.alpha.dst_factor == wgpu::BlendFactor::One
+            && blend.alpha.operation == wgpu::BlendOperation::Add;
+        is_premult || is_plus
+    });
+    if identity_zero {
+        return;
+    }
     for (i, target) in targets.iter().enumerate() {
         let Some(target) = target else { continue };
         let Some(state_opt) = frag.targets.get(i) else { continue };
