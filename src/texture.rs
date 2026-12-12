@@ -390,6 +390,9 @@ pub fn decode_bc_texel(format: wgpu::TextureFormat, block: &[u8], tx: u32, ty: u
             let y = bc_alpha_value(&block[8..], tx, ty) as i8 as f32 / 127.0;
             [x, y, 0.0, 1.0]
         }
+        Bc7RgbaUnorm | Bc7RgbaUnormSrgb => crate::bc7::decode_bc7_texel(block, tx, ty),
+        Bc6hRgbUfloat => crate::bc6h::decode_bc6h_texel(block, tx, ty, false),
+        Bc6hRgbFloat => crate::bc6h::decode_bc6h_texel(block, tx, ty, true),
         _ => {
             if !BC_LOGGED.swap(true, Ordering::SeqCst) {
                 eprintln!("recwgpu: BC decode for {format:?} not implemented; returning magenta");

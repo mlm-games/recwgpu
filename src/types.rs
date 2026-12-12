@@ -76,6 +76,7 @@ pub fn supported_features() -> wgpu::Features {
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
         | wgpu::Features::TIMESTAMP_QUERY
         | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        | wgpu::Features::TEXTURE_COMPRESSION_BC
 }
 
 pub struct BufferInner {
