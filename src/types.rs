@@ -667,6 +667,9 @@ pub struct SurfaceInner {
     pub display: Option<WrapDisplay>,
     pub config: Mutex<Option<SurfaceConfigOwned>>,
     pub discarded: AtomicBool,
+    pub sb_context: Mutex<Option<softbuffer::Context<WrapDisplay>>>,
+    pub sb_context_failed: AtomicBool,
+    pub sb_surface: Mutex<Option<softbuffer::Surface<WrapDisplay, WrapWindow>>>,
 }
 
 impl std::fmt::Debug for SurfaceInner {

@@ -89,6 +89,9 @@ impl InstanceInterface for InstanceBody {
                     display: raw_display_handle.map(|d| WrapDisplay(Some(d))),
                     config: Mutex::new(None),
                     discarded: Default::default(),
+                    sb_context: Mutex::new(None),
+                    sb_context_failed: Default::default(),
+                    sb_surface: Mutex::new(None),
                 }),
             })),
             other => Err(wgpu::CreateSurfaceError::from_message(format!(

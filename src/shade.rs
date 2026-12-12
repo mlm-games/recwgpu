@@ -531,23 +531,37 @@ pub fn present_surface(state: &Arc<DeviceState>, detail: &SurfaceOutputDetailBod
     if w == 0 || h == 0 {
         return;
     }
-    let display = detail.surface.display.unwrap_or(crate::types::WrapDisplay(None));
-    let ctx = match softbuffer::Context::new(display) {
-        Ok(c) => c,
-        Err(e) => {
-            state.note_unsupported(format!("softbuffer context failed: {e:?}"));
-            return;
+    if detail.surface.sb_context_failed.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut ctx_guard = detail.surface.sb_context.lock().unwrap();
+    if ctx_guard.is_none() {
+        let display = detail.surface.display.unwrap_or(crate::types::WrapDisplay(None));
+        match softbuffer::Context::new(display) {
+            Ok(c) => *ctx_guard = Some(c),
+            Err(e) => {
+                detail
+                    .surface
+                    .sb_context_failed
+                    .store(true, Ordering::SeqCst);
+                state.note_unsupported(format!("softbuffer context failed: {e:?}"));
+                return;
+            }
         }
-    };
+    }
+    let ctx = ctx_guard.as_ref().unwrap();
     let window = detail.surface.window;
-    let mut surface = match softbuffer::Surface::new(&ctx, window) {
-        Ok(s) => s,
-        Err(e) => {
-            state.note_unsupported(format!("softbuffer surface failed: {e:?}"));
-            return;
+    let mut surf_guard = detail.surface.sb_surface.lock().unwrap();
+    if surf_guard.is_none() {
+        match softbuffer::Surface::new(ctx, window) {
+            Ok(s) => *surf_guard = Some(s),
+            Err(e) => {
+                state.note_unsupported(format!("softbuffer surface failed: {e:?}"));
+                return;
+            }
         }
-    };
-    let surface = &mut surface;
+    }
+    let surface = surf_guard.as_mut().unwrap();
     if surface.resize(std::num::NonZeroU32::new(w).unwrap(), std::num::NonZeroU32::new(h).unwrap()).is_err() {
         return;
     }
