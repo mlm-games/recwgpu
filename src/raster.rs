@@ -467,7 +467,13 @@ pub(crate) fn module_has_derivative(module: &Module) -> bool {
 #[derive(Clone)]
 pub(crate) struct ClipVert {
     pub(crate) pos: [f32; 4],
-    pub(crate) varyings: HashMap<u32, Val>,
+    pub(crate) varyings: Vec<(u32, Val)>,
+}
+
+impl ClipVert {
+    pub(crate) fn varying_get(&self, location: u32) -> Option<&Val> {
+        self.varyings.iter().find(|(l, _)| *l == location).map(|(_, v)| v)
+    }
 }
 
 fn lerp_val(a: &Val, b: &Val, t: f32) -> Val {
@@ -594,7 +600,7 @@ fn lerp_clip(a: &ClipVert, b: &ClipVert, t: f32) -> ClipVert {
         varyings: a
             .varyings
             .iter()
-            .map(|(k, v)| (*k, lerp_val(v, b.varyings.get(k).unwrap_or(v), t)))
+            .map(|(k, v)| (*k, lerp_val(v, b.varying_get(*k).unwrap_or(v), t)))
             .collect(),
     }
 }
@@ -1793,12 +1799,12 @@ fn collect_draw(
                 None => runner.run_entry_idx(ventry, ventry_idx, args),
             };
             if killed {
-                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: HashMap::new() });
+                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: Vec::new() });
                 seq_meta.push((vertex_index_val, instance_index));
                 continue;
             }
             let Some(result_val) = result else {
-                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: HashMap::new() });
+                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: Vec::new() });
                 seq_meta.push((vertex_index_val, instance_index));
                 continue;
             };
@@ -1807,7 +1813,7 @@ fn collect_draw(
                 None => Vec::new(),
             };
             let mut pos = [0.0f32, 0.0, 0.0, 1.0];
-            let mut varyings: HashMap<u32, Val> = HashMap::new();
+            let mut varyings: Vec<(u32, Val)> = Vec::new();
             for (binding, val) in outputs {
                 match &binding {
                     Binding::BuiltIn(BuiltIn::Position { .. }) => {
@@ -1817,7 +1823,11 @@ fn collect_draw(
                         }
                     }
                     Binding::Location { location, .. } => {
-                        varyings.insert(*location, val);
+                        if let Some((_, slot)) = varyings.iter_mut().find(|(l, _)| l == location) {
+                            *slot = val;
+                        } else {
+                            varyings.push((*location, val));
+                        }
                     }
                     _ => {}
                 }
@@ -2435,7 +2445,7 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
         depth01: mix(&|v| v.depth01),
         inv_w,
         ndc: [mix_lin(&|v| v.ndc[0]), mix_lin(&|v| v.ndc[1])],
-        clip: ClipVert { pos: verts[0].clip.pos, varyings: HashMap::new() },
+        clip: ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
     }
 }
 

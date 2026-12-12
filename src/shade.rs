@@ -68,8 +68,8 @@ fn interp_varyings(
     let inv_ws = [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w];
     let mut out: Vec<(u32, Val)> = Vec::with_capacity(verts[0].clip.varyings.len());
     for (loc, va) in &verts[0].clip.varyings {
-        let vb = verts[1].clip.varyings.get(loc).unwrap_or(va);
-        let vc = verts[2].clip.varyings.get(loc).unwrap_or(va);
+        let vb = verts[1].clip.varying_get(*loc).unwrap_or(va);
+        let vc = verts[2].clip.varying_get(*loc).unwrap_or(va);
         let interpolation = interp_map.get(loc).copied().flatten();
         let is_flat = matches!(interpolation, Some(Interpolation::Flat))
             || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
@@ -323,9 +323,9 @@ fn build_jit_packet_with(
     ) {
         if let Some(b) = binding {
             if let Binding::Location { location, .. } = b {
-                if let Some(va) = actx.verts[0].clip.varyings.get(location) {
-                    let vb = actx.verts[1].clip.varyings.get(location).unwrap_or(va);
-                    let vc = actx.verts[2].clip.varyings.get(location).unwrap_or(va);
+                if let Some(va) = actx.verts[0].clip.varying_get(*location) {
+                    let vb = actx.verts[1].clip.varying_get(*location).unwrap_or(va);
+                    let vc = actx.verts[2].clip.varying_get(*location).unwrap_or(va);
                     let interpolation = actx.interp_map.get(location).copied().flatten();
                     let is_flat = actx.degenerate
                         || matches!(interpolation, Some(Interpolation::Flat))
@@ -672,7 +672,7 @@ fn capture_only_map(
         depth01: depth,
         inv_w: den,
         ndc: [0.0, 0.0],
-        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: HashMap::new() },
+        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
     };
     let outcome = execute_fragment(ctx, setup, verts, bary, &centre, px.max(0) as u32, py.max(0) as u32, prim_index, front_facing, &ExecMode::CaptureOnly);
     let map = std::rc::Rc::new(outcome.captures);
