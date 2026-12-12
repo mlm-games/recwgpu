@@ -739,12 +739,13 @@ pub(crate) struct DrawCtx {
     pub(crate) blend_constant: wgpu::Color,
     pub(crate) stencil_reference: u32,
     pub(crate) frag_shared: Option<Arc<ExecShared>>,
-    pub(crate) frag_entry: Option<(usize, naga::ir::EntryPoint)>,
+    pub(crate) frag_entry: Option<(usize, Arc<naga::ir::EntryPoint>)>,
     pub(crate) frag_failed: bool,
     pub(crate) frag_interp: HashMap<u32, Option<Interpolation>>,
     pub(crate) frag_capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
     pub(crate) frag_tile_ok: bool,
     pub(crate) frag_has_deriv: bool,
+    pub(crate) frag_solid: bool,
 }
 
 pub(crate) enum PrimKind {
@@ -1102,33 +1103,310 @@ fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencil
     }
 }
 
+pub(crate) fn analyze_fragment(
+    module: &Module,
+    entry_name: &str,
+) -> (bool, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool) {
+    let keys = collect_capture_keys(module);
+    let has_deriv = !keys.is_empty() || module_has_derivative(module);
+    let tile_ok = has_deriv
+        && std::env::var("RECWGPU_DISABLE_TILE_DERIVATIVES").as_deref() != Ok("1")
+        && !keys.is_empty()
+        && !module_has_side_effects(module)
+        && keys.iter().all(|k| operand_clean(module, *k));
+    let solid = compute_solid(module, entry_name);
+    let capture_keys = if keys.is_empty() { None } else { Some(Arc::new(keys)) };
+    (solid, capture_keys, tile_ok, has_deriv)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct FuncSummary {
+    return_tainted: bool,
+    control_tainted: bool,
+}
+
+#[derive(Default)]
+struct ArenaAnalysis {
+    return_tainted: bool,
+    control_tainted: bool,
+}
+
+fn pointer_root_local(expr: &Expression, arena: &Arena<Expression>) -> Option<usize> {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                cur = &arena[*base];
+            }
+            Expression::LocalVariable(l) => return Some(l.index()),
+            _ => return None,
+        }
+    }
+}
+
+fn analyze_arena(
+    module: &Module,
+    arena: &Arena<Expression>,
+    body: &naga::ir::Block,
+    arg_taints: &HashMap<usize, Vec<Vec<usize>>>,
+    summaries: &HashMap<usize, FuncSummary>,
+) -> ArenaAnalysis {
+    let mut tainted: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut tainted_locals: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut out = ArenaAnalysis::default();
+    for _ in 0..100 {
+        let before = (tainted.len(), tainted_locals.len(), out.return_tainted, out.control_tainted);
+        for (h, e) in arena.iter() {
+            if tainted.contains(&h.index()) {
+                continue;
+            }
+            let t = match e {
+                Expression::FunctionArgument(i) => arg_taints.get(&(*i as usize)).is_some_and(|v| !v.is_empty()),
+                Expression::AccessIndex { .. } => match resolve_arg_path(e, arena) {
+                    Some((argi, path)) => arg_taints
+                        .get(&argi)
+                        .is_some_and(|leaves| leaves.iter().any(|leaf| { let n = leaf.len().min(path.len()); leaf[..n] == path[..n] })),
+                    None => expr_children(e, true).0.iter().any(|c| tainted.contains(c)),
+                },
+                Expression::LocalVariable(l) => tainted_locals.contains(&l.index()),
+                Expression::Derivative { .. } => true,
+                Expression::ImageSample { level, .. } if matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }) => true,
+                Expression::GlobalVariable(g) => matches!(
+                    module.global_variables[*g].space,
+                    naga::ir::AddressSpace::Private | naga::ir::AddressSpace::WorkGroup
+                ),
+                Expression::WorkGroupUniformLoadResult { .. } => true,
+                _ => expr_children(e, true).0.iter().any(|c| tainted.contains(c)),
+            };
+            if t {
+                tainted.insert(h.index());
+            }
+        }
+        walk_taint_block(body, arena, summaries, &mut tainted, &mut tainted_locals, false, &mut out);
+        if (tainted.len(), tainted_locals.len(), out.return_tainted, out.control_tainted) == before {
+            break;
+        }
+    }
+    out
+}
+
+fn resolve_arg_path(expr: &Expression, arena: &Arena<Expression>) -> Option<(usize, Vec<usize>)> {
+    let mut path: Vec<usize> = Vec::new();
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expression::AccessIndex { base, index } => {
+                path.push(*index as usize);
+                cur = &arena[*base];
+            }
+            Expression::FunctionArgument(i) => {
+                path.reverse();
+                return Some((*i as usize, path));
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_taint_block(
+    block: &naga::ir::Block,
+    arena: &Arena<Expression>,
+    summaries: &HashMap<usize, FuncSummary>,
+    tainted: &mut std::collections::HashSet<usize>,
+    tainted_locals: &mut std::collections::HashSet<usize>,
+    ctx_tainted: bool,
+    out: &mut ArenaAnalysis,
+) {
+    use naga::ir::Statement::*;
+    for stmt in block.iter() {
+        match stmt {
+            Store { pointer, value } => {
+                if tainted.contains(&value.index()) {
+                    if let Some(l) = pointer_root_local(&arena[*pointer], arena) {
+                        tainted_locals.insert(l);
+                    }
+                }
+            }
+            Call { function, arguments, result } => {
+                let any_tainted = arguments.iter().any(|a| tainted.contains(&a.index()));
+                match summaries.get(&function.index()) {
+                    Some(s) => {
+                        if any_tainted && s.return_tainted {
+                            if let Some(r) = result {
+                                tainted.insert(r.index());
+                            }
+                        }
+                        if any_tainted && s.control_tainted {
+                            out.control_tainted = true;
+                        }
+                    }
+                    None => {
+                        if let Some(r) = result {
+                            tainted.insert(r.index());
+                        }
+                    }
+                }
+            }
+            Return { value } => {
+                if let Some(v) = value {
+                    if tainted.contains(&v.index()) {
+                        out.return_tainted = true;
+                        if ctx_tainted {
+                            out.control_tainted = true;
+                        }
+                    }
+                }
+            }
+            Kill => {
+                if ctx_tainted {
+                    out.control_tainted = true;
+                }
+            }
+            If { condition, accept, reject } => {
+                let c = ctx_tainted || tainted.contains(&condition.index());
+                walk_taint_block(accept, arena, summaries, tainted, tainted_locals, c, out);
+                walk_taint_block(reject, arena, summaries, tainted, tainted_locals, c, out);
+            }
+            Loop { body, continuing, .. } => {
+                walk_taint_block(body, arena, summaries, tainted, tainted_locals, ctx_tainted, out);
+                walk_taint_block(continuing, arena, summaries, tainted, tainted_locals, ctx_tainted, out);
+            }
+            Switch { selector, cases } => {
+                let c = ctx_tainted || tainted.contains(&selector.index());
+                for case in cases {
+                    walk_taint_block(&case.body, arena, summaries, tainted, tainted_locals, c, out);
+                }
+            }
+            Block(b) => walk_taint_block(b, arena, summaries, tainted, tainted_locals, ctx_tainted, out),
+            _ => {}
+        }
+    }
+}
+
+fn is_int_scalar(module: &Module, ty: Handle<naga::ir::Type>) -> bool {
+    use naga::ir::TypeInner::*;
+    match &module.types[ty].inner {
+        Scalar(s) => matches!(s.kind, naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool),
+        Vector { scalar, .. } => matches!(scalar.kind, naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool),
+        Matrix { scalar, .. } => matches!(scalar.kind, naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool),
+        _ => false,
+    }
+}
+
+fn entry_tainted_args(module: &Module, entry: &naga::ir::EntryPoint) -> HashMap<usize, Vec<Vec<usize>>> {
+    let mut map: HashMap<usize, Vec<Vec<usize>>> = HashMap::new();
+    for (i, arg) in entry.function.arguments.iter().enumerate() {
+        let mut leaves: Vec<Vec<usize>> = Vec::new();
+        let mut path: Vec<usize> = Vec::new();
+        collect_tainted_leaves(module, arg.ty, arg.binding.as_ref(), &mut path, &mut leaves);
+        if !leaves.is_empty() {
+            map.insert(i, leaves);
+        }
+    }
+    map
+}
+
+fn collect_tainted_leaves(
+    module: &Module,
+    ty: Handle<naga::ir::Type>,
+    binding: Option<&Binding>,
+    path: &mut Vec<usize>,
+    out: &mut Vec<Vec<usize>>,
+) {
+    if let Some(b) = binding {
+        let leaf_tainted = match b {
+            Binding::Location { interpolation, .. } => {
+                !(matches!(interpolation, Some(Interpolation::Flat)) || is_int_scalar(module, ty))
+            }
+            Binding::BuiltIn(bi) => matches!(
+                bi,
+                BuiltIn::Position { .. } | BuiltIn::Barycentric { .. } | BuiltIn::PointCoord | BuiltIn::LocalInvocationId | BuiltIn::LocalInvocationIndex
+            ),
+            _ => false,
+        };
+        if leaf_tainted {
+            out.push(path.clone());
+            return;
+        }
+    }
+    if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+        for (mi, m) in members.iter().enumerate() {
+            path.push(mi);
+            collect_tainted_leaves(module, m.ty, m.binding.as_ref(), path, out);
+            path.pop();
+        }
+    }
+}
+
+fn block_has_atomic_or_image_store(block: &naga::ir::Block) -> bool {
+    use naga::ir::Statement::*;
+    block.iter().any(|stmt| match stmt {
+        Atomic { .. } | ImageStore { .. } => true,
+        Block(b) => block_has_atomic_or_image_store(b),
+        If { accept, reject, .. } => block_has_atomic_or_image_store(accept) || block_has_atomic_or_image_store(reject),
+        Loop { body, continuing, .. } => block_has_atomic_or_image_store(body) || block_has_atomic_or_image_store(continuing),
+        Switch { cases, .. } => cases.iter().any(|c| block_has_atomic_or_image_store(&c.body)),
+        _ => false,
+    })
+}
+
+fn compute_solid(module: &Module, entry_name: &str) -> bool {
+    if module_has_side_effects(module) {
+        return false;
+    }
+    let has_atomic = module.entry_points.iter().any(|e| block_has_atomic_or_image_store(&e.function.body))
+        || module.functions.iter().any(|(_, f)| block_has_atomic_or_image_store(&f.body));
+    if has_atomic {
+        return false;
+    }
+    let Some((_, entry)) = find_entry(module, naga::ShaderStage::Fragment, entry_name) else {
+        return false;
+    };
+    let mut summaries: HashMap<usize, FuncSummary> = HashMap::new();
+    for _ in 0..(module.functions.len() * 2 + 2) {
+        let mut changed = false;
+        for (h, f) in module.functions.iter() {
+            let seeds: HashMap<usize, Vec<Vec<usize>>> = (0..f.arguments.len()).map(|i| (i, vec![Vec::new()])).collect();
+            let a = analyze_arena(module, &f.expressions, &f.body, &seeds, &summaries);
+            let s = FuncSummary { return_tainted: a.return_tainted, control_tainted: a.control_tainted };
+            match summaries.get(&h.index()) {
+                Some(old) if *old == s => {}
+                _ => {
+                    summaries.insert(h.index(), s);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let seeds = entry_tainted_args(module, entry);
+    let a = analyze_arena(module, &entry.function.expressions, &entry.function.body, &seeds, &summaries);
+!a.return_tainted && !a.control_tainted
+}
+
 fn build_frag_ctx(
     pipeline: &RenderPipelineBody,
     snap: &DrawSnapshot,
-) -> (Option<Arc<ExecShared>>, Option<(usize, naga::ir::EntryPoint)>, bool, HashMap<u32, Option<Interpolation>>, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool) {
+) -> (Option<Arc<ExecShared>>, Option<(usize, Arc<naga::ir::EntryPoint>)>, bool, HashMap<u32, Option<Interpolation>>, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool, bool) {
     let Some(frag) = &pipeline.fragment else {
-        return (None, None, false, HashMap::new(), None, false, false);
+        return (None, None, false, HashMap::new(), None, false, false, false);
     };
     let Some(fmodule) = frag.module.module.clone() else {
-        return (None, None, true, HashMap::new(), None, false, false);
+        return (None, None, true, HashMap::new(), None, false, false, false);
     };
     let Some((idx, entry)) = find_entry(&fmodule, naga::ShaderStage::Fragment, &frag.entry_point) else {
-        return (None, None, true, HashMap::new(), None, false, false);
+        return (None, None, true, HashMap::new(), None, false, false, false);
     };
     let mut interp_map: HashMap<u32, Option<Interpolation>> = HashMap::new();
     for arg in &entry.function.arguments {
         collect_interp_map(&fmodule, arg.ty, arg.binding.as_ref(), &mut interp_map);
     }
     let shared = make_shared(fmodule.clone(), &snap.bind_groups, Some(&pipeline.layout), &frag.constants, &snap.immediates);
-    let keys = collect_capture_keys(&fmodule);
-    let has_deriv = !keys.is_empty() || module_has_derivative(&fmodule);
-    let capture_keys = if keys.is_empty() { None } else { Some(Arc::new(keys.clone())) };
-    let tile_ok = has_deriv
-        && std::env::var("RECWGPU_DISABLE_TILE_DERIVATIVES").as_deref() != Ok("1")
-        && !keys.is_empty()
-        && !module_has_side_effects(&fmodule)
-        && keys.iter().all(|k| operand_clean(&fmodule, *k));
-    (Some(shared), Some((idx, entry.clone())), false, interp_map, capture_keys, tile_ok, has_deriv)
+    let solid = frag.solid && std::env::var("RECWGPU_DISABLE_SPAN").as_deref() != Ok("1");
+    (Some(shared), Some((idx, Arc::new(entry.clone()))), false, interp_map, frag.capture_keys.clone(), frag.tile_ok, frag.has_deriv, solid)
 }
 
 fn collect_capture_keys(module: &Module) -> std::collections::HashSet<CaptureKey> {
@@ -1244,8 +1522,7 @@ fn pointer_root_global(expr: &Expression, arena: &Arena<Expression>) -> Option<H
     loop {
         match cur {
             Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
-                let next: &Expression = &arena[*base];
-                cur = next;
+                cur = &arena[*base];
             }
             Expression::GlobalVariable(g) => return Some(*g),
             _ => return None,
@@ -1351,7 +1628,7 @@ fn collect_draw(
     let mut seq: Vec<ClipVert> = Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
     let mut seq_meta: Vec<(u32, u32)> = Vec::new(); // (vertex_index, instance_index) per seq item, flattened per instance loop below
 
-    let (frag_shared, frag_entry, frag_failed, frag_interp, frag_capture_keys, frag_tile_ok, frag_has_deriv) = build_frag_ctx(&pipeline, snap);
+    let (frag_shared, frag_entry, frag_failed, frag_interp, frag_capture_keys, frag_tile_ok, frag_has_deriv, frag_solid) = build_frag_ctx(&pipeline, snap);
     let ctx = Arc::new(DrawCtx {
         pipeline: pipeline.clone(),
         module: module.clone(),
@@ -1371,6 +1648,7 @@ fn collect_draw(
         frag_capture_keys,
         frag_tile_ok,
         frag_has_deriv,
+        frag_solid,
     });
 
     for &instance_index in &instance_indices {
@@ -1661,6 +1939,78 @@ fn to_screen(v: &ClipVert, viewport: (f32, f32, f32, f32, f32, f32)) -> ScreenVe
     }
 }
 
+fn bary_at_pixel(verts: &[ScreenVert; 3], area: f32, px: i32, py: i32) -> [f32; 3] {
+    let cx = px as f32 + 0.5;
+    let cy = py as f32 + 0.5;
+    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) / area;
+    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) / area;
+    [l0, l1, 1.0 - l0 - l1]
+}
+
+fn row_span_cover(verts: &[ScreenVert; 3], area: f32, py: i32, min_x: i32, max_x: i32) -> Option<(i32, i32)> {
+    let inside = |px: i32| bary_at_pixel(verts, area, px, py).iter().all(|l| *l >= 0.0);
+    let b0 = bary_at_pixel(verts, area, min_x, py);
+    let slopes = [
+        (verts[1].y - verts[2].y) / area,
+        (verts[2].y - verts[0].y) / area,
+        (verts[0].y - verts[1].y) / area,
+    ];
+    let mut lo = min_x as f32;
+    let mut hi = max_x as f32;
+    for i in 0..3 {
+        let sl = slopes[i];
+        if sl > 1e-12 {
+            let cross = (min_x as f32 + 0.5) - b0[i] / sl - 0.5;
+            if cross > lo {
+                lo = cross;
+            }
+        } else if sl < -1e-12 {
+            let cross = (min_x as f32 + 0.5) - b0[i] / sl - 0.5;
+            if cross < hi {
+                hi = cross;
+            }
+        }
+    }
+    let mut x0 = (lo.ceil() as i32).clamp(min_x, max_x);
+    let mut x1 = ((hi.floor() as i32) + 1).clamp(min_x, max_x);
+    while x0 < max_x && !inside(x0) {
+        x0 += 1;
+    }
+    while x0 > min_x && inside(x0 - 1) {
+        x0 -= 1;
+    }
+    while x1 > min_x && !inside(x1 - 1) {
+        x1 -= 1;
+    }
+    while x1 < max_x && inside(x1) {
+        x1 += 1;
+    }
+    if x1 <= x0 { None } else { Some((x0, x1)) }
+}
+
+fn solid_samples_targets(ctx: &DrawCtx, targets: &[Option<TargetInfo>], depth_target: Option<&TargetInfo>) -> bool {
+    let mut tex_ids: Vec<usize> = Vec::new();
+    for t in targets.iter().flatten() {
+        tex_ids.push(Arc::as_ptr(&t.tex) as usize);
+    }
+    if let Some(dt) = depth_target {
+        tex_ids.push(Arc::as_ptr(&dt.tex) as usize);
+    }
+    if tex_ids.is_empty() {
+        return false;
+    }
+    for (body, _) in ctx.bind_groups.values() {
+        for r in body.entries.values() {
+            if let BoundResource::TextureView(v) = r {
+                if tex_ids.contains(&(Arc::as_ptr(&v.texture) as usize)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn rasterize_triangle_band(
     state: &Arc<DeviceState>,
     ctx: &DrawCtx,
@@ -1699,6 +2049,30 @@ fn rasterize_triangle_band(
     let max_x = (verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(ctx.scissor.0 as i32 + ctx.scissor.2 as i32).min(tw as i32);
     let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
     if area == 0.0 || min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    if ctx.frag_solid && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
+        let mut spans: Vec<(i32, i32, i32)> = Vec::new();
+        for py in min_y..max_y {
+            if let Some((x0, x1)) = row_span_cover(&verts, area, py, min_x, max_x) {
+                spans.push((py, x0, x1));
+            }
+        }
+        if spans.is_empty() {
+            return;
+        }
+        let (py0, x00, _) = spans[0];
+        let bary0 = bary_at_pixel(&verts, area, x00, py0);
+        let centre0 = interp_screen(&verts, bary0);
+        let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front) else {
+            return;
+        };
+        if outcome.killed || outcome.failed {
+            return;
+        }
+        for (py, x0, x1) in spans {
+            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+        }
         return;
     }
     if ctx.frag_tile_ok && area.abs() >= 1e-12 {
@@ -1772,4 +2146,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{present_surface, shade_and_write, shade_quad_tile, TilePixel};
+pub(crate) use crate::shade::{execute_once, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, TilePixel};

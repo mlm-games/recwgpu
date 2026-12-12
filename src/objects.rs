@@ -638,11 +638,24 @@ pub fn render_pipeline_body(
             })
         })
         .collect();
-    let fragment = desc.fragment.as_ref().map(|f| FragmentStateOwned {
-        module: expand_module_public(f.module),
-        entry_point: f.entry_point.unwrap_or("main").to_string(),
-        targets: f.targets.iter().map(|t| t.clone()).collect(),
-        constants: constants_map(&f.compilation_options),
+    let fragment = desc.fragment.as_ref().map(|f| {
+        let module_body = expand_module_public(f.module);
+        let entry_point = f.entry_point.unwrap_or("main").to_string();
+        let (solid, capture_keys, tile_ok, has_deriv) = module_body
+            .module
+            .as_ref()
+            .map(|m| crate::raster::analyze_fragment(m, &entry_point))
+            .unwrap_or((false, None, false, false));
+        FragmentStateOwned {
+            module: module_body,
+            entry_point,
+            targets: f.targets.iter().map(|t| t.clone()).collect(),
+            constants: constants_map(&f.compilation_options),
+            solid,
+            capture_keys,
+            tile_ok,
+            has_deriv,
+        }
     });
     Arc::new(RenderPipelineBody {
         label: desc.label.map(|s| s.to_string()),

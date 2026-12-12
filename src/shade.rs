@@ -120,7 +120,7 @@ pub(crate) enum ExecMode {
 pub(crate) struct FragSetup {
     fmodule: Arc<naga::Module>,
     fentry_idx: usize,
-    fentry: naga::ir::EntryPoint,
+    fentry: Arc<naga::ir::EntryPoint>,
     shared: Arc<ExecShared>,
 }
 
@@ -453,6 +453,215 @@ pub(crate) fn shade_quad_tile(
     }
 }
 
+fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, format: wgpu::TextureFormat) -> f32 {
+    let denom = (verts[1].y - verts[2].y) * (verts[0].x - verts[2].x)
+        + (verts[2].y - verts[0].y) * (verts[1].x - verts[2].x);
+    let (dzdx, dzdy) = if denom.abs() < 1e-12 {
+        (0.0, 0.0)
+    } else {
+        let dzdx = ((verts[1].y - verts[2].y) * (verts[0].depth01 - verts[2].depth01)
+            + (verts[2].y - verts[0].y) * (verts[1].depth01 - verts[2].depth01))
+            / denom;
+        let dzdy = ((verts[2].x - verts[1].x) * (verts[0].depth01 - verts[2].depth01)
+            + (verts[0].x - verts[2].x) * (verts[1].depth01 - verts[2].depth01))
+            / denom;
+        (dzdx, dzdy)
+    };
+    let slope = dzdx.abs().max(dzdy.abs());
+    let r: f32 = match format {
+        wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8 => {
+            f32::from_bits(0x39800000)
+        }
+        _ => 1.0 / 16777216.0,
+    };
+    let mut bias = ds.bias.constant as f32 * r + ds.bias.slope_scale * slope;
+    if ds.bias.clamp > 0.0 {
+        bias = bias.clamp(0.0, ds.bias.clamp);
+    }
+    bias
+}
+
+pub(crate) fn execute_once(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    bary: [f32; 3],
+    centre: &ScreenVert,
+    px: u32,
+    py: u32,
+    prim_index: u32,
+    front_facing: bool,
+) -> Option<FragOutcome> {
+    if ctx.frag_failed {
+        return None;
+    }
+    let setup = frag_setup(ctx)?;
+    Some(execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy))
+}
+
+pub(crate) fn solid_span_depth_ok(ctx: &DrawCtx, depth_target: Option<&TargetInfo>) -> bool {
+    let pipeline = &ctx.pipeline;
+    if pipeline.fragment.is_none() {
+        return false;
+    }
+    let Some(dt) = depth_target else { return true };
+    let Some(ds) = &pipeline.depth_stencil else { return true };
+    if !matches!(ds.depth_compare, None | Some(wgpu::CompareFunction::Always)) {
+        return false;
+    }
+    if tex::is_stencil(dt.tex.format) {
+        let keep = |s: &wgpu::StencilFaceState| {
+            s.compare == wgpu::CompareFunction::Always
+                && s.fail_op == wgpu::StencilOperation::Keep
+                && s.pass_op == wgpu::StencilOperation::Keep
+                && s.depth_fail_op == wgpu::StencilOperation::Keep
+        };
+        if !(keep(&ds.stencil.front) && keep(&ds.stencil.back)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn with_texel_segment<F: FnOnce(&mut [u8])>(target: &TargetInfo, x0: u32, x1: u32, py: u32, f: F) {
+    let tex = &target.tex;
+    let Some(level) = tex.level(target.mip) else { return };
+    let off = tex::texel_offset(tex, target.mip, x0, py, target.layer);
+    let len = ((x1 - x0) as usize) * texel_bytes(tex.format);
+    if let Some((base, blen)) = tex::band_acquire_write(level, py) {
+        if off >= blen {
+            return;
+        }
+        let end = (off + len).min(blen);
+        let seg: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base.add(off), end - off) };
+        f(seg);
+        return;
+    }
+    let mut data = level.data.lock().unwrap();
+    if off >= data.len() {
+        return;
+    }
+    let end = (off + len).min(data.len());
+    f(&mut data[off..end]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_span_write(
+    target: &TargetInfo,
+    target_state: &wgpu::ColorTargetState,
+    color: [f32; 4],
+    src1: Option<[f32; 4]>,
+    blend_constant: wgpu::Color,
+    x0: u32,
+    x1: u32,
+    py: u32,
+) {
+    let tex = &target.tex;
+    if tex::is_bc(tex.format) || tex::is_depth(tex.format) || tex::is_stencil(tex.format) {
+        return;
+    }
+    let per_pixel = |x0: u32, x1: u32| {
+        for px in x0..x1 {
+            blend_write(target, target_state, color, src1, blend_constant, px, py);
+        }
+    };
+    if !matches!(tex.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm)
+        || target_state.write_mask != wgpu::ColorWrites::ALL
+        || x1 <= x0
+    {
+        per_pixel(x0, x1);
+        return;
+    }
+    let enc = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let src_px: [u8; 4] = if tex.format == wgpu::TextureFormat::Bgra8Unorm {
+        [enc(color[2]), enc(color[1]), enc(color[0]), enc(color[3])]
+    } else {
+        [enc(color[0]), enc(color[1]), enc(color[2]), enc(color[3])]
+    };
+    match &target_state.blend {
+        None => {
+            with_texel_segment(target, x0, x1, py, |seg| {
+                for chunk in seg.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&src_px);
+                }
+            });
+        }
+        Some(blend) => {
+            let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
+                && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            let is_plus = blend.color.src_factor == wgpu::BlendFactor::One
+                && blend.color.dst_factor == wgpu::BlendFactor::One
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::One
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            if is_premult || is_plus {
+                let mode = if is_premult { crate::blend::U8Blend::SrcOverPremult } else { crate::blend::U8Blend::Plus };
+                with_texel_segment(target, x0, x1, py, |seg| {
+                    let mut src_row = vec![0u8; seg.len()];
+                    for chunk in src_row.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&src_px);
+                    }
+                    crate::blend::blend_span(seg, &src_row, mode);
+                });
+            } else {
+                per_pixel(x0, x1);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_solid_span(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    outcome: &FragOutcome,
+    x0: u32,
+    x1: u32,
+    py: u32,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    occlusion_counter: &Arc<AtomicU64>,
+) {
+    if outcome.killed || outcome.failed || x1 <= x0 {
+        return;
+    }
+    let pipeline = &ctx.pipeline;
+    if let (Some(dt), Some(ds)) = (depth_target, pipeline.depth_stencil.as_ref()) {
+        if ds.depth_write_enabled.unwrap_or(false) {
+            let bias = depth_bias_const(verts, ds, dt.tex.format);
+            for px in x0..x1 {
+                let d = outcome.frag_depth.unwrap_or_else(|| {
+                    let (bary, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 0.5);
+                    centre_at(verts, bary).2
+                });
+                tex::depth_write(&dt.tex, dt.mip, px, py, dt.layer, (d + bias).clamp(0.0, 1.0));
+            }
+        }
+    }
+    occlusion_counter.fetch_add((x1 - x0) as u64, Ordering::Relaxed);
+    let Some(frag) = &pipeline.fragment else { return };
+    for (i, target) in targets.iter().enumerate() {
+        let Some(target) = target else { continue };
+        let Some(state_opt) = frag.targets.get(i) else { continue };
+        let Some(target_state) = state_opt else { continue };
+        let Some(color) = outcome.colors.get(&(i as u32)) else { continue };
+        blend_span_write(
+            target,
+            target_state,
+            *color,
+            outcome.second.get(&(i as u32)).copied(),
+            ctx.blend_constant,
+            x0,
+            x1,
+            py,
+        );
+    }
+}
+
 fn depth_stencil_test(
     pipeline: &Arc<RenderPipelineBody>,
     ds: Option<&wgpu::DepthStencilState>,
@@ -469,33 +678,7 @@ fn depth_stencil_test(
     let mip = target.mip;
     let layer = target.layer;
     // slope bias
-    let biased = {
-        let denom = (verts[1].y - verts[2].y) * (verts[0].x - verts[2].x)
-            + (verts[2].y - verts[0].y) * (verts[1].x - verts[2].x);
-        let (dzdx, dzdy) = if denom.abs() < 1e-12 {
-            (0.0, 0.0)
-        } else {
-            let dzdx = ((verts[1].y - verts[2].y) * (verts[0].depth01 - verts[2].depth01)
-                + (verts[2].y - verts[0].y) * (verts[1].depth01 - verts[2].depth01))
-                / denom;
-            let dzdy = ((verts[2].x - verts[1].x) * (verts[0].depth01 - verts[2].depth01)
-                + (verts[0].x - verts[2].x) * (verts[1].depth01 - verts[2].depth01))
-                / denom;
-            (dzdx, dzdy)
-        };
-        let slope = dzdx.abs().max(dzdy.abs());
-        let r: f32 = match tex.format {
-            wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8 => {
-                f32::from_bits(0x39800000)
-            }
-            _ => 1.0 / 16777216.0,
-        };
-        let mut bias = ds.bias.constant as f32 * r + ds.bias.slope_scale * slope;
-        if ds.bias.clamp > 0.0 {
-            bias = bias.clamp(0.0, ds.bias.clamp);
-        }
-        (depth + bias).clamp(0.0, 1.0)
-    };
+    let biased = (depth + depth_bias_const(verts, ds, tex.format)).clamp(0.0, 1.0);
     let _ = pipeline;
     let face = if front_facing { &ds.stencil.front } else { &ds.stencil.back };
     let read_mask = ds.stencil.read_mask;
