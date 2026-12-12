@@ -2,8 +2,12 @@ use std::time::Instant;
 
 const W: u32 = 1280;
 const H: u32 = 720;
-const QUADS: u32 = 4000;
-const FRAMES: u32 = 20;
+fn quads() -> u32 {
+    std::env::var("BENCH_QUADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000)
+}
+fn frames() -> u32 {
+    std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(20)
+}
 
 const SHADER: &str = r#"
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) xywh: vec4<f32>, @location(1) color: vec4<f32> };
@@ -47,8 +51,8 @@ fn make_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgp
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         (state >> 8) as f32 / 16777216.0
     };
-    let mut verts = Vec::with_capacity((QUADS * 8) as usize);
-    for _ in 0..QUADS {
+    let mut verts = Vec::with_capacity((quads() * 8) as usize);
+    for _ in 0..quads() {
         let cx = next() * 2.0 - 1.0;
         let cy = next() * 2.0 - 1.0;
         let sx = 0.01 + next() * 0.06;
@@ -110,15 +114,15 @@ fn make_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgp
 fn run_frames(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Texture, vbuffer: &wgpu::Buffer, pipeline: &wgpu::RenderPipeline) -> f64 {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     // warmup
-    for _ in 0..2 {
+    for _ in 0..1 {
         render_one(device, queue, &view, vbuffer, pipeline);
     }
     let start = Instant::now();
-    for _ in 0..FRAMES {
+    for _ in 0..frames() {
         render_one(device, queue, &view, vbuffer, pipeline);
     }
     let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-    start.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64
+    start.elapsed().as_secs_f64() * 1000.0 / frames().max(1) as f64
 }
 
 fn render_one(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView, vbuffer: &wgpu::Buffer, pipeline: &wgpu::RenderPipeline) {
@@ -142,7 +146,7 @@ fn render_one(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureVi
         });
         pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(0, vbuffer.slice(..));
-        pass.draw(0..6, 0..QUADS);
+        pass.draw(0..6, 0..quads());
     }
     queue.submit([encoder.finish()]);
 }
@@ -167,7 +171,7 @@ fn recwgpu_device(threads: usize) -> (wgpu::Device, wgpu::Queue) {
 }
 
 fn main() {
-    println!("scene: {W}x{H}, {QUADS} SDF quads, {FRAMES} frames ({} = submit+poll)", "avg ms/frame");
+    println!("scene: {W}x{H}, {} SDF quads, {} frames (avg ms/frame = submit+poll)", quads(), frames());
     for (label, threads) in [("recwgpu 1 thread", 1usize), ("recwgpu auto threads", 0usize)] {
         let (device, queue) = recwgpu_device(threads);
         let (target, vbuffer, pipeline) = make_scene(&device, &queue);
@@ -206,7 +210,7 @@ fn main() {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
             (state >> 8) as f64 / 16777216.0
         };
-        let rects: Vec<Rect> = (0..QUADS)
+        let rects: Vec<Rect> = (0..quads())
             .map(|_| {
                 let x = next() * W as f64;
                 let y = next() * H as f64;

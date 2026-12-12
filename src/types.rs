@@ -287,6 +287,7 @@ pub struct FragmentStateOwned {
     pub module: Arc<ShaderModuleBody>,
     pub entry_point: String,
     pub targets: Vec<Option<wgpu::ColorTargetState>>,
+    pub constants: HashMap<String, f64>,
 }
 
 #[derive(Debug)]

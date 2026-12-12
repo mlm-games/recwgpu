@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use naga::ir::{Binding, BuiltIn};
+use naga::ir::{Binding, BuiltIn, Interpolation};
 use naga::{Arena, Module};
 use naga::Handle;
 use wgpu::custom::*;
@@ -738,6 +738,10 @@ pub(crate) struct DrawCtx {
     pub(crate) scissor: (u32, u32, u32, u32),
     pub(crate) blend_constant: wgpu::Color,
     pub(crate) stencil_reference: u32,
+    pub(crate) frag_shared: Option<Arc<ExecShared>>,
+    pub(crate) frag_entry: Option<(usize, naga::ir::EntryPoint)>,
+    pub(crate) frag_failed: bool,
+    pub(crate) frag_interp: HashMap<u32, Option<Interpolation>>,
 }
 
 pub(crate) enum PrimKind {
@@ -1060,6 +1064,43 @@ fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencil
     }
 }
 
+fn build_frag_ctx(
+    pipeline: &RenderPipelineBody,
+    snap: &DrawSnapshot,
+) -> (Option<Arc<ExecShared>>, Option<(usize, naga::ir::EntryPoint)>, bool, HashMap<u32, Option<Interpolation>>) {
+    let Some(frag) = &pipeline.fragment else {
+        return (None, None, false, HashMap::new());
+    };
+    let Some(fmodule) = frag.module.module.clone() else {
+        return (None, None, true, HashMap::new());
+    };
+    let Some((idx, entry)) = find_entry(&fmodule, naga::ShaderStage::Fragment, &frag.entry_point) else {
+        return (None, None, true, HashMap::new());
+    };
+    let mut interp_map: HashMap<u32, Option<Interpolation>> = HashMap::new();
+    for arg in &entry.function.arguments {
+        collect_interp_map(&fmodule, arg.ty, arg.binding.as_ref(), &mut interp_map);
+    }
+    let shared = make_shared(fmodule.clone(), &snap.bind_groups, Some(&pipeline.layout), &frag.constants, &snap.immediates);
+    (Some(shared), Some((idx, entry.clone())), false, interp_map)
+}
+
+fn collect_interp_map(
+    module: &Module,
+    ty: naga::Handle<naga::ir::Type>,
+    binding: Option<&Binding>,
+    out: &mut HashMap<u32, Option<Interpolation>>,
+) {
+    if let Some(Binding::Location { location, interpolation, .. }) = binding {
+        out.entry(*location).or_insert(*interpolation);
+    }
+    if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+        for m in members {
+            collect_interp_map(module, m.ty, m.binding.as_ref(), out);
+        }
+    }
+}
+
 fn collect_draw(
     state: &Arc<DeviceState>,
     snap: &DrawSnapshot,
@@ -1115,6 +1156,7 @@ fn collect_draw(
     let mut seq: Vec<ClipVert> = Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
     let mut seq_meta: Vec<(u32, u32)> = Vec::new(); // (vertex_index, instance_index) per seq item, flattened per instance loop below
 
+    let (frag_shared, frag_entry, frag_failed, frag_interp) = build_frag_ctx(&pipeline, snap);
     let ctx = Arc::new(DrawCtx {
         pipeline: pipeline.clone(),
         module: module.clone(),
@@ -1127,6 +1169,10 @@ fn collect_draw(
         scissor: snap.bits.scissor.unwrap_or((0, 0, full_dims.0, full_dims.1)),
         blend_constant: snap.bits.blend_constant,
         stencil_reference: snap.bits.stencil_reference,
+        frag_shared,
+        frag_entry,
+        frag_failed,
+        frag_interp,
     });
 
     for &instance_index in &instance_indices {

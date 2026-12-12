@@ -61,8 +61,7 @@ fn bary_at(verts: &[ScreenVert; 3], px: f32, py: f32) -> ([f32; 3], f32) {
 }
 
 fn interp_varyings(
-    module: &naga::Module,
-    entry: &naga::ir::EntryPoint,
+    interp_map: &HashMap<u32, Option<Interpolation>>,
     verts: &[ScreenVert; 3],
     bary: [f32; 3],
 ) -> HashMap<u32, Val> {
@@ -71,7 +70,7 @@ fn interp_varyings(
     for (loc, va) in &verts[0].clip.varyings {
         let vb = verts[1].clip.varyings.get(loc).unwrap_or(va);
         let vc = verts[2].clip.varyings.get(loc).unwrap_or(va);
-        let interpolation = fragment_interpolation(module, entry, *loc);
+        let interpolation = interp_map.get(loc).copied().flatten();
         let is_flat = matches!(interpolation, Some(Interpolation::Flat))
             || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
         out.insert(
@@ -120,8 +119,6 @@ pub(crate) fn shade_and_write(
 ) {
     let pipeline = &ctx.pipeline;
     let module = &ctx.module;
-    let bind_groups = &ctx.bind_groups;
-    let immediates = &ctx.immediates;
     let blend_constant = ctx.blend_constant;
     let stencil_reference = ctx.stencil_reference;
     let scissor = ctx.scissor;
@@ -141,21 +138,14 @@ pub(crate) fn shade_and_write(
         }
         return;
     };
-    let Some(fmodule) = frag.module.module.clone() else {
-        state.note_unsupported(format!("fragment shader failed to parse: {:?}", frag.module.error));
+    if ctx.frag_failed {
         return;
+    }
+    let (fmodule, fentry_idx, fentry_owned, shared) = match (&ctx.frag_shared, &ctx.frag_entry) {
+        (Some(shared), Some((idx, entry))) => (shared.module.clone(), *idx, entry.clone(), shared.clone()),
+        _ => return,
     };
-    let Some((fentry_idx, fentry)) = fmodule
-        .entry_points
-        .iter()
-        .enumerate()
-        .find(|(_, e)| e.stage == naga::ShaderStage::Fragment && e.name == frag.entry_point)
-        .map(|(i, e)| (i, e.clone()))
-    else {
-        state.note_unsupported(format!("fragment entry {} not found", frag.entry_point));
-        return;
-    };
-    let fentry = &fentry;
+    let fentry = &fentry_owned;
 
     let area_for_interp = {
         let a = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
@@ -164,7 +154,7 @@ pub(crate) fn shade_and_write(
     let varyings = if area_for_interp < 1e-12 {
         centre.clip.varyings.clone()
     } else {
-        interp_varyings(&fmodule, fentry, &verts, bary)
+        interp_varyings(&ctx.frag_interp, &verts, bary)
     };
 
     let build_args = |pxc: u32, pyc: u32, interp: &HashMap<u32, Val>, depth_at: f32, invw_at: f32, bary_at_p: [f32; 3]| -> Vec<Val> {
@@ -209,13 +199,12 @@ pub(crate) fn shade_and_write(
             .collect()
     };
 
-    let shared = make_shared(fmodule.clone(), bind_groups, Some(&*pipeline.layout), &pipeline.constants, immediates);
     let mut runner = Runner::new(shared.clone());
     if crate::raster::module_has_derivative(&fmodule) && area_for_interp >= 1e-12 {
         let (bary_x, _) = bary_at(&verts, px as f32 + 1.5, py as f32 + 0.5);
         let (bary_y, _) = bary_at(&verts, px as f32 + 0.5, py as f32 + 1.5);
-        let interp_x = interp_varyings(&fmodule, fentry, &verts, bary_x);
-        let interp_y = interp_varyings(&fmodule, fentry, &verts, bary_y);
+        let interp_x = interp_varyings(&ctx.frag_interp, &verts, bary_x);
+        let interp_y = interp_varyings(&ctx.frag_interp, &verts, bary_y);
         let (_, _, depth_x, invw_x) = centre_at(&verts, bary_x);
         let (_, _, depth_y, invw_y) = centre_at(&verts, bary_y);
         let args_x = build_args(px + 1, py, &interp_x, depth_x, invw_x, bary_x);
@@ -223,7 +212,7 @@ pub(crate) fn shade_and_write(
         runner.neighbour = Some(Arc::new(Neighbour::new(
             shared.clone(),
             fentry_idx,
-            fentry as *const naga::ir::EntryPoint as usize,
+            0,
             args_x,
             args_y,
         )));

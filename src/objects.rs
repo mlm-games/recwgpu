@@ -642,6 +642,7 @@ pub fn render_pipeline_body(
         module: expand_module_public(f.module),
         entry_point: f.entry_point.unwrap_or("main").to_string(),
         targets: f.targets.iter().map(|t| t.clone()).collect(),
+        constants: constants_map(&f.compilation_options),
     });
     Arc::new(RenderPipelineBody {
         label: desc.label.map(|s| s.to_string()),
