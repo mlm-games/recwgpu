@@ -777,6 +777,7 @@ pub(crate) struct FragPlan {
     pub(crate) has_deriv: bool,
     pub(crate) solid: bool,
     pub(crate) probe_span: bool,
+    pub(crate) interval_ok: bool,
     pub(crate) jit: Option<Arc<crate::jit::CompiledEntry>>,
 }
 
@@ -1215,7 +1216,7 @@ fn compute_probe_span(module: &Module) -> bool {
 pub(crate) fn analyze_fragment(
     module: &Module,
     entry_name: &str,
-) -> (bool, bool, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool) {
+) -> (bool, bool, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool, bool) {
     let keys = collect_capture_keys(module);
     let has_deriv = !keys.is_empty() || module_has_derivative(module);
     let tile_ok = has_deriv
@@ -1225,7 +1226,10 @@ pub(crate) fn analyze_fragment(
     let solid = compute_solid(module, entry_name);
     let probe_span = compute_probe_span(module);
     let capture_keys = if keys.is_empty() { None } else { Some(Arc::new(keys)) };
-    (solid, probe_span, capture_keys, tile_ok, has_deriv)
+    let interval_ok = find_entry(module, naga::ShaderStage::Fragment, entry_name)
+        .map(|(idx, _)| crate::interval::interval_scan_ok(module, idx))
+        .unwrap_or(false);
+    (solid, probe_span, capture_keys, tile_ok, has_deriv, interval_ok)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1530,6 +1534,7 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         has_deriv: frag.has_deriv,
         solid: frag.solid && !span_off,
         probe_span: frag.probe_span && !span_off,
+        interval_ok: frag.interval_ok && !span_off,
         jit: frag.jit.clone(),
     }
 }
@@ -2330,6 +2335,14 @@ fn rasterize_triangle_band(
                 probe_cache.clear();
             }
             let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
+            if ctx.frag.interval_ok && x1 - x0 >= 48 {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, py, x0, x1, prim_index, front_is_front) {
+                    if !outcome.killed {
+                        shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+                    }
+                    continue;
+                }
+            }
             let legacy_row = |rx0: i32, rx1: i32, rpy: i32, rverts: &[ScreenVert; 3]| {
                 for px in rx0..rx1 {
                     let bary = bary_at_pixel(rverts, inv_area, px, rpy);
@@ -2363,7 +2376,14 @@ fn rasterize_triangle_band(
                         continue;
                     }
                     let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
-                    if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache) {
+                    let interval_fill = if ctx.frag.interval_ok && x1 - x0 >= 48 {
+                        try_interval_fill(ctx, &verts, py, x0, x1, prim_index, front_is_front).filter(|o| !o.killed)
+                    } else {
+                        None
+                    };
+                    if let Some(outcome) = interval_fill {
+                        fills[ri] = Some((x0, x1, outcome));
+                    } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache) {
                         fills[ri] = Some(fill);
                     }
                 }
@@ -2449,4 +2469,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, FragOutcome, TilePixel};
+pub(crate) use crate::shade::{execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, TilePixel};

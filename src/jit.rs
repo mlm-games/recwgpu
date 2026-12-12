@@ -59,7 +59,7 @@ impl Lane {
             Lane::S64 | Lane::U64 => 64,
         }
     }
-    fn from_scalar(s: &naga::ir::Scalar) -> Option<Lane> {
+    pub(crate) fn from_scalar(s: &naga::ir::Scalar) -> Option<Lane> {
         Some(match s.kind {
             ScalarKind::Float => match s.width {
                 4 => Lane::F32,
@@ -1209,7 +1209,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 }
 
-fn elem_type(bt: &JType) -> Option<JType> {
+pub(crate) fn elem_type(bt: &JType) -> Option<JType> {
     match bt {
         JType::Pointer(inner) => match &**inner {
             JType::Array(elem, _) => Some((**elem).clone()),

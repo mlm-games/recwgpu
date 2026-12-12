@@ -782,6 +782,76 @@ pub(crate) fn outcomes_equal(a: &FragOutcome, b: &FragOutcome) -> bool {
         }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_interval_fill(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    py: i32,
+    x0: i32,
+    x1: i32,
+    prim_index: u32,
+    front_is_front: bool,
+) -> Option<FragOutcome> {
+    let setup = frag_setup(ctx)?;
+    let varying_slices: [&[(u32, Val)]; 3] = [
+        &verts[0].clip.varyings,
+        &verts[1].clip.varyings,
+        &verts[2].clip.varyings,
+    ];
+    let cctx = crate::interval::CertifyCtx {
+        module: &setup.fmodule,
+        arena: &setup.fentry.function.expressions,
+        entry_idx: setup.fentry_idx,
+        x0,
+        x1,
+        py,
+        prim_index,
+        front_facing: front_is_front,
+        verts_varyings: &varying_slices,
+        verts_depth01: [verts[0].depth01, verts[1].depth01, verts[2].depth01],
+        verts_inv_w: [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w],
+        interp_map: &ctx.frag.interp,
+    };
+    if !crate::interval::certify_constant(&cctx) {
+        return None;
+    }
+    if ctx.frag.jit.is_some() {
+        let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
+        for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+            let px = x0 + dx;
+            let py2 = py + dy;
+            let (bary, _) = bary_at(verts, px as f32 + 0.5, py2 as f32 + 0.5);
+            let (_, _, depth, den) = centre_at(verts, bary);
+            pixels[i] = Some(TilePixel {
+                px: px as u32,
+                py: py2 as u32,
+                bary,
+                centre: ScreenVert {
+                    x: px as f32 + 0.5,
+                    y: py2 as f32 + 0.5,
+                    depth01: depth,
+                    inv_w: den,
+                    ndc: [0.0, 0.0],
+                    clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
+                },
+            });
+        }
+        let outcomes = crate::shade::execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front);
+        return outcomes.into_iter().next().flatten();
+    }
+    let (bary, _) = bary_at(verts, x0 as f32 + 0.5, py as f32 + 0.5);
+    let (_, _, depth, den) = centre_at(verts, bary);
+    let centre = ScreenVert {
+        x: x0 as f32 + 0.5,
+        y: py as f32 + 0.5,
+        depth01: depth,
+        inv_w: den,
+        ndc: [0.0, 0.0],
+        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: Vec::new() },
+    };
+    execute_once(ctx, verts, bary, &centre, x0 as u32, py as u32, prim_index, front_is_front)
+}
+
 pub(crate) fn execute_once(
     ctx: &DrawCtx,
     verts: &[ScreenVert; 3],

@@ -641,11 +641,11 @@ pub fn render_pipeline_body(
     let fragment = desc.fragment.as_ref().map(|f| {
         let module_body = expand_module_public(f.module);
         let entry_point = f.entry_point.unwrap_or("main").to_string();
-        let (solid, probe_span, capture_keys, tile_ok, has_deriv) = module_body
+        let (solid, probe_span, capture_keys, tile_ok, has_deriv, interval_ok) = module_body
             .module
             .as_ref()
             .map(|m| crate::raster::analyze_fragment(m, &entry_point))
-            .unwrap_or((false, false, None, false, false));
+            .unwrap_or((false, false, None, false, false, false));
         let jit = module_body.module.as_ref().and_then(|m| {
             let idx = m
                 .entry_points
@@ -662,6 +662,7 @@ pub fn render_pipeline_body(
             constants: constants_map(&f.compilation_options),
             solid,
             probe_span,
+            interval_ok,
             capture_keys,
             tile_ok,
             has_deriv,
