@@ -187,14 +187,24 @@ impl RenderPassInterface for RenderPassWrapper {
     fn insert_debug_marker(&mut self, _label: &str) {}
     fn push_debug_group(&mut self, _label: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _qs: &DispatchQuerySet, _idx: u32) {}
+    fn write_timestamp(&mut self, qs: &DispatchQuerySet, idx: u32) {
+        let st = &mut self.state;
+        let ordinal = st.draws.len() as u32;
+        if let Some(q) = qs.as_custom::<QuerySetWrapper>() {
+            st.timestamps.push((ordinal, q.inner.clone(), idx));
+        }
+    }
     fn begin_occlusion_query(&mut self, query_index: u32) {
         let st = &mut self.state;
-        st.occlusion_query = None;
+        st.occlusion_begin = Some(st.draws.len() as u32);
+        st.occlusion_end = None;
         st.occlusion_passed = 0;
-        let _ = query_index;
+        st.occlusion_query = st.desc.occlusion_query.as_ref().map(|q| (q.clone(), query_index));
     }
-    fn end_occlusion_query(&mut self) {}
+    fn end_occlusion_query(&mut self) {
+        let st = &mut self.state;
+        st.occlusion_end = Some(st.draws.len() as u32);
+    }
     fn begin_pipeline_statistics_query(&mut self, _qs: &DispatchQuerySet, _idx: u32) {}
     fn end_pipeline_statistics_query(&mut self) {}
 
@@ -253,7 +263,13 @@ impl ComputePassInterface for ComputePassWrapper {
     fn insert_debug_marker(&mut self, _label: &str) {}
     fn push_debug_group(&mut self, _label: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _qs: &DispatchQuerySet, _idx: u32) {}
+    fn write_timestamp(&mut self, qs: &DispatchQuerySet, idx: u32) {
+        let st = &mut self.state;
+        let ordinal = st.dispatches.len() as u32;
+        if let Some(q) = qs.as_custom::<QuerySetWrapper>() {
+            st.timestamps.push((ordinal, q.inner.clone(), idx));
+        }
+    }
     fn begin_pipeline_statistics_query(&mut self, _qs: &DispatchQuerySet, _idx: u32) {}
     fn end_pipeline_statistics_query(&mut self) {}
 
@@ -445,7 +461,17 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
         });
     }
 
-    fn begin_compute_pass(&self, _desc: &wgpu::ComputePassDescriptor<'_>) -> DispatchComputePass {
+    fn begin_compute_pass(&self, desc: &wgpu::ComputePassDescriptor<'_>) -> DispatchComputePass {
+        let (timestamp_begin, timestamp_end) = match &desc.timestamp_writes {
+            Some(tw) => {
+                let qs = tw.query_set.as_custom::<QuerySetWrapper>().map(|w| w.inner.clone());
+                (
+                    tw.beginning_of_pass_write_index.and_then(|i| qs.as_ref().map(|q| (q.clone(), i))),
+                    tw.end_of_pass_write_index.and_then(|i| qs.map(|q| (q, i))),
+                )
+            }
+            None => (None, None),
+        };
         DispatchComputePass::custom(ComputePassWrapper {
             encoder: self.buffer.clone(),
             state: ComputePassState {
@@ -453,6 +479,9 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
                 bind_groups: HashMap::new(),
                 immediates: Vec::new(),
                 dispatches: Vec::new(),
+                timestamps: Vec::new(),
+                timestamp_begin,
+                timestamp_end,
             },
         })
     }
@@ -496,6 +525,14 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
                     color_attachments,
                     depth_stencil_attachment,
                     occlusion_query: desc.occlusion_query_set.as_ref().and_then(|qs| qs.as_custom::<QuerySetWrapper>().map(|w| w.inner.clone())),
+                    timestamp_begin: desc.timestamp_writes.as_ref().and_then(|tw| {
+                        tw.beginning_of_pass_write_index
+                            .and_then(|i| tw.query_set.as_custom::<QuerySetWrapper>().map(|w| (w.inner.clone(), i)))
+                    }),
+                    timestamp_end: desc.timestamp_writes.as_ref().and_then(|tw| {
+                        tw.end_of_pass_write_index
+                            .and_then(|i| tw.query_set.as_custom::<QuerySetWrapper>().map(|w| (w.inner.clone(), i)))
+                    }),
                 },
                 pipeline: None,
                 bind_groups: HashMap::new(),
@@ -509,6 +546,9 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
                 draws: Vec::new(),
                 occlusion_query: None,
                 occlusion_passed: 0,
+                occlusion_begin: None,
+                occlusion_end: None,
+                timestamps: Vec::new(),
             },
         })
     }
@@ -541,10 +581,10 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
     fn pop_debug_group(&self) {}
     fn write_timestamp(&self, query_set: &DispatchQuerySet, query_index: u32) {
         if let Some(qs) = query_set.as_custom::<QuerySetWrapper>() {
-            let mut data = qs.inner.data.lock().unwrap();
-            if (query_index as usize) < data.len() {
-                data[query_index as usize] = 0;
-            }
+            self.buffer.commands.lock().unwrap().push(Command::WriteTimestamp {
+                query_set: qs.inner.clone(),
+                index: query_index,
+            });
         }
     }
     fn resolve_query_set(&self, query_set: &DispatchQuerySet, _first: u32, _count: u32, destination: &DispatchBuffer, destination_offset: wgpu::BufferAddress) {

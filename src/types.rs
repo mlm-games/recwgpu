@@ -74,6 +74,8 @@ pub fn supported_features() -> wgpu::Features {
     wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         | wgpu::Features::VERTEX_WRITABLE_STORAGE
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
+        | wgpu::Features::TIMESTAMP_QUERY
+        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
 }
 
 pub struct BufferInner {
@@ -491,6 +493,15 @@ pub struct RenderPassDescOwned {
     pub color_attachments: Vec<Option<ColorAttachmentOwned>>,
     pub depth_stencil_attachment: Option<DepthStencilAttachmentOwned>,
     pub occlusion_query: Option<Arc<QuerySetBody>>,
+    pub timestamp_begin: Option<(Arc<QuerySetBody>, u32)>,
+    pub timestamp_end: Option<(Arc<QuerySetBody>, u32)>,
+}
+
+pub fn write_query_value(qs: &QuerySetBody, idx: u32, value: u64) {
+    let mut data = qs.data.lock().unwrap();
+    if (idx as usize) < data.len() {
+        data[idx as usize] = value;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -514,6 +525,9 @@ pub struct RenderPassState {
     pub draws: Vec<PassDraw>,
     pub occlusion_query: Option<(Arc<QuerySetBody>, u32)>,
     pub occlusion_passed: u64,
+    pub occlusion_begin: Option<u32>,
+    pub occlusion_end: Option<u32>,
+    pub timestamps: Vec<(u32, Arc<QuerySetBody>, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -530,6 +544,8 @@ impl Default for RenderPassState {
                 color_attachments: Vec::new(),
                 depth_stencil_attachment: None,
                 occlusion_query: None,
+                timestamp_begin: None,
+                timestamp_end: None,
             },
             pipeline: None,
             bind_groups: HashMap::new(),
@@ -543,6 +559,9 @@ impl Default for RenderPassState {
             draws: Vec::new(),
             occlusion_query: None,
             occlusion_passed: 0,
+            occlusion_begin: None,
+            occlusion_end: None,
+            timestamps: Vec::new(),
         }
     }
 }
@@ -559,6 +578,9 @@ pub struct ComputePassState {
     pub bind_groups: HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
     pub immediates: Vec<u8>,
     pub dispatches: Vec<DispatchRec>,
+    pub timestamps: Vec<(u32, Arc<QuerySetBody>, u32)>,
+    pub timestamp_begin: Option<(Arc<QuerySetBody>, u32)>,
+    pub timestamp_end: Option<(Arc<QuerySetBody>, u32)>,
 }
 
 impl ComputePassState {
@@ -620,6 +642,10 @@ pub enum Command {
     },
     ComputePass(Box<ComputePassState>),
     RenderPass(Box<RenderPassState>),
+    WriteTimestamp {
+        query_set: Arc<QuerySetBody>,
+        index: u32,
+    },
     ResolveQuerySet {
         query_set: Arc<QuerySetBody>,
         destination: Arc<BufferInner>,

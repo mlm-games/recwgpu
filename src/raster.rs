@@ -241,6 +241,9 @@ pub fn execute_commands(state: &Arc<DeviceState>, cmds: Vec<Command>) {
                 let zeros = vec![0u8; n as usize];
                 buffer_write(&buf, offset, &zeros);
             }
+            Command::WriteTimestamp { query_set, index } => {
+                write_query_value(&query_set, index, state.elapsed_us());
+            }
             Command::ResolveQuerySet { query_set, destination, destination_offset } => {
                 let data = query_set.data.lock().unwrap();
                 let mut bytes = Vec::with_capacity(data.len() * 8);
@@ -327,7 +330,15 @@ pub(crate) fn make_shared(
 }
 
 fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
-    for dispatch in &pass.dispatches {
+    if let Some((qs, idx)) = &pass.timestamp_begin {
+        write_query_value(qs, *idx, state.elapsed_us());
+    }
+    for (dispatch_idx, dispatch) in pass.dispatches.iter().enumerate() {
+        for (ordinal, qs, idx) in &pass.timestamps {
+            if *ordinal == dispatch_idx as u32 {
+                write_query_value(qs, *idx, state.elapsed_us());
+            }
+        }
         let (dims, snap) = match dispatch {
             DispatchRec::Workgroups { x, y, z, snap } => ([*x, *y, *z], snap),
             DispatchRec::Indirect { buffer, offset, snap } => {
@@ -402,6 +413,14 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                 }
             }
         }
+    }
+    for (ordinal, qs, idx) in &pass.timestamps {
+        if *ordinal as usize >= pass.dispatches.len() {
+            write_query_value(qs, *idx, state.elapsed_us());
+        }
+    }
+    if let Some((qs, idx)) = &pass.timestamp_end {
+        write_query_value(qs, *idx, state.elapsed_us());
     }
     let _ = &pass.pipeline;
 }
@@ -759,11 +778,15 @@ pub(crate) struct CollectedPrim {
     pub(crate) ctx: Arc<DrawCtx>,
     pub(crate) kind: PrimKind,
     pub(crate) prim_index: u32,
+    pub(crate) draw_ordinal: u32,
     pub(crate) y0: i32,
     pub(crate) y1: i32,
 }
 
 fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
+    if let Some((qs, idx)) = &pass.desc.timestamp_begin {
+        write_query_value(qs, *idx, state.elapsed_us());
+    }
     let mut targets: Vec<Option<TargetInfo>> = Vec::new();
     for att in &pass.desc.color_attachments {
         targets.push(att.as_ref().map(|a| TargetInfo {
@@ -815,7 +838,22 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
             draw_ordinal += 1;
         }
     }
-    rasterize_collected(state, &collected, &targets, depth_target.as_ref(), &occlusion_counter);
+    for (ordinal, qs, idx) in &pass.timestamps {
+        if *ordinal == 0 {
+            write_query_value(qs, *idx, state.elapsed_us());
+        }
+    }
+    let occ_begin = pass.occlusion_begin.unwrap_or(0);
+    let occ_end = pass.occlusion_end.unwrap_or(u32::MAX);
+    rasterize_collected(state, &collected, &targets, depth_target.as_ref(), &occlusion_counter, occ_begin, occ_end);
+    for (ordinal, qs, idx) in &pass.timestamps {
+        if *ordinal > 0 {
+            write_query_value(qs, *idx, state.elapsed_us());
+        }
+    }
+    if let Some((qs, idx)) = &pass.desc.timestamp_end {
+        write_query_value(qs, *idx, state.elapsed_us());
+    }
     for att in pass.desc.color_attachments.iter().flatten() {
         if let Some(resolve) = &att.resolve_target {
             resolve_msaa(&att.view, resolve);
@@ -899,6 +937,8 @@ fn rasterize_collected(
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
     occlusion_counter: &Arc<AtomicU64>,
+    occ_begin: u32,
+    occ_end: u32,
 ) {
     if collected.is_empty() {
         return;
@@ -947,7 +987,7 @@ fn rasterize_collected(
             tex::band_register_id(*id, *ptr, *len, 0, th);
         }
         for prim in collected {
-            rasterize_one(state, prim, targets, depth_target, occlusion_counter, None);
+            rasterize_one(state, prim, targets, depth_target, occlusion_counter, (occ_begin, occ_end), None);
         }
         for (id, _, _, _) in &locked {
             tex::band_unregister_id(*id);
@@ -986,6 +1026,7 @@ fn rasterize_collected(
                         targets,
                         depth_target,
                         occlusion_counter,
+                        (occ_begin, occ_end),
                         Some((y0, y1)),
                     );
                 }
@@ -1003,8 +1044,16 @@ fn rasterize_one(
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
     occlusion_counter: &Arc<AtomicU64>,
+    occ_range: (u32, u32),
     band: Option<(i32, i32)>,
 ) {
+    let dummy_storage;
+    let occlusion_counter: &Arc<AtomicU64> = if prim.draw_ordinal >= occ_range.0 && prim.draw_ordinal < occ_range.1 {
+        occlusion_counter
+    } else {
+        dummy_storage = Arc::new(AtomicU64::new(0));
+        &dummy_storage
+    };
     let ctx = &prim.ctx;
     match &prim.kind {
         PrimKind::Point(sv) => {
@@ -1745,7 +1794,7 @@ fn collect_draw(
         // to keep assembly correct, process this instance's chunk immediately:
         let chunk_start = seq.len().saturating_sub(vertex_indices.len());
         let chunk: Vec<ClipVert> = seq[chunk_start..].to_vec();
-        assemble_collect(&ctx, &chunk, out);
+        assemble_collect(&ctx, &chunk, draw_ordinal, out);
         seq.truncate(chunk_start);
     }
     if instance_indices.is_empty() {
@@ -1808,6 +1857,7 @@ pub(crate) struct ScreenVert {
 fn assemble_collect(
     ctx: &Arc<DrawCtx>,
     seq: &[ClipVert],
+    draw_ordinal: u32,
     out: &mut Vec<CollectedPrim>,
 ) {
     let viewport = ctx.viewport;
@@ -1817,7 +1867,7 @@ fn assemble_collect(
         wgpu::PrimitiveTopology::TriangleList => {
             for tri in seq.chunks_exact(3) {
                 prim_index += 1;
-                collect_primitive(ctx, tri, prim_index, viewport, out);
+                collect_primitive(ctx, tri, prim_index, viewport, draw_ordinal, out);
             }
         }
         wgpu::PrimitiveTopology::TriangleStrip => {
@@ -1825,29 +1875,29 @@ fn assemble_collect(
                 let local_idx = prim_index as usize;
                 prim_index += 1;
                 if local_idx % 2 == 0 {
-                    collect_primitive(ctx, w, prim_index, viewport, out);
+                    collect_primitive(ctx, w, prim_index, viewport, draw_ordinal, out);
                 } else {
                     let swapped = [w[1].clone(), w[0].clone(), w[2].clone()];
-                    collect_primitive(ctx, &swapped, prim_index, viewport, out);
+                    collect_primitive(ctx, &swapped, prim_index, viewport, draw_ordinal, out);
                 }
             }
         }
         wgpu::PrimitiveTopology::LineList => {
             for seg in seq.chunks_exact(2) {
                 prim_index += 1;
-                collect_primitive(ctx, seg, prim_index, viewport, out);
+                collect_primitive(ctx, seg, prim_index, viewport, draw_ordinal, out);
             }
         }
         wgpu::PrimitiveTopology::LineStrip => {
             for seg in seq.windows(2) {
                 prim_index += 1;
-                collect_primitive(ctx, seg, prim_index, viewport, out);
+                collect_primitive(ctx, seg, prim_index, viewport, draw_ordinal, out);
             }
         }
         wgpu::PrimitiveTopology::PointList => {
             for p in seq {
                 prim_index += 1;
-                collect_primitive(ctx, std::slice::from_ref(p), prim_index, viewport, out);
+                collect_primitive(ctx, std::slice::from_ref(p), prim_index, viewport, draw_ordinal, out);
             }
         }
     }
@@ -1858,6 +1908,7 @@ fn collect_primitive(
     prim: &[ClipVert],
     prim_index: u32,
     viewport: (f32, f32, f32, f32, f32, f32),
+    draw_ordinal: u32,
     out: &mut Vec<CollectedPrim>,
 ) {
     let unclipped = ctx.pipeline.primitive.unclipped_depth;
@@ -1873,6 +1924,7 @@ fn collect_primitive(
             ctx: ctx.clone(),
             kind: PrimKind::Point(sv),
             prim_index,
+            draw_ordinal,
             y0,
             y1: y0 + 1,
         });
@@ -1888,6 +1940,7 @@ fn collect_primitive(
             ctx: ctx.clone(),
             kind: PrimKind::Line(sa, sb),
             prim_index,
+            draw_ordinal,
             y0,
             y1: y1.max(y0 + 1),
         });
@@ -1921,6 +1974,7 @@ fn collect_primitive(
             ctx: ctx.clone(),
             kind: PrimKind::Tri([verts[0].clone(), verts[1].clone(), verts[2].clone()], is_front),
             prim_index,
+            draw_ordinal,
             y0,
             y1: y1.max(y0 + 1),
         });
