@@ -6,6 +6,7 @@ mod backend;
 mod blend;
 mod encoder;
 mod interp;
+pub(crate) mod jit;
 mod objects;
 mod raster;
 mod shade;

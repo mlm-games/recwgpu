@@ -11,8 +11,13 @@ stencil, blending) feeding a band-parallel rasterizer with SIMD u8 blending
 via fearless_simd (SSE4.2/AVX2/AVX-512 on x86, NEON on ARM, wasm128 on wasm).
 Fast paths: statically-proven solid-colour spans and probe-verified interior
 spans for saturating (SDF-style) shaders fill spans with SIMD blends, and
-2x2-quad tile execution shares derivative evaluations between neighbours;
-everything else runs through the interpreter per pixel.
+2x2-quad tile execution shares derivative evaluations between neighbours.
+A Naga-to-Cranelift JIT tier (`src/jit.rs`, cranelift 0.132) compiles
+vertex/fragment entries that use a supported subset (no globals, textures,
+atomics or storage writes; derivatives only via the tile path) to native
+code with a uniform packet ABI, falling back to the interpreter otherwise;
+disable with `RECWGPU_DISABLE_JIT=1`. Everything else runs through the
+interpreter per pixel.
 
 Verified against real Repose scenes (rects, text, SDF shapes) and Repame
 view2d/view3d golden tests (7/8 lighting goldens pass; one differs by
@@ -20,13 +25,14 @@ view2d/view3d golden tests (7/8 lighting goldens pass; one differs by
 against a real GPU for BC6H/BC7 decoding (all modes) and for the span/tile
 fast paths (byte-identical to the interpreter).
 
-Performance: the interpreter is a correctness tier, not a fast path. On a
-1280x720 scene of 1000 SDF quads it measures ~3.4 s/frame auto-threaded
-(~11 s single-thread) vs ~2 ms on GPU and ~12 ms for vello_cpu solid
-rects; 4000 quads scale to roughly 14 s/frame. `examples/bench.rs`
-reproduces the numbers. A Naga-to-native JIT tier would be needed to
-approach interactive rates for arbitrary shaders; it is not implemented
-(no Cranelift dependency is vendored).
+Performance: on a 1280x720 scene of 4000 SDF quads (the bench shader is
+JIT-eligible), recwgpu measures ~2.5 s/frame auto-threaded (~9.4 s
+single-thread) vs ~3 ms on GPU and ~35 ms for vello_cpu solid rects.
+The interpreter-only path is roughly 4x slower than that. Per-pixel host
+glue (rasterizer, varying interpolation, packet marshalling) now dominates
+over shader execution itself; closing the remaining ~25x to a 100 ms
+gate would need span-first rasterization and glue-free execution, which
+is future work. `examples/bench.rs` reproduces the numbers.
 
 Limitations:
 

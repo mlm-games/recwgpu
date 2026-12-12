@@ -137,6 +137,208 @@ fn frag_setup(ctx: &DrawCtx) -> Option<FragSetup> {
     Some(FragSetup { fmodule, fentry_idx: idx, fentry: entry, shared })
 }
 
+fn val_slot(v: &Val) -> u64 {
+    match v {
+        Val::F32(f) => f.to_bits() as u64,
+        Val::F64(f) => f.to_bits(),
+        Val::I32(i) => *i as i64 as u64,
+        Val::U32(u) => *u as u64,
+        Val::I64(i) => *i as u64,
+        Val::U64(u) => *u,
+        Val::Bool(b) => *b as u64,
+        _ => v.as_u64(),
+    }
+}
+
+fn collect_slots(v: &Val, out: &mut Vec<u64>) {
+    match v {
+        Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
+            for e in elems {
+                collect_slots(e, out);
+            }
+        }
+        Val::Mat { elems, .. } => {
+            for e in elems {
+                collect_slots(e, out);
+            }
+        }
+        _ => out.push(val_slot(v)),
+    }
+}
+
+fn flat_refs<'a>(v: &'a Val, out: &mut Vec<&'a Val>) {
+    match v {
+        Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
+            for e in elems {
+                flat_refs(e, out);
+            }
+        }
+        Val::Mat { elems, .. } => {
+            for e in elems {
+                flat_refs(e, out);
+            }
+        }
+        _ => out.push(v),
+    }
+}
+
+fn interp_slots(ctx: &DrawCtx, verts: &[ScreenVert; 3], bary: [f32; 3], degenerate: bool) -> Vec<(u32, Vec<u64>)> {
+    let inv_ws = [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w];
+    let mut out: Vec<(u32, Vec<u64>)> = Vec::with_capacity(verts[0].clip.varyings.len());
+    let mut ra: Vec<&Val> = Vec::new();
+    let mut rb: Vec<&Val> = Vec::new();
+    let mut rc: Vec<&Val> = Vec::new();
+    for (loc, va) in &verts[0].clip.varyings {
+        let vb = verts[1].clip.varyings.get(loc).unwrap_or(va);
+        let vc = verts[2].clip.varyings.get(loc).unwrap_or(va);
+        let interpolation = ctx.frag.interp.get(loc).copied().flatten();
+        let is_flat = degenerate
+            || matches!(interpolation, Some(Interpolation::Flat))
+            || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
+        let slots: Vec<u64> = if is_flat {
+            let mut v = Vec::new();
+            collect_slots(va, &mut v);
+            v
+        } else {
+            ra.clear();
+            rb.clear();
+            rc.clear();
+            flat_refs(va, &mut ra);
+            flat_refs(vb, &mut rb);
+            flat_refs(vc, &mut rc);
+            let perspective = !matches!(interpolation, Some(Interpolation::Linear));
+            ra.iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let y = rb.get(i).copied().unwrap_or(x);
+                    let z = rc.get(i).copied().unwrap_or(x);
+                    val_slot(&crate::raster::interp3(x, y, z, bary, inv_ws, perspective))
+                })
+                .collect()
+        };
+        out.push((*loc, slots));
+    }
+    out
+}
+
+struct JitArgCtx<'a> {
+    slots_by_loc: &'a [(u32, Vec<u64>)],
+    pos_slots: &'a [u64; 4],
+    bary_persp: &'a [u64; 3],
+    bary_plain: &'a [u64; 3],
+    front_slot: &'a [u64; 1],
+    prim_slot: &'a [u64; 1],
+    zero_slot: &'a [u64; 1],
+    mask_slot: &'a [u64; 1],
+    point_slot: &'a [u64; 2],
+    local_id_slot: &'a [u64; 3],
+    local_idx_slot: &'a [u64; 1],
+}
+
+impl<'a> JitArgCtx<'a> {
+    fn resolve(&self, binding: &Binding) -> Option<&'a [u64]> {
+        match binding {
+            Binding::BuiltIn(BuiltIn::Position { .. }) => Some(self.pos_slots),
+            Binding::BuiltIn(BuiltIn::FrontFacing) => Some(self.front_slot),
+            Binding::BuiltIn(BuiltIn::PrimitiveIndex) => Some(self.prim_slot),
+            Binding::BuiltIn(BuiltIn::SampleIndex) => Some(self.zero_slot),
+            Binding::BuiltIn(BuiltIn::SampleMask) => Some(self.mask_slot),
+            Binding::BuiltIn(BuiltIn::Barycentric { perspective }) => Some(if *perspective { self.bary_persp } else { self.bary_plain }),
+            Binding::BuiltIn(BuiltIn::PointCoord) => Some(self.point_slot),
+            Binding::BuiltIn(BuiltIn::LocalInvocationId) => Some(self.local_id_slot),
+            Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => Some(self.local_idx_slot),
+            Binding::BuiltIn(BuiltIn::ViewIndex) => Some(self.zero_slot),
+            Binding::Location { location, .. } => self.slots_by_loc.iter().find(|(l, _)| l == location).map(|(_, s)| s.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_jit_packet(
+    ctx: &DrawCtx,
+    setup: &FragSetup,
+    verts: &[ScreenVert; 3],
+    bary: [f32; 3],
+    centre: &ScreenVert,
+    px: u32,
+    py: u32,
+    prim_index: u32,
+    front_facing: bool,
+    degenerate: bool,
+    packet: &mut [u64],
+) {
+    let jit = ctx.frag.jit.as_ref().expect("jit present");
+    let slots_by_loc = interp_slots(ctx, verts, bary, degenerate);
+    let pos_slots: [u64; 4] = [(px as f32 + 0.5).to_bits() as u64, (py as f32 + 0.5).to_bits() as u64, centre.depth01.to_bits() as u64, centre.inv_w.to_bits() as u64];
+    let bary_den = bary[0] * verts[0].inv_w + bary[1] * verts[1].inv_w + bary[2] * verts[2].inv_w;
+    let bary_persp: [u64; 3] = if bary_den != 0.0 {
+        [
+            (bary[0] * verts[0].inv_w / bary_den).to_bits() as u64,
+            (bary[1] * verts[1].inv_w / bary_den).to_bits() as u64,
+            (bary[2] * verts[2].inv_w / bary_den).to_bits() as u64,
+        ]
+    } else {
+        [bary[0].to_bits() as u64, bary[1].to_bits() as u64, bary[2].to_bits() as u64]
+    };
+    let bary_plain: [u64; 3] = [bary[0].to_bits() as u64, bary[1].to_bits() as u64, bary[2].to_bits() as u64];
+    let front_slot: [u64; 1] = [front_facing as u64];
+    let prim_slot: [u64; 1] = [prim_index as u64];
+    let zero_slot: [u64; 1] = [0];
+    let mask_slot: [u64; 1] = [u32::MAX as u64];
+    let point_slot: [u64; 2] = [0.5f32.to_bits() as u64, 0.5f32.to_bits() as u64];
+    let local_id_slot: [u64; 3] = [(px % 2) as u64, (py % 2) as u64, 0];
+    let local_idx_slot: [u64; 1] = [((py % 2) * 2 + (px % 2)) as u64];
+    let actx = JitArgCtx {
+        slots_by_loc: &slots_by_loc,
+        pos_slots: &pos_slots,
+        bary_persp: &bary_persp,
+        bary_plain: &bary_plain,
+        front_slot: &front_slot,
+        prim_slot: &prim_slot,
+        zero_slot: &zero_slot,
+        mask_slot: &mask_slot,
+        point_slot: &point_slot,
+        local_id_slot: &local_id_slot,
+        local_idx_slot: &local_idx_slot,
+    };
+    fn write_ty(
+        module: &naga::Module,
+        ty: naga::Handle<naga::ir::Type>,
+        jt: &crate::jit::JType,
+        binding: Option<&Binding>,
+        packet: &mut [u64],
+        pos: &mut usize,
+        actx: &JitArgCtx,
+    ) {
+        if let Some(b) = binding {
+            if let Some(slots) = actx.resolve(b) {
+                let end = (*pos + slots.len()).min(packet.len());
+                packet[*pos..end].copy_from_slice(&slots[..end - *pos]);
+                *pos = end;
+                return;
+            }
+            *pos += jt.lane_count();
+            return;
+        }
+        if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+            if let crate::jit::JType::Struct(jmembers) = jt {
+                if jmembers.len() == members.len() {
+                    for (m, jm) in members.iter().zip(jmembers.iter()) {
+                        write_ty(module, m.ty, jm, m.binding.as_ref(), packet, pos, actx);
+                    }
+                    return;
+                }
+            }
+        }
+        *pos += jt.lane_count();
+    }
+    let mut pos = 0usize;
+    for (arg, ajt) in setup.fentry.function.arguments.iter().zip(jit.arg_tys().iter()) {
+        write_ty(&setup.fmodule, arg.ty, ajt, arg.binding.as_ref(), packet, &mut pos, &actx);
+    }
+}
+
 thread_local! {
     static RUNNER_POOL: std::cell::RefCell<Option<Runner>> = const { std::cell::RefCell::new(None) };
 }
@@ -161,8 +363,12 @@ fn execute_fragment(
         let a = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
         a.abs()
     };
-    let varyings: Vec<(u32, Val)> = if area_for_interp < 1e-12 {
-        centre.clip.varyings.iter().map(|(k, v)| (*k, v.clone())).collect()
+    let jit_compatible = ctx.frag.jit.is_some()
+        && (matches!(mode, ExecMode::CaptureOnly | ExecMode::Tile(_)) || !ctx.frag.has_deriv);
+    let varyings: Vec<(u32, Val)> = if jit_compatible {
+        Vec::new()
+    } else if area_for_interp < 1e-12 {
+        verts[0].clip.varyings.iter().map(|(k, v)| (*k, v.clone())).collect()
     } else {
         interp_varyings(&ctx.frag.interp, verts, bary)
     };
@@ -207,7 +413,33 @@ fn execute_fragment(
             .map(|a| build_io(fmodule, a.ty, a.binding.as_ref(), &resolver))
             .collect()
     };
-    let legacy_neighbour = if matches!(mode, ExecMode::Legacy) && ctx.frag.has_deriv && area_for_interp >= 1e-12 {
+    let jit_attempt: Option<(Option<Val>, bool, HashMap<CaptureKey, Val>)> = if jit_compatible {
+        let jit = ctx.frag.jit.as_ref().unwrap();
+        thread_local! {
+            static JIT_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        Some(JIT_SCRATCH.with(|scratch| {
+            let mut g = scratch.borrow_mut();
+            let (inp, outp) = &mut *g;
+            inp.clear();
+            inp.resize(jit.total_in_slots(), 0);
+            build_jit_packet(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, area_for_interp < 1e-12, inp);
+            outp.clear();
+            outp.resize(jit.out_slots(), 0);
+            match mode {
+                ExecMode::Tile(values) => {
+                    let empty: HashMap<CaptureKey, Val> = HashMap::new();
+                    let xm = values.x.as_ref().map(|m| &**m).unwrap_or(&empty);
+                    let ym = values.y.as_ref().map(|m| &**m).unwrap_or(&empty);
+                    jit.invoke_packet_buf(inp, outp, Some((xm, ym)))
+                }
+                _ => jit.invoke_packet_buf(inp, outp, None),
+            }
+        }))
+    } else {
+        None
+    };
+    let legacy_neighbour = if jit_attempt.is_none() && matches!(mode, ExecMode::Legacy) && ctx.frag.has_deriv && area_for_interp >= 1e-12 {
         let (bary_x, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
         let (bary_y, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
         let interp_x = interp_varyings(&ctx.frag.interp, verts, bary_x);
@@ -220,8 +452,10 @@ fn execute_fragment(
     } else {
         None
     };
-    let args = build_args(px, py, &varyings, centre.depth01, centre.inv_w, bary);
-    let (result, killed, captures) = RUNNER_POOL.with(|pool| {
+    let args = if jit_attempt.is_some() { Vec::new() } else { build_args(px, py, &varyings, centre.depth01, centre.inv_w, bary) };
+    let (result, killed, captures) = match jit_attempt {
+        Some(r) => r,
+        None => RUNNER_POOL.with(|pool| {
         let mut slot = pool.borrow_mut();
         let runner = slot.get_or_insert_with(|| Runner::new(setup.shared.clone()));
         if !Arc::ptr_eq(&runner.shared, &setup.shared) {
@@ -255,7 +489,8 @@ fn execute_fragment(
         runner.in_neighbour = false;
         runner.reset();
         (result, killed, captures)
-    });
+    })
+    };
     if killed {
         return FragOutcome { killed: true, failed: false, colors: HashMap::new(), second: HashMap::new(), frag_depth: None, captures };
     }

@@ -646,6 +646,15 @@ pub fn render_pipeline_body(
             .as_ref()
             .map(|m| crate::raster::analyze_fragment(m, &entry_point))
             .unwrap_or((false, false, None, false, false));
+        let jit = module_body.module.as_ref().and_then(|m| {
+            let idx = m
+                .entry_points
+                .iter()
+                .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == entry_point)?;
+            let empty_keys = std::collections::HashSet::new();
+            let keys = capture_keys.as_deref().unwrap_or(&empty_keys);
+            crate::jit::compile_entry(m, idx, keys)
+        });
         FragmentStateOwned {
             module: module_body,
             entry_point,
@@ -656,7 +665,16 @@ pub fn render_pipeline_body(
             capture_keys,
             tile_ok,
             has_deriv,
+            jit,
         }
+    });
+    let vertex_jit = vertex_module.module.as_ref().and_then(|m| {
+        let vname = desc.vertex.entry_point.unwrap_or("main");
+        let idx = m
+            .entry_points
+            .iter()
+            .position(|e| e.stage == naga::ShaderStage::Vertex && e.name == vname)?;
+        crate::jit::compile_entry(m, idx, &std::collections::HashSet::new())
     });
     Arc::new(RenderPipelineBody {
         label: desc.label.map(|s| s.to_string()),
@@ -671,6 +689,7 @@ pub fn render_pipeline_body(
         alpha_to_coverage: desc.multisample.alpha_to_coverage_enabled,
         layout,
         constants: constants_map(&desc.vertex.compilation_options),
+        vertex_jit,
     })
 }
 

@@ -514,6 +514,7 @@ impl DeviceInterface for DeviceBody {
                     immediate_size: 0,
                 }),
                 constants: HashMap::new(),
+                vertex_jit: None,
             }),
         })
     }

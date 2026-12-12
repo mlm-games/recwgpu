@@ -771,6 +771,7 @@ pub(crate) struct FragPlan {
     pub(crate) has_deriv: bool,
     pub(crate) solid: bool,
     pub(crate) probe_span: bool,
+    pub(crate) jit: Option<Arc<crate::jit::CompiledEntry>>,
 }
 
 pub(crate) enum PrimKind {
@@ -1522,6 +1523,7 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         has_deriv: frag.has_deriv,
         solid: frag.solid && !span_off,
         probe_span: frag.probe_span && !span_off,
+        jit: frag.jit.clone(),
     }
 }
 
@@ -1782,7 +1784,13 @@ fn collect_draw(
                 .iter()
                 .map(|a| build_io(&module, a.ty, a.binding.as_ref(), &resolver))
                 .collect();
-            let (result, killed) = runner.run_entry_idx(ventry, ventry_idx, args);
+            let (result, killed) = match &pipeline.vertex_jit {
+                Some(jit) => {
+                    let (r, k, _) = jit.invoke(&args, None);
+                    (r, k)
+                }
+                None => runner.run_entry_idx(ventry, ventry_idx, args),
+            };
             if killed {
                 seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: HashMap::new() });
                 seq_meta.push((vertex_index_val, instance_index));
@@ -2360,7 +2368,7 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
         depth01: mix(&|v| v.depth01),
         inv_w,
         ndc: [mix_lin(&|v| v.ndc[0]), mix_lin(&|v| v.ndc[1])],
-        clip: verts[0].clip.clone(),
+        clip: ClipVert { pos: verts[0].clip.pos, varyings: HashMap::new() },
     }
 }
 

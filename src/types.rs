@@ -283,6 +283,7 @@ pub struct RenderPipelineBody {
     pub alpha_to_coverage: bool,
     pub layout: Arc<PipelineLayoutBody>,
     pub constants: HashMap<String, f64>,
+    pub vertex_jit: Option<Arc<crate::jit::CompiledEntry>>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +297,7 @@ pub struct FragmentStateOwned {
     pub capture_keys: Option<Arc<std::collections::HashSet<(u8, usize, usize)>>>,
     pub tile_ok: bool,
     pub has_deriv: bool,
+    pub jit: Option<Arc<crate::jit::CompiledEntry>>,
 }
 
 #[derive(Debug)]
