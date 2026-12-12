@@ -196,14 +196,22 @@ impl RenderPassInterface for RenderPassWrapper {
     }
     fn begin_occlusion_query(&mut self, query_index: u32) {
         let st = &mut self.state;
-        st.occlusion_begin = Some(st.draws.len() as u32);
-        st.occlusion_end = None;
-        st.occlusion_passed = 0;
-        st.occlusion_query = st.desc.occlusion_query.as_ref().map(|q| (q.clone(), query_index));
+        if let Some(q) = st.desc.occlusion_query.clone() {
+            st.occlusion_segments.push(OcclusionSegment {
+                query: q,
+                index: query_index,
+                begin: st.draws.len() as u32,
+                end: None,
+            });
+        }
     }
     fn end_occlusion_query(&mut self) {
         let st = &mut self.state;
-        st.occlusion_end = Some(st.draws.len() as u32);
+        if let Some(seg) = st.occlusion_segments.last_mut() {
+            if seg.end.is_none() {
+                seg.end = Some(st.draws.len() as u32);
+            }
+        }
     }
     fn begin_pipeline_statistics_query(&mut self, _qs: &DispatchQuerySet, _idx: u32) {}
     fn end_pipeline_statistics_query(&mut self) {}
@@ -544,10 +552,7 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
                 stencil_reference: 0,
                 immediates: Vec::new(),
                 draws: Vec::new(),
-                occlusion_query: None,
-                occlusion_passed: 0,
-                occlusion_begin: None,
-                occlusion_end: None,
+                occlusion_segments: Vec::new(),
                 timestamps: Vec::new(),
             },
         })

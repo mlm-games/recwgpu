@@ -839,23 +839,51 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
     for (snap, draw) in &expanded {
         let concrete_draws = expand_indirect(state, snap, draw);
         for cd in &concrete_draws {
+            for (ordinal, qs, idx) in &pass.timestamps {
+                if *ordinal == draw_ordinal {
+                    write_query_value(qs, *idx, state.elapsed_us());
+                }
+            }
             collect_draw(state, snap, cd, full_dims, draw_ordinal, &mut collected);
             draw_ordinal += 1;
         }
     }
     for (ordinal, qs, idx) in &pass.timestamps {
-        if *ordinal == 0 {
+        if *ordinal >= draw_ordinal {
             write_query_value(qs, *idx, state.elapsed_us());
         }
     }
-    let occ_begin = pass.occlusion_begin.unwrap_or(0);
-    let occ_end = pass.occlusion_end.unwrap_or(u32::MAX);
-    rasterize_collected(state, &collected, &targets, depth_target.as_ref(), &occlusion_counter, occ_begin, occ_end);
-    for (ordinal, qs, idx) in &pass.timestamps {
-        if *ordinal > 0 {
-            write_query_value(qs, *idx, state.elapsed_us());
+    struct SegCounter {
+        counter: Arc<AtomicU64>,
+        query: Arc<QuerySetBody>,
+        index: u32,
+    }
+    let mut seg_counters: Vec<SegCounter> = pass
+        .occlusion_segments
+        .iter()
+        .map(|s| SegCounter {
+            counter: Arc::new(AtomicU64::new(0)),
+            query: s.query.clone(),
+            index: s.index,
+        })
+        .collect();
+    let mut occ_ranges: Vec<(u32, u32, Arc<AtomicU64>)> = pass
+        .occlusion_segments
+        .iter()
+        .zip(seg_counters.iter())
+        .map(|(s, c)| (s.begin, s.end.unwrap_or(u32::MAX), c.counter.clone()))
+        .collect();
+    if seg_counters.is_empty() {
+        if let Some(q) = &pass.desc.occlusion_query {
+            occ_ranges.push((0, u32::MAX, occlusion_counter.clone()));
+            seg_counters.push(SegCounter {
+                counter: occlusion_counter.clone(),
+                query: q.clone(),
+                index: 0,
+            });
         }
     }
+    rasterize_collected(state, &collected, &targets, depth_target.as_ref(), &occ_ranges);
     if let Some((qs, idx)) = &pass.desc.timestamp_end {
         write_query_value(qs, *idx, state.elapsed_us());
     }
@@ -864,16 +892,8 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
             resolve_msaa(&att.view, resolve);
         }
     }
-    if let Some((qs, idx)) = &pass.occlusion_query {
-        let mut data = qs.data.lock().unwrap();
-        if (*idx as usize) < data.len() {
-            data[*idx as usize] = occlusion_counter.load(Ordering::SeqCst);
-        }
-    } else if let Some(qs) = &pass.desc.occlusion_query {
-        let mut data = qs.data.lock().unwrap();
-        if !data.is_empty() {
-            data[0] = occlusion_counter.load(Ordering::SeqCst);
-        }
+    for seg in &seg_counters {
+        write_query_value(&seg.query, seg.index, seg.counter.load(Ordering::SeqCst));
     }
 }
 
@@ -941,9 +961,7 @@ fn rasterize_collected(
     collected: &[CollectedPrim],
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
-    occlusion_counter: &Arc<AtomicU64>,
-    occ_begin: u32,
-    occ_end: u32,
+    occ_ranges: &[(u32, u32, Arc<AtomicU64>)],
 ) {
     if collected.is_empty() {
         return;
@@ -992,7 +1010,7 @@ fn rasterize_collected(
             tex::band_register_id(*id, *ptr, *len, 0, th);
         }
         for prim in collected {
-            rasterize_one(state, prim, targets, depth_target, occlusion_counter, (occ_begin, occ_end), None);
+            rasterize_one(state, prim, targets, depth_target, occ_ranges, None);
         }
         for (id, _, _, _) in &locked {
             tex::band_unregister_id(*id);
@@ -1030,8 +1048,7 @@ fn rasterize_collected(
                         &collected_ref[i as usize],
                         targets,
                         depth_target,
-                        occlusion_counter,
-                        (occ_begin, occ_end),
+                        occ_ranges,
                         Some((y0, y1)),
                     );
                 }
@@ -1048,16 +1065,16 @@ fn rasterize_one(
     prim: &CollectedPrim,
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
-    occlusion_counter: &Arc<AtomicU64>,
-    occ_range: (u32, u32),
+    occ_ranges: &[(u32, u32, Arc<AtomicU64>)],
     band: Option<(i32, i32)>,
 ) {
     let dummy_storage;
-    let occlusion_counter: &Arc<AtomicU64> = if prim.draw_ordinal >= occ_range.0 && prim.draw_ordinal < occ_range.1 {
-        occlusion_counter
-    } else {
-        dummy_storage = Arc::new(AtomicU64::new(0));
-        &dummy_storage
+    let occlusion_counter: &Arc<AtomicU64> = match occ_ranges.iter().find(|(b, e, _)| prim.draw_ordinal >= *b && prim.draw_ordinal < *e) {
+        Some((_, _, c)) => c,
+        None => {
+            dummy_storage = Arc::new(AtomicU64::new(0));
+            &dummy_storage
+        }
     };
     let ctx = &prim.ctx;
     match &prim.kind {

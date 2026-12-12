@@ -511,6 +511,14 @@ pub enum PassDraw {
     Bundle(Box<RenderBundleState>, PassBits),
 }
 
+#[derive(Debug, Clone)]
+pub struct OcclusionSegment {
+    pub query: Arc<QuerySetBody>,
+    pub index: u32,
+    pub begin: u32,
+    pub end: Option<u32>,
+}
+
 #[derive(Debug)]
 pub struct RenderPassState {
     pub desc: RenderPassDescOwned,
@@ -524,10 +532,7 @@ pub struct RenderPassState {
     pub stencil_reference: u32,
     pub immediates: Vec<u8>,
     pub draws: Vec<PassDraw>,
-    pub occlusion_query: Option<(Arc<QuerySetBody>, u32)>,
-    pub occlusion_passed: u64,
-    pub occlusion_begin: Option<u32>,
-    pub occlusion_end: Option<u32>,
+    pub occlusion_segments: Vec<OcclusionSegment>,
     pub timestamps: Vec<(u32, Arc<QuerySetBody>, u32)>,
 }
 
@@ -558,10 +563,7 @@ impl Default for RenderPassState {
             stencil_reference: 0,
             immediates: Vec::new(),
             draws: Vec::new(),
-            occlusion_query: None,
-            occlusion_passed: 0,
-            occlusion_begin: None,
-            occlusion_end: None,
+            occlusion_segments: Vec::new(),
             timestamps: Vec::new(),
         }
     }
