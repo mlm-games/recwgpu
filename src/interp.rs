@@ -622,8 +622,8 @@ pub fn capture_key(fk: FuncKey, expr_idx: usize) -> CaptureKey {
 pub type Captures = Vec<(CaptureKey, Val)>;
 
 pub struct NeighbourValues {
-    pub x: Option<Arc<Captures>>,
-    pub y: Option<Arc<Captures>>,
+    pub x: Option<Rc<Captures>>,
+    pub y: Option<Rc<Captures>>,
 }
 
 pub struct Runner {
@@ -635,7 +635,7 @@ pub struct Runner {
     pub capture: Option<Capture>,
     pub capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
     pub captured: RefCell<Captures>,
-    pub neighbour_values: Option<Arc<NeighbourValues>>,
+    pub neighbour_values: Option<Rc<NeighbourValues>>,
     pub neighbour: Option<Arc<Neighbour>>,
     pub in_neighbour: bool,
 }

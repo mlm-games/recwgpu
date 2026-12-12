@@ -223,6 +223,96 @@ fn pointee_jtype(module: &NagaModule, ty: Handle<naga::ir::Type>) -> Option<JTyp
     }
 }
 
+fn val_to_slots_into(v: &Val, ty: &JType, dst: &mut [u64]) -> usize {
+    if let JType::Scalar(lane) = ty {
+        if !dst.is_empty() {
+            dst[0] = scalar_slot(v, *lane);
+        }
+        return 1;
+    }
+    if let JType::Vector(n, lane) = ty {
+        if let Val::Vec(elems) = v {
+            for i in 0..*n as usize {
+                if i < dst.len() {
+                    dst[i] = elems.get(i).map(|e| scalar_slot(e, *lane)).unwrap_or(0);
+                }
+            }
+            return *n as usize;
+        }
+    }
+    match ty {
+        JType::Pointer(_) => {
+            if !dst.is_empty() {
+                dst[0] = 0;
+            }
+            1
+        }
+        JType::Scalar(lane) => {
+            if !dst.is_empty() {
+                dst[0] = scalar_slot(v, *lane);
+            }
+            1
+        }
+        JType::Vector(n, lane) => {
+            let elems = v.flat_scalars();
+            for i in 0..*n as usize {
+                if i < dst.len() {
+                    dst[i] = elems.get(i).map(|e| scalar_slot(e, *lane)).unwrap_or(0);
+                }
+            }
+            *n as usize
+        }
+        JType::Matrix { cols, rows, lane } => {
+            let elems = v.flat_scalars();
+            let total = (*cols as usize) * (*rows as usize);
+            for i in 0..total {
+                if i < dst.len() {
+                    dst[i] = elems.get(i).map(|e| scalar_slot(e, *lane)).unwrap_or(0);
+                }
+            }
+            total
+        }
+        JType::Struct(members) => {
+            let fields = match v {
+                Val::Struct(f) => f,
+                _ => {
+                    let count = ty.lane_count();
+                    for s in dst.iter_mut().take(count) {
+                        *s = 0;
+                    }
+                    return count;
+                }
+            };
+            let mut pos = 0usize;
+            for (i, m) in members.iter().enumerate() {
+                let zero = Val::U32(0);
+                let f = fields.get(i).unwrap_or(&zero);
+                pos += val_to_slots_into(f, m, &mut dst[pos..]);
+            }
+            pos
+        }
+        JType::Array(elem, n) => {
+            let elems = match v {
+                Val::Arr(f) => f,
+                _ => {
+                    let count = ty.lane_count();
+                    for s in dst.iter_mut().take(count) {
+                        *s = 0;
+                    }
+                    return count;
+                }
+            };
+            let mut pos = 0usize;
+            for i in 0..*n as usize {
+                let zero = Val::U32(0);
+                let f = elems.get(i).unwrap_or(&zero);
+                pos += val_to_slots_into(f, elem, &mut dst[pos..]);
+            }
+            pos
+        }
+    }
+}
+
 fn val_to_slots(v: &Val, ty: &JType, out: &mut Vec<u64>) {
     match ty {
         JType::Pointer(_) => out.push(0),
@@ -367,6 +457,35 @@ impl std::fmt::Debug for CompiledEntry {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum OutputSlot {
+    Color { location: u32, second: bool, offset: usize, lanes: Vec<Lane> },
+    FragDepth { offset: usize, lane: Lane },
+}
+
+pub struct JitOutcome {
+    pub colors: Vec<(u32, [f32; 4])>,
+    pub second: Vec<(u32, [f32; 4])>,
+    pub frag_depth: Option<f32>,
+    pub captures: Vec<(CaptureKey, Val)>,
+}
+
+fn slot_as_f32(slot: u64, lane: Lane) -> f32 {
+    match lane {
+        Lane::F32 => f32::from_bits(slot as u32),
+        Lane::F64 => f64::from_bits(slot) as f32,
+        Lane::S8 => slot as i8 as f32,
+        Lane::S16 => slot as i16 as f32,
+        Lane::S32 => slot as i32 as f32,
+        Lane::S64 => slot as i64 as f32,
+        Lane::U8 => slot as u8 as f32,
+        Lane::U16 => slot as u16 as f32,
+        Lane::U32 => slot as u32 as f32,
+        Lane::U64 => slot as u64 as f32,
+        Lane::Bool => (slot != 0) as u32 as f32,
+    }
+}
+
 pub struct CompiledEntry {
     func_ptr: usize,
     arg_tys: Vec<JType>,
@@ -376,6 +495,7 @@ pub struct CompiledEntry {
     in_slots: usize,
     out_slots: usize,
     entry_idx: usize,
+    outputs: Vec<OutputSlot>,
 }
 
 type JitFn = unsafe extern "C" fn(*const u64, *mut u64) -> i32;
@@ -431,40 +551,32 @@ impl CompiledEntry {
         deriv: Option<(&[(CaptureKey, Val)], &[(CaptureKey, Val)])>,
     ) -> (Option<Val>, bool, Vec<(CaptureKey, Val)>) {
         let mut pos = self.arg_slots_total();
-        let mut site_present = Vec::with_capacity(self.deriv_sites.len());
-        for site in &self.deriv_sites {
+        let presence_base = pos + self.deriv_sites.iter().map(|s| s.ty.lane_count() * 2).sum::<usize>();
+        for (site_idx, site) in self.deriv_sites.iter().enumerate() {
             let n = site.ty.lane_count();
             let key_x = (0u8, self.entry_idx, site.operand_expr);
             let key_y = (0u8, self.entry_idx, site.operand_expr);
             let mut present = false;
             if let Some((xm, ym)) = &deriv {
                 if let Some(v) = xm.iter().find(|(k, _)| *k == key_x).map(|(_, v)| v) {
-                    let mut tmp = Vec::new();
-                    val_to_slots(v, &site.ty, &mut tmp);
-                    in_packet[pos..pos + tmp.len()].copy_from_slice(&tmp);
+                    val_to_slots_into(v, &site.ty, &mut in_packet[pos..pos + n]);
                     present = true;
                 }
                 pos += n;
                 if let Some(v) = ym.iter().find(|(k, _)| *k == key_y).map(|(_, v)| v) {
-                    let mut tmp = Vec::new();
-                    val_to_slots(v, &site.ty, &mut tmp);
-                    in_packet[pos..pos + tmp.len()].copy_from_slice(&tmp);
+                    val_to_slots_into(v, &site.ty, &mut in_packet[pos..pos + n]);
                     present = true;
                 }
                 pos += n;
             } else {
                 pos += 2 * n;
             }
-            site_present.push(if present { 1u64 } else { 0 });
+            in_packet[presence_base + site_idx] = if present { 1u64 } else { 0 };
         }
-        for p in site_present {
-            in_packet[pos] = p;
-            pos += 1;
-        }
+        pos = presence_base + self.deriv_sites.len();
         let use_neighbour = deriv.is_some() as u64;
         in_packet[pos] = use_neighbour;
-        let f: JitFn = unsafe { std::mem::transmute(self.func_ptr) };
-        let killed = unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) } != 0;
+        let killed = self.run_jit(in_packet, out_packet);
         let result = self.result_ty.as_ref().map(|ty| slots_to_val(&out_packet, ty));
         let mut captures: Vec<(CaptureKey, Val)> = Vec::with_capacity(self.captures.len());
         let mut cpos = self.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
@@ -474,6 +586,120 @@ impl CompiledEntry {
             cpos += spec.ty.lane_count();
         }
         (result, killed, captures)
+    }
+
+    pub fn run_jit(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
+        let f: JitFn = unsafe { std::mem::transmute(self.func_ptr) };
+        (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
+    }
+
+    pub fn fills_deriv_packets(
+        &self,
+        in_packet: &mut [u64],
+        deriv: Option<(&[(CaptureKey, Val)], &[(CaptureKey, Val)])>,
+    ) {
+        let mut pos = self.arg_slots_total();
+        let presence_base = pos + self.deriv_sites.iter().map(|s| s.ty.lane_count() * 2).sum::<usize>();
+        for (site_idx, site) in self.deriv_sites.iter().enumerate() {
+            let n = site.ty.lane_count();
+            let key_x = (0u8, self.entry_idx, site.operand_expr);
+            let key_y = (0u8, self.entry_idx, site.operand_expr);
+            let mut present = false;
+            if let Some((xm, ym)) = &deriv {
+                if let Some(v) = xm.iter().find(|(k, _)| *k == key_x).map(|(_, v)| v) {
+                    val_to_slots_into(v, &site.ty, &mut in_packet[pos..pos + n]);
+                    present = true;
+                }
+                pos += n;
+                if let Some(v) = ym.iter().find(|(k, _)| *k == key_y).map(|(_, v)| v) {
+                    val_to_slots_into(v, &site.ty, &mut in_packet[pos..pos + n]);
+                    present = true;
+                }
+                pos += n;
+            } else {
+                pos += 2 * n;
+            }
+            in_packet[presence_base + site_idx] = if present { 1u64 } else { 0 };
+        }
+        in_packet[presence_base + self.deriv_sites.len()] = deriv.is_some() as u64;
+    }
+
+    pub fn outcome_from_packet(&self, out_packet: &[u64]) -> JitOutcome {
+        let mut colors: Vec<(u32, [f32; 4])> = Vec::new();
+        let mut second: Vec<(u32, [f32; 4])> = Vec::new();
+        let mut frag_depth: Option<f32> = None;
+        for slot in &self.outputs {
+            match slot {
+                OutputSlot::Color { location, second: is_second, offset, lanes } => {
+                    let mut c = [0.0f32, 0.0, 0.0, 1.0];
+                    for (i, lane) in lanes.iter().enumerate() {
+                        if i < 4 {
+                            c[i] = slot_as_f32(out_packet.get(offset + i).copied().unwrap_or(0), *lane);
+                        }
+                    }
+                    if *is_second {
+                        second.push((*location, c));
+                    } else {
+                        colors.push((*location, c));
+                    }
+                }
+                OutputSlot::FragDepth { offset, lane } => {
+                    frag_depth = Some(slot_as_f32(out_packet.get(*offset).copied().unwrap_or(0), *lane));
+                }
+            }
+        }
+        let mut captures: Vec<(CaptureKey, Val)> = Vec::with_capacity(self.captures.len());
+        let mut cpos = self.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
+        for spec in &self.captures {
+            let v = slots_to_val(&out_packet[cpos..], &spec.ty);
+            captures.push((spec.key, v));
+            cpos += spec.ty.lane_count();
+        }
+        JitOutcome { colors, second, frag_depth, captures }
+    }
+
+    pub fn outputs(&self) -> &[OutputSlot] {
+        &self.outputs
+    }
+}
+
+fn collect_outputs(
+    module: &NagaModule,
+    ty: Handle<naga::ir::Type>,
+    jt: &JType,
+    binding: Option<&naga::ir::Binding>,
+    offset: usize,
+    out: &mut Vec<OutputSlot>,
+) {
+    if let Some(b) = binding {
+        match b {
+            naga::ir::Binding::Location { location, blend_src, .. } => {
+                out.push(OutputSlot::Color {
+                    location: *location,
+                    second: *blend_src == Some(1),
+                    offset,
+                    lanes: jt.lane_kinds(),
+                });
+            }
+            naga::ir::Binding::BuiltIn(naga::ir::BuiltIn::FragDepth) => {
+                if let Some(lane) = jt.lane_kinds().first().copied() {
+                    out.push(OutputSlot::FragDepth { offset, lane });
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+        if let JType::Struct(jmembers) = jt {
+            if jmembers.len() == members.len() {
+                let mut off = offset;
+                for (m, jm) in members.iter().zip(jmembers.iter()) {
+                    collect_outputs(module, m.ty, jm, m.binding.as_ref(), off, out);
+                    off += jm.lane_count();
+                }
+            }
+        }
     }
 }
 
@@ -3432,6 +3658,15 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         .map(|t| t.lane_count())
         .unwrap_or(0)
         + comp.captures.iter().map(|c| c.ty.lane_count()).sum::<usize>();
+    let outputs = {
+        let mut v: Vec<OutputSlot> = Vec::new();
+        if let Some(r) = &entry.function.result {
+            if let Some(rt) = &entry_info.result_ty {
+                collect_outputs(module, r.ty, rt, r.binding.as_ref(), 0, &mut v);
+            }
+        }
+        v
+    };
     Some(Arc::new(CompiledEntry {
         func_ptr,
         arg_tys,
@@ -3441,6 +3676,7 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         in_slots,
         out_slots,
         entry_idx,
+        outputs,
     }))
 }
 

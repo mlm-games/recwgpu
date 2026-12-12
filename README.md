@@ -26,13 +26,16 @@ against a real GPU for BC6H/BC7 decoding (all modes) and for the span/tile
 fast paths (byte-identical to the interpreter).
 
 Performance: on a 1280x720 scene of 4000 SDF quads (the bench shader is
-JIT-eligible), recwgpu measures ~0.9 s/frame auto-threaded (~3.7 s
-single-thread) vs ~3 ms on GPU and ~35 ms for vello_cpu solid rects.
-Per-pixel host glue (rasterizer, varying interpolation, probe tiles,
-packet marshalling) now dominates over shader execution itself; closing
-the remaining ~9x to a 100 ms gate would need span-first rasterization
-with cheaper interior proofs and glue-free execution, which is future
-work. `examples/bench.rs` reproduces the numbers.
+JIT-eligible), recwgpu measures ~0.41 s/frame auto-threaded (~1.7 s
+single-thread) vs ~2 ms on GPU and ~35 ms for vello_cpu solid rects.
+Per-pixel host glue (rasterizer, varying interpolation, packet
+marshalling) now dominates over shader execution itself; probe fills net
+approximately zero at these quad sizes (probe tiles cost what fills
+save). Closing the remaining ~4x to a 100 ms gate would need
+interval-proven interior fills (skip per-pixel execution entirely on
+constant regions) and varyings stored as small vectors instead of
+hash maps, which is future work. `examples/bench.rs` reproduces the
+numbers.
 
 Limitations:
 

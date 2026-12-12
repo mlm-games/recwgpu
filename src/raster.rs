@@ -2142,8 +2142,9 @@ fn probe_row_span(
     x1: i32,
     prim_index: u32,
     front_is_front: bool,
+    cache: &mut Vec<((i32, i32), FragOutcome)>,
 ) -> Option<(i32, i32, FragOutcome)> {
-    if x1 - x0 < 24 {
+    if x1 - x0 < 48 {
         return None;
     }
     let fill_lo = x0 + 2;
@@ -2165,7 +2166,10 @@ fn probe_row_span(
                 let mut last_outcomes: Vec<Option<FragOutcome>> = Vec::new();
                 let mut ok = true;
                 for &px in &probes {
-                    let outcome = if last_origin == Some(px - 1) {
+                    let cached = cache.iter().find(|((cx, cy), _)| *cx == px && *cy == py).map(|(_, o)| o.clone());
+                    let outcome = if let Some(o) = cached {
+                        Some(o)
+                    } else if last_origin == Some(px - 1) {
                         last_outcomes.get(1).cloned().flatten()
                     } else {
                         let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
@@ -2174,6 +2178,11 @@ fn probe_row_span(
                             pixels[i] = Some(TilePixel { px: (px + dx) as u32, py: (py + dy) as u32, bary, centre: interp_screen(verts, bary) });
                         }
                         let outs = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front);
+                        for (oi, o) in outs.iter().enumerate() {
+                            if let (Some(o), Some(tp)) = (o, &pixels[oi]) {
+                                cache.push(((tp.px as i32, tp.py as i32), o.clone()));
+                            }
+                        }
                         last_origin = Some(px);
                         last_outcomes = outs;
                         last_outcomes.first().cloned().flatten()
@@ -2305,7 +2314,11 @@ fn rasterize_triangle_band(
         return;
     }
     if ctx.frag.probe_span && !ctx.frag.tile_ok && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
+        let mut probe_cache: Vec<((i32, i32), FragOutcome)> = Vec::new();
         for py in min_y..max_y {
+            if (py - min_y) % 2 == 0 {
+                probe_cache.clear();
+            }
             let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
             let legacy_row = |rx0: i32, rx1: i32, rpy: i32, rverts: &[ScreenVert; 3]| {
                 for px in rx0..rx1 {
@@ -2314,7 +2327,7 @@ fn rasterize_triangle_band(
                     shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front);
                 }
             };
-            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front) {
+            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache) {
                 Some((fill_lo, fill_hi, outcome)) => {
                     legacy_row(x0, fill_lo, py, &verts);
                     if !outcome.killed {
@@ -2331,6 +2344,7 @@ fn rasterize_triangle_band(
         let probe_ok = ctx.frag.probe_span && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target);
         let mut ty = min_y;
         while ty < max_y {
+            let mut probe_cache: Vec<((i32, i32), FragOutcome)> = Vec::new();
             let mut fills: [Option<(i32, i32, FragOutcome)>; 2] = std::array::from_fn(|_| None);
             if probe_ok {
                 for (ri, py) in [ty, ty + 1].iter().enumerate() {
@@ -2339,7 +2353,7 @@ fn rasterize_triangle_band(
                         continue;
                     }
                     let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
-                    if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front) {
+                    if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache) {
                         fills[ri] = Some(fill);
                     }
                 }

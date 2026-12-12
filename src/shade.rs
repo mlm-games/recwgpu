@@ -119,7 +119,7 @@ pub(crate) struct FragOutcome {
 pub(crate) enum ExecMode {
     Legacy,
     CaptureOnly,
-    Tile(Arc<NeighbourValues>),
+    Tile(std::rc::Rc<NeighbourValues>),
 }
 
 pub(crate) struct FragSetup {
@@ -151,80 +151,67 @@ fn val_slot(v: &Val) -> u64 {
     }
 }
 
-fn collect_slots(v: &Val, out: &mut Vec<u64>) {
-    match v {
+fn write_interp_slots(
+    dst: &mut [u64],
+    va: &Val,
+    vb: &Val,
+    vc: &Val,
+    bary: [f32; 3],
+    inv_ws: [f32; 3],
+    perspective: bool,
+    is_flat: bool,
+) -> usize {
+    match va {
         Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
-            for e in elems {
-                collect_slots(e, out);
+            let (eb, ec) = match (vb, vc) {
+                (Val::Vec(b) | Val::Arr(b) | Val::Struct(b), Val::Vec(c) | Val::Arr(c) | Val::Struct(c)) => (b, c),
+                _ => (elems, elems),
+            };
+            let mut pos = 0usize;
+            for (i, x) in elems.iter().enumerate() {
+                let y = eb.get(i).unwrap_or(x);
+                let z = ec.get(i).unwrap_or(x);
+                pos += write_interp_slots(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat);
             }
+            pos
         }
         Val::Mat { elems, .. } => {
-            for e in elems {
-                collect_slots(e, out);
+            let eb: &[Val] = match vb {
+                Val::Mat { elems: b, .. } => b,
+                _ => elems,
+            };
+            let ec: &[Val] = match vc {
+                Val::Mat { elems: c, .. } => c,
+                _ => elems,
+            };
+            let mut pos = 0usize;
+            for (i, x) in elems.iter().enumerate() {
+                let y = eb.get(i).unwrap_or(x);
+                let z = ec.get(i).unwrap_or(x);
+                pos += write_interp_slots(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat);
             }
+            pos
         }
-        _ => out.push(val_slot(v)),
-    }
-}
-
-fn collect_vals(v: &Val, out: &mut Vec<Val>) {
-    match v {
-        Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
-            for e in elems {
-                collect_vals(e, out);
+        _ => {
+            let slot = if is_flat {
+                val_slot(va)
+            } else {
+                val_slot(&crate::raster::interp3(va, vb, vc, bary, inv_ws, perspective))
+            };
+            if !dst.is_empty() {
+                dst[0] = slot;
             }
+            1
         }
-        Val::Mat { elems, .. } => {
-            for e in elems {
-                collect_vals(e, out);
-            }
-        }
-        _ => out.push(v.clone()),
-    }
-}
-
-struct SlotScratch {
-    by_loc: Vec<(u32, Vec<u64>)>,
-    ra: Vec<Val>,
-    rb: Vec<Val>,
-    rc: Vec<Val>,
-}
-
-fn interp_slots_into(ctx: &DrawCtx, verts: &[ScreenVert; 3], bary: [f32; 3], degenerate: bool, scratch: &mut SlotScratch) {
-    let inv_ws = [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w];
-    let out = &mut scratch.by_loc;
-    out.clear();
-    let (ra, rb, rc) = (&mut scratch.ra, &mut scratch.rb, &mut scratch.rc);
-    for (loc, va) in &verts[0].clip.varyings {
-        let vb = verts[1].clip.varyings.get(loc).unwrap_or(va);
-        let vc = verts[2].clip.varyings.get(loc).unwrap_or(va);
-        let interpolation = ctx.frag.interp.get(loc).copied().flatten();
-        let is_flat = degenerate
-            || matches!(interpolation, Some(Interpolation::Flat))
-            || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
-        let mut slots: Vec<u64> = Vec::new();
-        if is_flat {
-            collect_slots(va, &mut slots);
-        } else {
-            ra.clear();
-            rb.clear();
-            rc.clear();
-            collect_vals(va, ra);
-            collect_vals(vb, rb);
-            collect_vals(vc, rc);
-            let perspective = !matches!(interpolation, Some(Interpolation::Linear));
-            slots.extend(ra.iter().enumerate().map(|(i, x)| {
-                let y = rb.get(i).unwrap_or(x);
-                let z = rc.get(i).unwrap_or(x);
-                val_slot(&crate::raster::interp3(x, y, z, bary, inv_ws, perspective))
-            }));
-        }
-        out.push((*loc, slots));
     }
 }
 
 struct JitArgCtx<'a> {
-    slots_by_loc: &'a [(u32, Vec<u64>)],
+    verts: &'a [ScreenVert; 3],
+    bary: [f32; 3],
+    inv_ws: [f32; 3],
+    degenerate: bool,
+    interp_map: &'a std::collections::HashMap<u32, Option<Interpolation>>,
     pos_slots: &'a [u64; 4],
     bary_persp: &'a [u64; 3],
     bary_plain: &'a [u64; 3],
@@ -250,7 +237,7 @@ impl<'a> JitArgCtx<'a> {
             Binding::BuiltIn(BuiltIn::LocalInvocationId) => Some(self.local_id_slot),
             Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => Some(self.local_idx_slot),
             Binding::BuiltIn(BuiltIn::ViewIndex) => Some(self.zero_slot),
-            Binding::Location { location, .. } => self.slots_by_loc.iter().find(|(l, _)| l == location).map(|(_, s)| s.as_slice()),
+            Binding::Location { .. } => None,
             _ => None,
         }
     }
@@ -270,15 +257,8 @@ fn build_jit_packet(
     degenerate: bool,
     packet: &mut [u64],
 ) {
-    let jit = ctx.frag.jit.as_ref().expect("jit present");
-    thread_local! {
-        static SLOT_SCRATCH: std::cell::RefCell<SlotScratch> = const { std::cell::RefCell::new(SlotScratch { by_loc: Vec::new(), ra: Vec::new(), rb: Vec::new(), rc: Vec::new() }) };
-    }
-    SLOT_SCRATCH.with(|scratch| {
-        let mut guard = scratch.borrow_mut();
-        interp_slots_into(ctx, verts, bary, degenerate, &mut guard);
-        build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, &guard.by_loc);
-    })
+    let _jit = ctx.frag.jit.as_ref().expect("jit present");
+    build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,7 +273,7 @@ fn build_jit_packet_with(
     prim_index: u32,
     front_facing: bool,
     packet: &mut [u64],
-    slots_by_loc: &[(u32, Vec<u64>)],
+    degenerate: bool,
 ) {
     let jit = ctx.frag.jit.as_ref().expect("jit present");
     let pos_slots: [u64; 4] = [(px as f32 + 0.5).to_bits() as u64, (py as f32 + 0.5).to_bits() as u64, centre.depth01.to_bits() as u64, centre.inv_w.to_bits() as u64];
@@ -316,7 +296,11 @@ fn build_jit_packet_with(
     let local_id_slot: [u64; 3] = [(px % 2) as u64, (py % 2) as u64, 0];
     let local_idx_slot: [u64; 1] = [((py % 2) * 2 + (px % 2)) as u64];
     let actx = JitArgCtx {
-        slots_by_loc,
+        verts,
+        bary,
+        inv_ws: [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w],
+        degenerate,
+        interp_map: &ctx.frag.interp,
         pos_slots: &pos_slots,
         bary_persp: &bary_persp,
         bary_plain: &bary_plain,
@@ -338,6 +322,20 @@ fn build_jit_packet_with(
         actx: &JitArgCtx,
     ) {
         if let Some(b) = binding {
+            if let Binding::Location { location, .. } = b {
+                if let Some(va) = actx.verts[0].clip.varyings.get(location) {
+                    let vb = actx.verts[1].clip.varyings.get(location).unwrap_or(va);
+                    let vc = actx.verts[2].clip.varyings.get(location).unwrap_or(va);
+                    let interpolation = actx.interp_map.get(location).copied().flatten();
+                    let is_flat = actx.degenerate
+                        || matches!(interpolation, Some(Interpolation::Flat))
+                        || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
+                    let perspective = !matches!(interpolation, Some(Interpolation::Linear));
+                    let written = write_interp_slots(&mut packet[*pos..], va, vb, vc, actx.bary, actx.inv_ws, perspective, is_flat);
+                    *pos += written;
+                    return;
+                }
+            }
             if let Some(slots) = actx.resolve(b) {
                 let end = (*pos + slots.len()).min(packet.len());
                 packet[*pos..end].copy_from_slice(&slots[..end - *pos]);
@@ -439,32 +437,42 @@ fn execute_fragment(
             .map(|a| build_io(fmodule, a.ty, a.binding.as_ref(), &resolver))
             .collect()
     };
-    let jit_attempt: Option<(Option<Val>, bool, Vec<(CaptureKey, Val)>)> = if jit_compatible {
+    if jit_compatible {
         let jit = ctx.frag.jit.as_ref().unwrap();
         thread_local! {
             static JIT_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
-        Some(JIT_SCRATCH.with(|scratch| {
+        let (killed, jo) = JIT_SCRATCH.with(|scratch| {
             let mut g = scratch.borrow_mut();
             let (inp, outp) = &mut *g;
             inp.clear();
             inp.resize(jit.total_in_slots(), 0);
             build_jit_packet(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, area_for_interp < 1e-12, inp);
-            outp.clear();
-            outp.resize(jit.out_slots(), 0);
             match mode {
                 ExecMode::Tile(values) => {
                     let empty: Vec<(CaptureKey, Val)> = Vec::new();
                     let xm = values.x.as_ref().map(|m| &**m).unwrap_or(&empty);
                     let ym = values.y.as_ref().map(|m| &**m).unwrap_or(&empty);
-                    jit.invoke_packet_buf(inp, outp, Some((xm, ym)))
+                    jit.fills_deriv_packets(inp, Some((xm, ym)));
                 }
-                _ => jit.invoke_packet_buf(inp, outp, None),
+                _ => jit.fills_deriv_packets(inp, None),
             }
-        }))
-    } else {
-        None
-    };
+            outp.clear();
+            outp.resize(jit.out_slots(), 0);
+            let killed = jit.run_jit(inp, outp);
+            let jo = jit.outcome_from_packet(outp);
+            (killed, jo)
+        });
+        return FragOutcome {
+            killed,
+            failed: false,
+            colors: jo.colors,
+            second: jo.second,
+            frag_depth: jo.frag_depth,
+            captures: jo.captures,
+        };
+    }
+    let jit_attempt: Option<(Option<Val>, bool, Vec<(CaptureKey, Val)>)> = None;
     let legacy_neighbour = if jit_attempt.is_none() && matches!(mode, ExecMode::Legacy) && ctx.frag.has_deriv && area_for_interp >= 1e-12 {
         let (bary_x, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
         let (bary_y, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
@@ -651,9 +659,9 @@ fn capture_only_map(
     py: i64,
     prim_index: u32,
     front_facing: bool,
-    outside: &mut HashMap<(i64, i64), Arc<Vec<(CaptureKey, Val)>>>,
-) -> Arc<Vec<(CaptureKey, Val)>> {
-    if let Some(found) = outside.get(&(px, py)) {
+    outside: &mut Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)>,
+) -> std::rc::Rc<Vec<(CaptureKey, Val)>> {
+    if let Some((_, found)) = outside.iter().find(|(k, _)| *k == (px, py)) {
         return found.clone();
     }
     let (bary, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 0.5);
@@ -664,11 +672,11 @@ fn capture_only_map(
         depth01: depth,
         inv_w: den,
         ndc: [0.0, 0.0],
-        clip: verts[0].clip.clone(),
+        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: HashMap::new() },
     };
     let outcome = execute_fragment(ctx, setup, verts, bary, &centre, px.max(0) as u32, py.max(0) as u32, prim_index, front_facing, &ExecMode::CaptureOnly);
-    let map = Arc::new(outcome.captures);
-    outside.insert((px, py), map.clone());
+    let map = std::rc::Rc::new(outcome.captures);
+    outside.push(((px, py), map.clone()));
     map
 }
 
@@ -682,12 +690,12 @@ pub(crate) fn execute_tile(
     front_facing: bool,
 ) -> Vec<Option<FragOutcome>> {
     let mut outcomes: Vec<Option<FragOutcome>> = (0..4).map(|_| None).collect();
-    let mut caps: Vec<Option<Arc<Vec<(CaptureKey, Val)>>>> = (0..4).map(|_| None).collect();
-    let mut outside: HashMap<(i64, i64), Arc<Vec<(CaptureKey, Val)>>> = HashMap::new();
+    let mut caps: Vec<Option<std::rc::Rc<Vec<(CaptureKey, Val)>>>> = (0..4).map(|_| None).collect();
+    let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
     for idx in [3usize, 1, 2, 0] {
         let Some(pix) = pixels[idx].as_ref() else { continue };
         let (dx, dy): (i64, i64) = [(0, 0), (1, 0), (0, 1), (1, 1)][idx];
-        let resolve = |mate_dx: i64, mate_dy: i64, outside: &mut HashMap<(i64, i64), Arc<Vec<(CaptureKey, Val)>>>| -> Arc<Vec<(CaptureKey, Val)>> {
+        let resolve = |mate_dx: i64, mate_dy: i64, outside: &mut Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)>| -> std::rc::Rc<Vec<(CaptureKey, Val)>> {
             if (0..=1).contains(&mate_dx) && (0..=1).contains(&mate_dy) {
                 let mi = (mate_dy * 2 + mate_dx) as usize;
                 if pixels[mi].is_some() {
@@ -702,10 +710,10 @@ pub(crate) fn execute_tile(
         };
         let x_map = resolve(dx + 1, dy, &mut outside);
         let y_map = resolve(dx, dy + 1, &mut outside);
-        let values = Arc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
-        let outcome = execute_fragment(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, &ExecMode::Tile(values));
+        let values = std::rc::Rc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
+        let mut outcome = execute_fragment(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, &ExecMode::Tile(values));
         if idx != 0 {
-            caps[idx] = Some(Arc::new(outcome.captures.clone()));
+            caps[idx] = Some(std::rc::Rc::new(std::mem::take(&mut outcome.captures)));
         }
         outcomes[idx] = Some(outcome);
     }
