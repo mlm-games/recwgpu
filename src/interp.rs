@@ -581,7 +581,7 @@ pub struct FrameData {
     pub func_key: FuncKey,
     pub args: Vec<Val>,
     pub locals: Vec<Arc<Mutex<Vec<u8>>>>,
-    pub cache: HashMap<usize, Val>,
+    pub cache: Vec<Option<Val>>,
     pub call_results: HashMap<usize, Val>,
     pub atomic_results: HashMap<usize, Val>,
     pub wg_load_results: HashMap<usize, Val>,
@@ -689,7 +689,7 @@ impl Runner {
 
     fn clear_cache(&self, frame_id: u32) {
         if let Some(f) = self.frames.borrow_mut().get_mut(&frame_id) {
-            f.cache.clear();
+            f.cache.fill(None);
         }
     }
 
@@ -721,7 +721,7 @@ impl Runner {
                 func_key,
                 args,
                 locals,
-                cache: HashMap::new(),
+                cache: vec![None; func.expressions.len()],
                 call_results: HashMap::new(),
                 atomic_results: HashMap::new(),
                 wg_load_results: HashMap::new(),
@@ -928,7 +928,9 @@ impl Runner {
                     let mut frames = self.frames.borrow_mut();
                     let frame = frames.get_mut(&frame_id).unwrap();
                     frame.call_results.insert(function.index(), v.clone());
-                    frame.cache.insert(rh.index(), v);
+                    if rh.index() < frame.cache.len() {
+                        frame.cache[rh.index()] = Some(v);
+                    }
                 }
                 Flow::Normal
             }
@@ -952,7 +954,7 @@ impl Runner {
         if let Some(fid) = frame_id {
             let frames = self.frames.borrow();
             if let Some(frame) = frames.get(&fid) {
-                if let Some(v) = frame.cache.get(&h.index()) {
+                if let Some(Some(v)) = frame.cache.get(h.index()) {
                     return v.clone();
                 }
             }
@@ -984,7 +986,9 @@ impl Runner {
                     let mut captured = self.captured.borrow_mut();
                     captured.entry(key).or_insert_with(|| v.clone());
                 }
-                frame.cache.insert(h.index(), v.clone());
+                if h.index() < frame.cache.len() {
+                    frame.cache[h.index()] = Some(v.clone());
+                }
             }
         }
         v

@@ -64,16 +64,16 @@ fn interp_varyings(
     interp_map: &HashMap<u32, Option<Interpolation>>,
     verts: &[ScreenVert; 3],
     bary: [f32; 3],
-) -> HashMap<u32, Val> {
+) -> Vec<(u32, Val)> {
     let inv_ws = [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w];
-    let mut out = HashMap::new();
+    let mut out: Vec<(u32, Val)> = Vec::with_capacity(verts[0].clip.varyings.len());
     for (loc, va) in &verts[0].clip.varyings {
         let vb = verts[1].clip.varyings.get(loc).unwrap_or(va);
         let vc = verts[2].clip.varyings.get(loc).unwrap_or(va);
         let interpolation = interp_map.get(loc).copied().flatten();
         let is_flat = matches!(interpolation, Some(Interpolation::Flat))
             || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
-        out.insert(
+        out.push((
             *loc,
             if is_flat {
                 va.clone()
@@ -81,9 +81,13 @@ fn interp_varyings(
                 let perspective = !matches!(interpolation, Some(Interpolation::Linear));
                 crate::raster::interp3(va, vb, vc, bary, inv_ws, perspective)
             },
-        );
+        ));
     }
     out
+}
+
+fn varying_get<'a>(varyings: &'a [(u32, Val)], location: u32) -> Option<&'a Val> {
+    varyings.iter().find(|(l, _)| *l == location).map(|(_, v)| v)
 }
 
 fn centre_at(verts: &[ScreenVert; 3], bary: [f32; 3]) -> (f32, f32, f32, f32) {
@@ -157,12 +161,12 @@ fn execute_fragment(
         let a = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
         a.abs()
     };
-    let varyings = if area_for_interp < 1e-12 {
-        centre.clip.varyings.clone()
+    let varyings: Vec<(u32, Val)> = if area_for_interp < 1e-12 {
+        centre.clip.varyings.iter().map(|(k, v)| (*k, v.clone())).collect()
     } else {
         interp_varyings(&ctx.frag_interp, verts, bary)
     };
-    let build_args = |pxc: u32, pyc: u32, interp: &HashMap<u32, Val>, depth_at: f32, invw_at: f32, bary_at_p: [f32; 3]| -> Vec<Val> {
+    let build_args = |pxc: u32, pyc: u32, interp: &[(u32, Val)], depth_at: f32, invw_at: f32, bary_at_p: [f32; 3]| -> Vec<Val> {
         let resolver = |binding: &Binding| -> Option<Val> {
             match binding {
                 Binding::BuiltIn(BuiltIn::Position { .. }) => Some(Val::Vec(vec![
@@ -192,7 +196,7 @@ fn execute_fragment(
                 Binding::BuiltIn(BuiltIn::LocalInvocationId) => Some(Val::Vec(vec![Val::U32(pxc % 2), Val::U32(pyc % 2), Val::U32(0)])),
                 Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => Some(Val::U32((pyc % 2) * 2 + (pxc % 2))),
                 Binding::BuiltIn(BuiltIn::ViewIndex) => Some(Val::U32(0)),
-                Binding::Location { location, .. } => interp.get(location).cloned(),
+                Binding::Location { location, .. } => varying_get(interp, *location).cloned(),
                 _ => None,
             }
         };
