@@ -757,15 +757,20 @@ pub(crate) struct DrawCtx {
     pub(crate) scissor: (u32, u32, u32, u32),
     pub(crate) blend_constant: wgpu::Color,
     pub(crate) stencil_reference: u32,
-    pub(crate) frag_shared: Option<Arc<ExecShared>>,
-    pub(crate) frag_entry: Option<(usize, Arc<naga::ir::EntryPoint>)>,
-    pub(crate) frag_failed: bool,
-    pub(crate) frag_interp: HashMap<u32, Option<Interpolation>>,
-    pub(crate) frag_capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
-    pub(crate) frag_tile_ok: bool,
-    pub(crate) frag_has_deriv: bool,
-    pub(crate) frag_solid: bool,
-    pub(crate) frag_edge_span: bool,
+    pub(crate) frag: FragPlan,
+}
+
+#[derive(Default)]
+pub(crate) struct FragPlan {
+    pub(crate) shared: Option<Arc<ExecShared>>,
+    pub(crate) entry: Option<(usize, Arc<naga::ir::EntryPoint>)>,
+    pub(crate) failed: bool,
+    pub(crate) interp: HashMap<u32, Option<Interpolation>>,
+    pub(crate) capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
+    pub(crate) tile_ok: bool,
+    pub(crate) has_deriv: bool,
+    pub(crate) solid: bool,
+    pub(crate) probe_span: bool,
 }
 
 pub(crate) enum PrimKind {
@@ -1153,7 +1158,7 @@ fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencil
     }
 }
 
-fn compute_edge_span(module: &Module) -> bool {
+fn compute_probe_span(module: &Module) -> bool {
     if module_has_side_effects(module) {
         return false;
     }
@@ -1189,14 +1194,13 @@ pub(crate) fn analyze_fragment(
     let keys = collect_capture_keys(module);
     let has_deriv = !keys.is_empty() || module_has_derivative(module);
     let tile_ok = has_deriv
-        && std::env::var("RECWGPU_DISABLE_TILE_DERIVATIVES").as_deref() != Ok("1")
         && !keys.is_empty()
         && !module_has_side_effects(module)
         && keys.iter().all(|k| operand_clean(module, *k));
     let solid = compute_solid(module, entry_name);
-    let edge_span = std::env::var("RECWGPU_DISABLE_SPAN").as_deref() != Ok("1") && compute_edge_span(module);
+    let probe_span = compute_probe_span(module);
     let capture_keys = if keys.is_empty() { None } else { Some(Arc::new(keys)) };
-    (solid, edge_span, capture_keys, tile_ok, has_deriv)
+    (solid, probe_span, capture_keys, tile_ok, has_deriv)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1348,9 +1352,13 @@ fn walk_taint_block(
                 walk_taint_block(accept, arena, summaries, tainted, tainted_locals, c, out);
                 walk_taint_block(reject, arena, summaries, tainted, tainted_locals, c, out);
             }
-            Loop { body, continuing, .. } => {
-                walk_taint_block(body, arena, summaries, tainted, tainted_locals, ctx_tainted, out);
-                walk_taint_block(continuing, arena, summaries, tainted, tainted_locals, ctx_tainted, out);
+            Loop { body, continuing, break_if } => {
+                let c = ctx_tainted || break_if.as_ref().is_some_and(|h| tainted.contains(&h.index()));
+                walk_taint_block(body, arena, summaries, tainted, tainted_locals, c, out);
+                walk_taint_block(continuing, arena, summaries, tainted, tainted_locals, c, out);
+            }
+            WorkGroupUniformLoad { result, .. } => {
+                tainted.insert(result.index());
             }
             Switch { selector, cases } => {
                 let c = ctx_tainted || tainted.contains(&selector.index());
@@ -1359,7 +1367,10 @@ fn walk_taint_block(
                 }
             }
             Block(b) => walk_taint_block(b, arena, summaries, tainted, tainted_locals, ctx_tainted, out),
-            _ => {}
+            Emit(_) | Break | Continue => {}
+            _ => {
+                out.control_tainted = true;
+            }
         }
     }
 }
@@ -1422,7 +1433,7 @@ fn collect_tainted_leaves(
 fn block_has_atomic_or_image_store(block: &naga::ir::Block) -> bool {
     use naga::ir::Statement::*;
     block.iter().any(|stmt| match stmt {
-        Atomic { .. } | ImageStore { .. } => true,
+        Atomic { .. } | ImageStore { .. } | ImageAtomic { .. } => true,
         Block(b) => block_has_atomic_or_image_store(b),
         If { accept, reject, .. } => block_has_atomic_or_image_store(accept) || block_has_atomic_or_image_store(reject),
         Loop { body, continuing, .. } => block_has_atomic_or_image_store(body) || block_has_atomic_or_image_store(continuing),
@@ -1467,26 +1478,34 @@ fn compute_solid(module: &Module, entry_name: &str) -> bool {
 !a.return_tainted && !a.control_tainted
 }
 
-fn build_frag_ctx(
-    pipeline: &RenderPipelineBody,
-    snap: &DrawSnapshot,
-) -> (Option<Arc<ExecShared>>, Option<(usize, Arc<naga::ir::EntryPoint>)>, bool, HashMap<u32, Option<Interpolation>>, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool, bool, bool) {
+fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPlan {
+    let span_off = std::env::var("RECWGPU_DISABLE_SPAN").as_deref() == Ok("1");
+    let tile_off = std::env::var("RECWGPU_DISABLE_TILE_DERIVATIVES").as_deref() == Ok("1");
     let Some(frag) = &pipeline.fragment else {
-        return (None, None, false, HashMap::new(), None, false, false, false, false);
+        return FragPlan::default();
     };
     let Some(fmodule) = frag.module.module.clone() else {
-        return (None, None, true, HashMap::new(), None, false, false, false, false);
+        return FragPlan { failed: true, ..Default::default() };
     };
     let Some((idx, entry)) = find_entry(&fmodule, naga::ShaderStage::Fragment, &frag.entry_point) else {
-        return (None, None, true, HashMap::new(), None, false, false, false, false);
+        return FragPlan { failed: true, ..Default::default() };
     };
     let mut interp_map: HashMap<u32, Option<Interpolation>> = HashMap::new();
     for arg in &entry.function.arguments {
         collect_interp_map(&fmodule, arg.ty, arg.binding.as_ref(), &mut interp_map);
     }
     let shared = make_shared(fmodule.clone(), &snap.bind_groups, Some(&pipeline.layout), &frag.constants, &snap.immediates);
-    let solid = frag.solid && std::env::var("RECWGPU_DISABLE_SPAN").as_deref() != Ok("1");
-    (Some(shared), Some((idx, Arc::new(entry.clone()))), false, interp_map, frag.capture_keys.clone(), frag.tile_ok, frag.has_deriv, solid, frag.edge_span)
+    FragPlan {
+        shared: Some(shared),
+        entry: Some((idx, Arc::new(entry.clone()))),
+        failed: false,
+        interp: interp_map,
+        capture_keys: frag.capture_keys.clone(),
+        tile_ok: frag.tile_ok && !tile_off,
+        has_deriv: frag.has_deriv,
+        solid: frag.solid && !span_off,
+        probe_span: frag.probe_span && !span_off,
+    }
 }
 
 fn collect_capture_keys(module: &Module) -> std::collections::HashSet<CaptureKey> {
@@ -1617,7 +1636,7 @@ fn block_has_side_effects(block: &naga::ir::Block, arena: &Arena<Expression>, mo
 fn stmt_has_side_effects(stmt: &naga::ir::Statement, arena: &Arena<Expression>, module: &Module) -> bool {
     use naga::ir::Statement::*;
     match stmt {
-        ImageStore { .. } | ControlBarrier(_) | MemoryBarrier(_) => true,
+        ImageStore { .. } | ImageAtomic { .. } | ControlBarrier(_) | MemoryBarrier(_) => true,
         Store { pointer, .. } | Atomic { pointer, .. } => {
             match pointer_root_global(&arena[*pointer], arena) {
                 Some(g) => !matches!(module.global_variables[g].space, naga::ir::AddressSpace::Function),
@@ -1708,7 +1727,6 @@ fn collect_draw(
     let mut seq: Vec<ClipVert> = Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
     let mut seq_meta: Vec<(u32, u32)> = Vec::new(); // (vertex_index, instance_index) per seq item, flattened per instance loop below
 
-    let (frag_shared, frag_entry, frag_failed, frag_interp, frag_capture_keys, frag_tile_ok, frag_has_deriv, frag_solid, frag_edge_span) = build_frag_ctx(&pipeline, snap);
     let ctx = Arc::new(DrawCtx {
         pipeline: pipeline.clone(),
         module: module.clone(),
@@ -1721,15 +1739,7 @@ fn collect_draw(
         scissor: snap.bits.scissor.unwrap_or((0, 0, full_dims.0, full_dims.1)),
         blend_constant: snap.bits.blend_constant,
         stencil_reference: snap.bits.stencil_reference,
-        frag_shared,
-        frag_entry,
-        frag_failed,
-        frag_interp,
-        frag_capture_keys,
-        frag_tile_ok,
-        frag_has_deriv,
-        frag_solid,
-        frag_edge_span,
+        frag: build_frag_ctx(&pipeline, snap),
     });
 
     for &instance_index in &instance_indices {
@@ -2097,6 +2107,61 @@ fn solid_samples_targets(ctx: &DrawCtx, targets: &[Option<TargetInfo>], depth_ta
     false
 }
 
+fn probe_row_span(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    area: f32,
+    py: i32,
+    x0: i32,
+    x1: i32,
+    prim_index: u32,
+    front_is_front: bool,
+) -> Option<(i32, i32, FragOutcome)> {
+    if x1 - x0 < 24 {
+        return None;
+    }
+    let fill_lo = x0 + 2;
+    let fill_hi = x1 - 2;
+    let mid = (fill_lo + fill_hi) / 2;
+    let q1 = fill_lo + (fill_hi - fill_lo) / 4;
+    let q3 = fill_lo + (fill_hi - fill_lo) * 3 / 4;
+    let mut probes: Vec<i32> = vec![fill_lo, fill_lo + 1, fill_hi - 2, fill_hi - 1, mid, q1, q3];
+    probes.sort_unstable();
+    probes.dedup();
+    let mut outcomes: Vec<FragOutcome> = Vec::new();
+    let mut all_killed = true;
+    let mut any_killed = false;
+    let mut failed = false;
+    for &px in &probes {
+        let bary = bary_at_pixel(verts, area, px, py);
+        let centre = interp_screen(verts, bary);
+        match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front) {
+            Some(o) => {
+                if o.killed {
+                    any_killed = true;
+                } else {
+                    all_killed = false;
+                }
+                if o.failed {
+                    failed = true;
+                }
+                outcomes.push(o);
+            }
+            None => {
+                failed = true;
+                all_killed = false;
+            }
+        }
+    }
+    if failed || (any_killed && !all_killed) || outcomes.is_empty() {
+        return None;
+    }
+    if !all_killed && !outcomes.iter().all(|o| outcomes_equal(o, &outcomes[0])) {
+        return None;
+    }
+    Some((fill_lo, fill_hi, outcomes.into_iter().next().unwrap()))
+}
+
 fn rasterize_triangle_band(
     state: &Arc<DeviceState>,
     ctx: &DrawCtx,
@@ -2137,7 +2202,7 @@ fn rasterize_triangle_band(
     if area == 0.0 || min_x >= max_x || min_y >= max_y {
         return;
     }
-    if ctx.frag_solid && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
+    if ctx.frag.solid && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
         let mut spans: Vec<(i32, i32, i32)> = Vec::new();
         for py in min_y..max_y {
             if let Some((x0, x1)) = row_span_cover(&verts, area, py, min_x, max_x) {
@@ -2161,7 +2226,7 @@ fn rasterize_triangle_band(
         }
         return;
     }
-    if ctx.frag_edge_span && !ctx.frag_tile_ok && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
+    if ctx.frag.probe_span && !ctx.frag.tile_ok && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
         for py in min_y..max_y {
             let Some((x0, x1)) = row_span_cover(&verts, area, py, min_x, max_x) else { continue };
             let legacy_row = |rx0: i32, rx1: i32, rpy: i32, rverts: &[ScreenVert; 3]| {
@@ -2171,119 +2236,33 @@ fn rasterize_triangle_band(
                     shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front);
                 }
             };
-            if x1 - x0 < 24 {
-                legacy_row(x0, x1, py, &verts);
-                continue;
-            }
-            let fill_lo = x0 + 2;
-            let fill_hi = x1 - 2;
-            let mid = (fill_lo + fill_hi) / 2;
-            let q1 = fill_lo + (fill_hi - fill_lo) / 4;
-            let q3 = fill_lo + (fill_hi - fill_lo) * 3 / 4;
-            let mut probes: Vec<i32> = vec![fill_lo, fill_lo + 1, fill_hi - 2, fill_hi - 1, mid, q1, q3];
-            probes.sort_unstable();
-            probes.dedup();
-            let mut outcomes: Vec<FragOutcome> = Vec::new();
-            let mut all_killed = true;
-            let mut any_killed = false;
-            let mut failed = false;
-            for &px in &probes {
-                let bary = bary_at_pixel(&verts, area, px, py);
-                let centre = interp_screen(&verts, bary);
-                match execute_once(ctx, &verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front) {
-                    Some(o) => {
-                        if o.killed {
-                            any_killed = true;
-                        } else {
-                            all_killed = false;
-                        }
-                        if o.failed {
-                            failed = true;
-                        }
-                        outcomes.push(o);
+            match probe_row_span(ctx, &verts, area, py, x0, x1, prim_index, front_is_front) {
+                Some((fill_lo, fill_hi, outcome)) => {
+                    legacy_row(x0, fill_lo, py, &verts);
+                    if !outcome.killed {
+                        shade_solid_span(ctx, &verts, &outcome, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter);
                     }
-                    None => {
-                        failed = true;
-                        all_killed = false;
-                    }
+                    legacy_row(fill_hi, x1, py, &verts);
                 }
+                None => legacy_row(x0, x1, py, &verts),
             }
-            if failed || any_killed && !all_killed {
-                legacy_row(x0, x1, py, &verts);
-                continue;
-            }
-            if all_killed {
-                continue;
-            }
-            let first = &outcomes[0];
-            if !outcomes.iter().all(|o| outcomes_equal(o, first)) {
-                legacy_row(x0, x1, py, &verts);
-                continue;
-            }
-            legacy_row(x0, fill_lo, py, &verts);
-            shade_solid_span(ctx, &verts, first, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter);
-            legacy_row(fill_hi, x1, py, &verts);
         }
         return;
     }
-    if ctx.frag_tile_ok && area.abs() >= 1e-12 {
-        let edge_ok = ctx.frag_edge_span && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target);
+    if ctx.frag.tile_ok && area.abs() >= 1e-12 {
+        let probe_ok = ctx.frag.probe_span && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target);
         let mut ty = min_y;
         while ty < max_y {
             let mut fills: [Option<(i32, i32, FragOutcome)>; 2] = std::array::from_fn(|_| None);
-            if edge_ok {
+            if probe_ok {
                 for (ri, py) in [ty, ty + 1].iter().enumerate() {
                     let py = *py;
                     if py >= max_y {
                         continue;
                     }
                     let Some((x0, x1)) = row_span_cover(&verts, area, py, min_x, max_x) else { continue };
-                    if x1 - x0 < 24 {
-                        continue;
-                    }
-                    let fill_lo = x0 + 2;
-                    let fill_hi = x1 - 2;
-                    let mid = (fill_lo + fill_hi) / 2;
-                    let q1 = fill_lo + (fill_hi - fill_lo) / 4;
-                    let q3 = fill_lo + (fill_hi - fill_lo) * 3 / 4;
-                    let mut probes: Vec<i32> = vec![fill_lo, fill_lo + 1, fill_hi - 2, fill_hi - 1, mid, q1, q3];
-                    probes.sort_unstable();
-                    probes.dedup();
-                    let mut outcomes: Vec<FragOutcome> = Vec::new();
-                    let mut all_killed = true;
-                    let mut any_killed = false;
-                    let mut failed = false;
-                    for &px in &probes {
-                        let bary = bary_at_pixel(&verts, area, px, py);
-                        let centre = interp_screen(&verts, bary);
-                        match execute_once(ctx, &verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front) {
-                            Some(o) => {
-                                if o.killed {
-                                    any_killed = true;
-                                } else {
-                                    all_killed = false;
-                                }
-                                if o.failed {
-                                    failed = true;
-                                }
-                                outcomes.push(o);
-                            }
-                            None => {
-                                failed = true;
-                                all_killed = false;
-                            }
-                        }
-                    }
-                    if failed || (any_killed && !all_killed) || outcomes.is_empty() {
-                        continue;
-                    }
-                    if all_killed {
-                        fills[ri] = Some((fill_lo, fill_hi, outcomes.into_iter().next().unwrap()));
-                        continue;
-                    }
-                    let equal = outcomes.iter().all(|o| outcomes_equal(o, &outcomes[0]));
-                    if equal {
-                        fills[ri] = Some((fill_lo, fill_hi, outcomes.into_iter().next().unwrap()));
+                    if let Some(fill) = probe_row_span(ctx, &verts, area, py, x0, x1, prim_index, front_is_front) {
+                        fills[ri] = Some(fill);
                     }
                 }
             }

@@ -370,26 +370,7 @@ fn finish_unquantize(comp: i32, signed: bool) -> u16 {
     }
 }
 
-struct BitReader<'a> {
-    bytes: &'a [u8],
-    pos: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn read(&mut self, n: u32) -> u32 {
-        let mut out: u32 = 0;
-        for i in 0..n {
-            let bit_pos = self.pos + i;
-            let byte = (bit_pos / 8) as usize;
-            if byte >= self.bytes.len() {
-                break;
-            }
-            out |= (((self.bytes[byte] >> (bit_pos & 7)) & 1) as u32) << i;
-        }
-        self.pos += n;
-        out
-    }
-}
+use crate::bc7::BitReader;
 
 fn decode_block(block: &[u8], signed: bool) -> [[u16; 4]; 16] {
     let (prefix_bits, mode) = decode_mode_prefix(block[0]);
@@ -399,7 +380,7 @@ fn decode_block(block: &[u8], signed: bool) -> [[u16; 4]; 16] {
     let Some(mi) = mode_info(mode) else {
         return [[0, 0, 0, 0x3c00]; 16];
     };
-    let mut br = BitReader { bytes: block, pos: prefix_bits };
+    let mut br = BitReader::at(block, prefix_bits);
     let mut raw = [[0i32; 4]; 3];
     for f in mi.fields.iter() {
         let bit = br.read(1);

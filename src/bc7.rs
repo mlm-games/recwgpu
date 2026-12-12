@@ -157,13 +157,17 @@ const WEIGHT_2: [u32; 4] = [0, 21, 43, 64];
 const WEIGHT_3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
 const WEIGHT_4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
-struct BitReader<'a> {
+pub(crate) struct BitReader<'a> {
     bytes: &'a [u8],
     pos: u32,
 }
 
 impl<'a> BitReader<'a> {
-    fn read(&mut self, n: u32) -> u32 {
+    pub(crate) fn at(bytes: &'a [u8], pos: u32) -> Self {
+        Self { bytes, pos }
+    }
+
+    pub(crate) fn read(&mut self, n: u32) -> u32 {
         let mut out: u32 = 0;
         for i in 0..n {
             let bit_pos = self.pos + i;

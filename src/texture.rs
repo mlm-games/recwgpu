@@ -79,7 +79,9 @@ thread_local! {
 
 pub fn band_register_id(level: usize, ptr: usize, len: usize, y0: u32, y1: u32) {
     BANDS.with(|bands| {
-        bands.borrow_mut().push(BandEntry { level, ptr, len, y0, y1 });
+        let mut bands = bands.borrow_mut();
+        bands.retain(|b| b.level != level);
+        bands.push(BandEntry { level, ptr, len, y0, y1 });
     });
 }
 
@@ -91,6 +93,12 @@ pub fn band_unregister_id(level: usize) {
 
 fn band_lookup(level: &TexLevel, y: Option<u32>) -> Option<(*mut u8, usize)> {
     let id = level as *const TexLevel as usize;
+    if level.data.try_lock().is_ok() {
+        BANDS.with(|bands| {
+            bands.borrow_mut().retain(|b| b.level != id);
+        });
+        return None;
+    }
     BANDS.with(|bands| {
         for b in bands.borrow().iter() {
             if b.level == id {
@@ -355,6 +363,9 @@ fn bc_alpha_value(block: &[u8], tx: u32, ty: u32) -> u8 {
 /// (8 or 16 bytes); tx/ty are the texel position inside the 4x4 block.
 /// Returns encoded-space values; caller applies sRGB conversion if needed.
 pub fn decode_bc_texel(format: wgpu::TextureFormat, block: &[u8], tx: u32, ty: u32) -> [f32; 4] {
+    if tx >= 4 || ty >= 4 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
     use wgpu::TextureFormat::*;
     match format {
         Bc1RgbaUnorm | Bc1RgbaUnormSrgb => bc_color(block, tx, ty, false, true),

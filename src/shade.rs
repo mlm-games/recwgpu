@@ -129,7 +129,7 @@ pub(crate) struct FragSetup {
 }
 
 fn frag_setup(ctx: &DrawCtx) -> Option<FragSetup> {
-    let (shared, idx, entry) = match (&ctx.frag_shared, &ctx.frag_entry) {
+    let (shared, idx, entry) = match (&ctx.frag.shared, &ctx.frag.entry) {
         (Some(s), Some((i, e))) => (s.clone(), *i, e.clone()),
         _ => return None,
     };
@@ -164,7 +164,7 @@ fn execute_fragment(
     let varyings: Vec<(u32, Val)> = if area_for_interp < 1e-12 {
         centre.clip.varyings.iter().map(|(k, v)| (*k, v.clone())).collect()
     } else {
-        interp_varyings(&ctx.frag_interp, verts, bary)
+        interp_varyings(&ctx.frag.interp, verts, bary)
     };
     let build_args = |pxc: u32, pyc: u32, interp: &[(u32, Val)], depth_at: f32, invw_at: f32, bary_at_p: [f32; 3]| -> Vec<Val> {
         let resolver = |binding: &Binding| -> Option<Val> {
@@ -207,11 +207,11 @@ fn execute_fragment(
             .map(|a| build_io(fmodule, a.ty, a.binding.as_ref(), &resolver))
             .collect()
     };
-    let legacy_neighbour = if matches!(mode, ExecMode::Legacy) && ctx.frag_has_deriv && area_for_interp >= 1e-12 {
+    let legacy_neighbour = if matches!(mode, ExecMode::Legacy) && ctx.frag.has_deriv && area_for_interp >= 1e-12 {
         let (bary_x, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
         let (bary_y, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
-        let interp_x = interp_varyings(&ctx.frag_interp, verts, bary_x);
-        let interp_y = interp_varyings(&ctx.frag_interp, verts, bary_y);
+        let interp_x = interp_varyings(&ctx.frag.interp, verts, bary_x);
+        let interp_y = interp_varyings(&ctx.frag.interp, verts, bary_y);
         let (_, _, depth_x, invw_x) = centre_at(verts, bary_x);
         let (_, _, depth_y, invw_y) = centre_at(verts, bary_y);
         let args_x = build_args(px + 1, py, &interp_x, depth_x, invw_x, bary_x);
@@ -240,11 +240,11 @@ fn execute_fragment(
             }
             ExecMode::CaptureOnly => {
                 runner.in_neighbour = true;
-                runner.capture_keys = ctx.frag_capture_keys.clone();
+                runner.capture_keys = ctx.frag.capture_keys.clone();
             }
             ExecMode::Tile(values) => {
                 runner.neighbour_values = Some(values.clone());
-                runner.capture_keys = ctx.frag_capture_keys.clone();
+                runner.capture_keys = ctx.frag.capture_keys.clone();
             }
         }
         let (result, killed) = runner.run_entry_idx(fentry, fentry_idx, args);
@@ -366,7 +366,7 @@ pub(crate) fn shade_and_write(
         }
         return;
     }
-    if ctx.frag_failed {
+    if ctx.frag.failed {
         return;
     }
     let Some(setup) = frag_setup(ctx) else { return };
@@ -507,7 +507,7 @@ pub(crate) fn execute_once(
     prim_index: u32,
     front_facing: bool,
 ) -> Option<FragOutcome> {
-    if ctx.frag_failed {
+    if ctx.frag.failed {
         return None;
     }
     let setup = frag_setup(ctx)?;
