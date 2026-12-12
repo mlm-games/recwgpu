@@ -625,7 +625,7 @@ impl DeviceInterface for DeviceBody {
         _desc: &wgpu::RenderBundleEncoderDescriptor<'_>,
     ) -> DispatchRenderBundleEncoder {
         DispatchRenderBundleEncoder::custom(RenderBundleEncoderWrapper {
-            state: Mutex::new(RenderBundleState::default()),
+            state: RenderBundleState::default(),
         })
     }
 

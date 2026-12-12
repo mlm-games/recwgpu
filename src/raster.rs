@@ -909,9 +909,9 @@ fn rasterize_one(
                 }
             }
             shade_and_write(
-                state, ctx.blend_constant, ctx.stencil_reference, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                state, ctx,
                 [sv.clone(), sv.clone(), sv.clone()], [1.0, 0.0, 0.0], sv.clone(),
-                x as u32, y as u32, prim.prim_index, targets, depth_target, ctx.scissor, occlusion_counter, true,
+                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true,
             );
         }
         PrimKind::Line(sa, sb) => {
@@ -933,9 +933,9 @@ fn rasterize_one(
                     }
                 }
                 shade_and_write(
-                    state, ctx.blend_constant, ctx.stencil_reference, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                    state, ctx,
                     [sa.clone(), sb.clone(), sa.clone()], [1.0 - t, t, 0.0], s.clone(),
-                    x as u32, y as u32, prim.prim_index, targets, depth_target, ctx.scissor, occlusion_counter, false,
+                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false,
                 );
             }
         }
@@ -1402,9 +1402,9 @@ fn rasterize_triangle_band(
             let bary = [l0, l1, l2];
             let centre = interp_screen(&verts, bary);
             shade_and_write(
-                state, ctx.blend_constant, ctx.stencil_reference, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                state, ctx,
                 [verts[0].clone(), verts[1].clone(), verts[2].clone()], bary, centre,
-                px as u32, py as u32, prim_index, targets, depth_target, ctx.scissor, occlusion_counter, front_is_front,
+                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front,
             );
         }
     }

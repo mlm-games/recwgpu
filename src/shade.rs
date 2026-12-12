@@ -7,7 +7,7 @@ use naga::ir::{Binding, BuiltIn, Interpolation};
 use wgpu::custom::*;
 
 use crate::interp::*;
-use crate::raster::{ScreenVert, TargetInfo, build_io, extract_io, make_shared, val_to_vec4};
+use crate::raster::{DrawCtx, ScreenVert, TargetInfo, build_io, extract_io, make_shared, val_to_vec4};
 use crate::texture as tex;
 use crate::types::*;
 
@@ -106,12 +106,7 @@ fn centre_at(verts: &[ScreenVert; 3], bary: [f32; 3]) -> (f32, f32, f32, f32) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shade_and_write(
     state: &Arc<DeviceState>,
-    blend_constant: wgpu::Color,
-    stencil_reference: u32,
-    pipeline: &Arc<RenderPipelineBody>,
-    module: &Arc<naga::Module>,
-    bind_groups: &HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
-    immediates: &[u8],
+    ctx: &DrawCtx,
     verts: [ScreenVert; 3],
     bary: [f32; 3],
     centre: ScreenVert,
@@ -120,10 +115,16 @@ pub(crate) fn shade_and_write(
     prim_index: u32,
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
-    scissor: (u32, u32, u32, u32),
     occlusion_counter: &Arc<AtomicU64>,
     front_facing: bool,
 ) {
+    let pipeline = &ctx.pipeline;
+    let module = &ctx.module;
+    let bind_groups = &ctx.bind_groups;
+    let immediates = &ctx.immediates;
+    let blend_constant = ctx.blend_constant;
+    let stencil_reference = ctx.stencil_reference;
+    let scissor = ctx.scissor;
     if px < scissor.0 || py < scissor.1 || px >= scissor.0 + scissor.2 || py >= scissor.1 + scissor.3 {
         return;
     }

@@ -517,13 +517,37 @@ pub struct ComputeSnapshot {
     pub immediates: Vec<u8>,
 }
 
+impl Default for RenderPassState {
+    fn default() -> Self {
+        Self {
+            desc: RenderPassDescOwned {
+                color_attachments: Vec::new(),
+                depth_stencil_attachment: None,
+                occlusion_query: None,
+            },
+            pipeline: None,
+            bind_groups: HashMap::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            blend_constant: wgpu::Color::TRANSPARENT,
+            scissor: None,
+            viewport: None,
+            stencil_reference: 0,
+            immediates: Vec::new(),
+            draws: Vec::new(),
+            occlusion_query: None,
+            occlusion_passed: 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum DispatchRec {
     Workgroups { x: u32, y: u32, z: u32, snap: ComputeSnapshot },
     Indirect { buffer: Arc<BufferInner>, offset: u64, snap: ComputeSnapshot },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ComputePassState {
     pub pipeline: Option<Arc<ComputePipelineBody>>,
     pub bind_groups: HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,

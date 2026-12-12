@@ -70,46 +70,21 @@ impl BindGroupInterface for BindGroupWrapper {}
 #[derive(Debug)]
 pub struct RenderPassWrapper {
     pub encoder: Arc<CommandBufferBody>,
-    pub state: Mutex<RenderPassState>,
+    pub state: RenderPassState,
 }
 
 impl Drop for RenderPassWrapper {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.try_lock() {
-            let taken = std::mem::replace(
-                &mut state.desc,
-                RenderPassDescOwned {
-                    color_attachments: Vec::new(),
-                    depth_stencil_attachment: None,
-                    occlusion_query: None,
-                },
-            );
-            let mut full = RenderPassState {
-                desc: taken,
-                pipeline: state.pipeline.take(),
-                bind_groups: std::mem::take(&mut state.bind_groups),
-                vertex_buffers: std::mem::take(&mut state.vertex_buffers),
-                index_buffer: state.index_buffer.take(),
-                blend_constant: state.blend_constant,
-                scissor: state.scissor.take(),
-                viewport: state.viewport.take(),
-                stencil_reference: state.stencil_reference,
-                immediates: std::mem::take(&mut state.immediates),
-                draws: std::mem::take(&mut state.draws),
-                occlusion_query: state.occlusion_query.take(),
-                occlusion_passed: state.occlusion_passed,
-            };
-            let _ = &mut full;
-            if let Ok(mut cmds) = self.encoder.commands.lock() {
-                cmds.push(Command::RenderPass(Box::new(full)));
-            }
+        let full = std::mem::take(&mut self.state);
+        if let Ok(mut cmds) = self.encoder.commands.lock() {
+            cmds.push(Command::RenderPass(Box::new(full)));
         }
     }
 }
 
 impl RenderPassInterface for RenderPassWrapper {
     fn set_pipeline(&mut self, pipeline: &DispatchRenderPipeline) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         st.pipeline = Some(
             pipeline
                 .as_custom::<RenderPipelineWrapper>()
@@ -125,7 +100,7 @@ impl RenderPassInterface for RenderPassWrapper {
         bind_group: Option<&DispatchBindGroup>,
         offsets: &[wgpu::DynamicOffset],
     ) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         set_bg(&mut st.bind_groups, index, bind_group, offsets);
     }
 
@@ -136,7 +111,7 @@ impl RenderPassInterface for RenderPassWrapper {
         offset: wgpu::BufferAddress,
         size: Option<wgpu::BufferAddress>,
     ) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         st.index_buffer = Some((expand_buffer(buffer), index_format, offset, size));
     }
 
@@ -147,7 +122,7 @@ impl RenderPassInterface for RenderPassWrapper {
         offset: wgpu::BufferAddress,
         size: Option<wgpu::BufferAddress>,
     ) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         let idx = slot as usize;
         if st.vertex_buffers.len() <= idx {
             st.vertex_buffers.resize_with(idx + 1, || None);
@@ -156,7 +131,7 @@ impl RenderPassInterface for RenderPassWrapper {
     }
 
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         let end = offset as usize + data.len();
         if st.immediates.len() < end {
             st.immediates.resize(end, 0);
@@ -165,11 +140,11 @@ impl RenderPassInterface for RenderPassWrapper {
     }
 
     fn set_blend_constant(&mut self, color: wgpu::Color) {
-        self.state.lock().unwrap().blend_constant = color;
+        self.state.blend_constant = color;
     }
 
     fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
-        self.state.lock().unwrap().scissor = Some((x, y, width, height));
+        self.state.scissor = Some((x, y, width, height));
     }
 
     fn set_viewport(
@@ -181,52 +156,52 @@ impl RenderPassInterface for RenderPassWrapper {
         min_depth: f32,
         max_depth: f32,
     ) {
-        self.state.lock().unwrap().viewport = Some((x, y, width, height, min_depth, max_depth));
+        self.state.viewport = Some((x, y, width, height, min_depth, max_depth));
     }
 
     fn set_stencil_reference(&mut self, reference: u32) {
-        self.state.lock().unwrap().stencil_reference = reference;
+        self.state.stencil_reference = reference;
     }
 
     fn draw(&mut self, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
-        self.state.lock().unwrap().push_draw(Draw::Draw { vertices, instances });
+        self.state.push_draw(Draw::Draw { vertices, instances });
     }
 
     fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>) {
-        self.state.lock().unwrap().push_draw(Draw::DrawIndexed { indices, base_vertex, instances });
+        self.state.push_draw(Draw::DrawIndexed { indices, base_vertex, instances });
     }
 
     fn draw_mesh_tasks(&mut self, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
-        self.state.lock().unwrap().push_draw(Draw::MeshTasks { groups: [group_count_x, group_count_y, group_count_z] });
+        self.state.push_draw(Draw::MeshTasks { groups: [group_count_x, group_count_y, group_count_z] });
     }
 
     fn draw_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
-        self.state.lock().unwrap().push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: false });
+        self.state.push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: false });
     }
 
     fn draw_indexed_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
-        self.state.lock().unwrap().push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: true });
+        self.state.push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: true });
     }
 
     fn draw_mesh_tasks_indirect(&mut self, _b: &DispatchBuffer, _o: wgpu::BufferAddress) {
-        self.state.lock().unwrap().push_draw(Draw::MeshTasks { groups: [0, 0, 0] });
+        self.state.push_draw(Draw::MeshTasks { groups: [0, 0, 0] });
     }
 
     fn multi_draw_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress, count: u32) {
-        self.state.lock().unwrap().push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count, indexed: false, count_buffer: None, max_count: count });
+        self.state.push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count, indexed: false, count_buffer: None, max_count: count });
     }
 
     fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress, count: u32) {
-        self.state.lock().unwrap().push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count, indexed: true, count_buffer: None, max_count: count });
+        self.state.push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count, indexed: true, count_buffer: None, max_count: count });
     }
 
     fn multi_draw_indirect_count(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress, count_buffer: &DispatchBuffer, count_buffer_offset: wgpu::BufferAddress, max_count: u32) {
-        self.state.lock().unwrap().push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count: max_count, indexed: false, count_buffer: Some((expand_buffer(count_buffer), count_buffer_offset)), max_count });
+        self.state.push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count: max_count, indexed: false, count_buffer: Some((expand_buffer(count_buffer), count_buffer_offset)), max_count });
     }
 
     fn multi_draw_mesh_tasks_indirect(&mut self, _b: &DispatchBuffer, _o: wgpu::BufferAddress, _c: u32) {}
     fn multi_draw_indexed_indirect_count(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress, count_buffer: &DispatchBuffer, count_buffer_offset: wgpu::BufferAddress, max_count: u32) {
-        self.state.lock().unwrap().push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count: max_count, indexed: true, count_buffer: Some((expand_buffer(count_buffer), count_buffer_offset)), max_count });
+        self.state.push_draw(Draw::MultiDrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, count: max_count, indexed: true, count_buffer: Some((expand_buffer(count_buffer), count_buffer_offset)), max_count });
     }
     fn multi_draw_mesh_tasks_indirect_count(&mut self, _b: &DispatchBuffer, _o: wgpu::BufferAddress, _cb: &DispatchBuffer, _co: wgpu::BufferAddress, _mc: u32) {}
 
@@ -235,7 +210,7 @@ impl RenderPassInterface for RenderPassWrapper {
     fn pop_debug_group(&mut self) {}
     fn write_timestamp(&mut self, _qs: &DispatchQuerySet, _idx: u32) {}
     fn begin_occlusion_query(&mut self, query_index: u32) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         st.occlusion_query = None;
         st.occlusion_passed = 0;
         let _ = query_index;
@@ -245,7 +220,7 @@ impl RenderPassInterface for RenderPassWrapper {
     fn end_pipeline_statistics_query(&mut self) {}
 
     fn execute_bundles(&mut self, render_bundles: &mut dyn Iterator<Item = &DispatchRenderBundle>) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         for bundle in render_bundles {
             if let Some(body) = bundle.as_custom::<RenderBundleBody>() {
                 let bits = st.bits();
@@ -258,28 +233,21 @@ impl RenderPassInterface for RenderPassWrapper {
 #[derive(Debug)]
 pub struct ComputePassWrapper {
     pub encoder: Arc<CommandBufferBody>,
-    pub state: Mutex<ComputePassState>,
+    pub state: ComputePassState,
 }
 
 impl Drop for ComputePassWrapper {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.state.try_lock() {
-            let taken = ComputePassState {
-                pipeline: st.pipeline.take(),
-                bind_groups: std::mem::take(&mut st.bind_groups),
-                immediates: std::mem::take(&mut st.immediates),
-                dispatches: std::mem::take(&mut st.dispatches),
-            };
-            if let Ok(mut cmds) = self.encoder.commands.lock() {
-                cmds.push(Command::ComputePass(Box::new(taken)));
-            }
+        let taken = std::mem::take(&mut self.state);
+        if let Ok(mut cmds) = self.encoder.commands.lock() {
+            cmds.push(Command::ComputePass(Box::new(taken)));
         }
     }
 }
 
 impl ComputePassInterface for ComputePassWrapper {
     fn set_pipeline(&mut self, pipeline: &DispatchComputePipeline) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         st.pipeline = Some(
             pipeline
                 .as_custom::<ComputePipelineWrapper>()
@@ -290,12 +258,12 @@ impl ComputePassInterface for ComputePassWrapper {
     }
 
     fn set_bind_group(&mut self, index: u32, bind_group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         set_bg(&mut st.bind_groups, index, bind_group, offsets);
     }
 
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         let end = offset as usize + data.len();
         if st.immediates.len() < end {
             st.immediates.resize(end, 0);
@@ -311,13 +279,13 @@ impl ComputePassInterface for ComputePassWrapper {
     fn end_pipeline_statistics_query(&mut self) {}
 
     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         let snap = st.snapshot();
         st.dispatches.push(DispatchRec::Workgroups { x, y, z, snap });
     }
 
     fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         let snap = st.snapshot();
         st.dispatches.push(DispatchRec::Indirect {
             buffer: expand_buffer(indirect_buffer),
@@ -370,12 +338,12 @@ impl RenderPipelineInterface for RenderPipelineWrapper {
 
 #[derive(Debug)]
 pub struct RenderBundleEncoderWrapper {
-    pub state: Mutex<RenderBundleState>,
+    pub state: RenderBundleState,
 }
 
 impl RenderBundleEncoderInterface for RenderBundleEncoderWrapper {
     fn set_pipeline(&mut self, pipeline: &DispatchRenderPipeline) {
-        self.state.lock().unwrap().pipeline = Some(
+        self.state.pipeline = Some(
             pipeline
                 .as_custom::<RenderPipelineWrapper>()
                 .expect("recwgpu: render pipeline is not custom")
@@ -384,14 +352,14 @@ impl RenderBundleEncoderInterface for RenderBundleEncoderWrapper {
         );
     }
     fn set_bind_group(&mut self, index: u32, bind_group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         set_bg(&mut st.bind_groups, index, bind_group, offsets);
     }
     fn set_index_buffer(&mut self, buffer: &DispatchBuffer, index_format: wgpu::IndexFormat, offset: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
-        self.state.lock().unwrap().index_buffer = Some((expand_buffer(buffer), index_format, offset, size));
+        self.state.index_buffer = Some((expand_buffer(buffer), index_format, offset, size));
     }
     fn set_vertex_buffer(&mut self, slot: u32, buffer: Option<&DispatchBuffer>, offset: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         let idx = slot as usize;
         if st.vertex_buffers.len() <= idx {
             st.vertex_buffers.resize_with(idx + 1, || None);
@@ -399,7 +367,7 @@ impl RenderBundleEncoderInterface for RenderBundleEncoderWrapper {
         st.vertex_buffers[idx] = buffer.map(|b| (expand_buffer(b), offset, size));
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        let mut st = self.state.lock().unwrap();
+        let st = &mut self.state;
         let end = offset as usize + data.len();
         if st.immediates.len() < end {
             st.immediates.resize(end, 0);
@@ -410,20 +378,20 @@ impl RenderBundleEncoderInterface for RenderBundleEncoderWrapper {
     fn push_debug_group(&mut self, _label: &str) {}
     fn pop_debug_group(&mut self) {}
     fn draw(&mut self, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
-        self.state.lock().unwrap().push_draw(Draw::Draw { vertices, instances });
+        self.state.push_draw(Draw::Draw { vertices, instances });
     }
     fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>) {
-        self.state.lock().unwrap().push_draw(Draw::DrawIndexed { indices, base_vertex, instances });
+        self.state.push_draw(Draw::DrawIndexed { indices, base_vertex, instances });
     }
     fn draw_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
-        self.state.lock().unwrap().push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: false });
+        self.state.push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: false });
     }
     fn draw_indexed_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
-        self.state.lock().unwrap().push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: true });
+        self.state.push_draw(Draw::DrawIndirect { buffer: expand_buffer(indirect_buffer), offset: indirect_offset, indexed: true });
     }
     fn finish(self, _desc: &wgpu::RenderBundleDescriptor<'_>) -> DispatchRenderBundle
     where Self: Sized {
-        let state = self.state.into_inner().unwrap();
+        let state = self.state;
         DispatchRenderBundle::custom(RenderBundleBody { state })
     }
     fn finish_boxed(self: Box<Self>, desc: &wgpu::RenderBundleDescriptor<'_>) -> DispatchRenderBundle {
@@ -483,12 +451,12 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
     fn begin_compute_pass(&self, _desc: &wgpu::ComputePassDescriptor<'_>) -> DispatchComputePass {
         DispatchComputePass::custom(ComputePassWrapper {
             encoder: self.buffer.clone(),
-            state: Mutex::new(ComputePassState {
+            state: ComputePassState {
                 pipeline: None,
                 bind_groups: HashMap::new(),
                 immediates: Vec::new(),
                 dispatches: Vec::new(),
-            }),
+            },
         })
     }
 
@@ -526,7 +494,7 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
         });
         DispatchRenderPass::custom(RenderPassWrapper {
             encoder: self.buffer.clone(),
-            state: Mutex::new(RenderPassState {
+            state: RenderPassState {
                 desc: RenderPassDescOwned {
                     color_attachments,
                     depth_stencil_attachment,
@@ -544,7 +512,7 @@ impl CommandEncoderInterface for CommandEncoderWrapper {
                 draws: Vec::new(),
                 occlusion_query: None,
                 occlusion_passed: 0,
-            }),
+            },
         })
     }
 
