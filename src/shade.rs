@@ -449,15 +449,35 @@ fn blend_write(
             if is_premult || is_plus {
                 let Some(level) = tex.level(target.mip) else { return };
                 let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
-                let src_bytes = tex::encode_texel_raw(tex.format, color);
+                let enc = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let src_px: [u8; 4] = if tex.format == wgpu::TextureFormat::Bgra8Unorm {
+                    [enc(color[2]), enc(color[1]), enc(color[0]), enc(color[3])]
+                } else {
+                    [enc(color[0]), enc(color[1]), enc(color[2]), enc(color[3])]
+                };
+                if let Some((base, len)) = tex::band_acquire_write(level, py) {
+                    if off + 4 <= len {
+                        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
+                        let mut dst_px: [u8; 4] = data[off..off + 4].try_into().unwrap();
+                        if is_premult {
+                            crate::blend::src_over_pixel(&mut dst_px, &src_px);
+                        } else {
+                            for i in 0..4 {
+                                dst_px[i] = dst_px[i].saturating_add(src_px[i]);
+                            }
+                        }
+                        data[off..off + 4].copy_from_slice(&dst_px);
+                    }
+                    return;
+                }
                 let mut data = level.data.lock().unwrap();
-                if off + 4 <= data.len() && src_bytes.len() == 4 {
+                if off + 4 <= data.len() {
                     let mut dst_px: [u8; 4] = data[off..off + 4].try_into().unwrap();
                     if is_premult {
-                        crate::blend::src_over_pixel(&mut dst_px, src_bytes.as_slice().try_into().unwrap());
+                        crate::blend::src_over_pixel(&mut dst_px, &src_px);
                     } else {
                         for i in 0..4 {
-                            dst_px[i] = dst_px[i].saturating_add(src_bytes[i]);
+                            dst_px[i] = dst_px[i].saturating_add(src_px[i]);
                         }
                     }
                     data[off..off + 4].copy_from_slice(&dst_px);
@@ -470,12 +490,22 @@ fn blend_write(
     let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
     let result: [f32; 4] = {
         let dst_bytes: Vec<u8> = {
-            let data = level.data.lock().unwrap();
-            let end = (off + texel_bytes(tex.format)).min(data.len());
-            if off >= data.len() { vec![0u8; texel_bytes(tex.format)] } else {
-                let mut v = data[off..end].to_vec();
-                v.resize(texel_bytes(tex.format), 0);
-                v
+            if let Some((base, blen)) = tex::band_acquire_read(level) {
+                let data: &[u8] = unsafe { std::slice::from_raw_parts(base, blen) };
+                let end = (off + texel_bytes(tex.format)).min(data.len());
+                if off >= data.len() { vec![0u8; texel_bytes(tex.format)] } else {
+                    let mut v = data[off..end].to_vec();
+                    v.resize(texel_bytes(tex.format), 0);
+                    v
+                }
+            } else {
+                let data = level.data.lock().unwrap();
+                let end = (off + texel_bytes(tex.format)).min(data.len());
+                if off >= data.len() { vec![0u8; texel_bytes(tex.format)] } else {
+                    let mut v = data[off..end].to_vec();
+                    v.resize(texel_bytes(tex.format), 0);
+                    v
+                }
             }
         };
         let dst = tex::decode_texel_linear(tex.format, &dst_bytes);
@@ -503,6 +533,14 @@ fn blend_write(
         result
     };
     let bytes = tex::encode_texel_linear(tex.format, result);
+    if let Some((base, blen)) = tex::band_acquire_write(level, py) {
+        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, blen) };
+        let end = (off + bytes.len()).min(data.len());
+        if off < data.len() && end > off {
+            data[off..end].copy_from_slice(&bytes[..end - off]);
+        }
+        return;
+    }
     let mut data = level.data.lock().unwrap();
     let end = (off + bytes.len()).min(data.len());
     if off < data.len() && end > off {

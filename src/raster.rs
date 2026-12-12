@@ -918,9 +918,34 @@ fn rasterize_collected(
     let band_h = adaptive_band_h(tw, bpp);
     let n_bands = th.div_ceil(band_h) as usize;
     let use_parallel = state.pool.is_some() && collected.len() >= 64 && n_bands > 1;
+    let mut locked: Vec<(usize, usize, usize, std::sync::MutexGuard<'_, Vec<u8>>)> = Vec::new();
+    {
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut infos: Vec<&TargetInfo> = targets.iter().flatten().collect();
+        if let Some(dt) = depth_target {
+            infos.push(dt);
+        }
+        for t in infos {
+            let Some(level) = t.tex.level(t.mip) else { continue };
+            let id = level as *const TexLevel as usize;
+            if !seen.insert(id) {
+                continue;
+            }
+            let mut guard = level.data.lock().unwrap();
+            let ptr = guard.as_mut_ptr() as usize;
+            let len = guard.len();
+            locked.push((id, ptr, len, guard));
+        }
+    }
     if !use_parallel {
+        for (id, ptr, len, _) in &locked {
+            tex::band_register_id(*id, *ptr, *len, 0, th);
+        }
         for prim in collected {
             rasterize_one(state, prim, targets, depth_target, occlusion_counter, None);
+        }
+        for (id, _, _, _) in &locked {
+            tex::band_unregister_id(*id);
         }
         return;
     }
@@ -937,13 +962,18 @@ fn rasterize_collected(
             band_indices[b].push(idx as u32);
         }
     }
+    let locked_ref: Vec<(usize, usize, usize)> = locked.iter().map(|(id, ptr, len, _)| (*id, *ptr, *len)).collect();
     let pool = state.pool.as_ref().unwrap();
     pool.scope(|scope| {
         for (band, indices) in band_indices.iter().enumerate() {
             let y0 = (band as u32 * band_h) as i32;
             let y1 = ((band as u32 + 1) * band_h).min(th) as i32;
             let collected_ref = collected;
+            let locked_band = &locked_ref;
             scope.spawn(move |_| {
+                for (id, ptr, len) in locked_band {
+                    tex::band_register_id(*id, *ptr, *len, y0.max(0) as u32, y1.max(0) as u32);
+                }
                 for &i in indices {
                     rasterize_one(
                         state,
@@ -953,6 +983,9 @@ fn rasterize_collected(
                         occlusion_counter,
                         Some((y0, y1)),
                     );
+                }
+                for (id, _, _) in locked_band {
+                    tex::band_unregister_id(*id);
                 }
             });
         }

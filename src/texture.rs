@@ -65,9 +65,62 @@ pub fn is_stencil(format: wgpu::TextureFormat) -> bool {
     )
 }
 
+struct BandEntry {
+    level: usize,
+    ptr: usize,
+    len: usize,
+    y0: u32,
+    y1: u32,
+}
+
+thread_local! {
+    static BANDS: std::cell::RefCell<Vec<BandEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn band_register_id(level: usize, ptr: usize, len: usize, y0: u32, y1: u32) {
+    BANDS.with(|bands| {
+        bands.borrow_mut().push(BandEntry { level, ptr, len, y0, y1 });
+    });
+}
+
+pub fn band_unregister_id(level: usize) {
+    BANDS.with(|bands| {
+        bands.borrow_mut().retain(|b| b.level != level);
+    });
+}
+
+fn band_lookup(level: &TexLevel, y: Option<u32>) -> Option<(*mut u8, usize)> {
+    let id = level as *const TexLevel as usize;
+    BANDS.with(|bands| {
+        for b in bands.borrow().iter() {
+            if b.level == id {
+                if let Some(y) = y {
+                    if y < b.y0 || y >= b.y1 {
+                        continue;
+                    }
+                }
+                return Some((b.ptr as *mut u8, b.len));
+            }
+        }
+        None
+    })
+}
+
+pub fn band_acquire_read(level: &TexLevel) -> Option<(*mut u8, usize)> {
+    band_lookup(level, None)
+}
+
+pub fn band_acquire_write(level: &TexLevel, y: u32) -> Option<(*mut u8, usize)> {
+    band_lookup(level, Some(y)).or_else(|| band_lookup(level, None))
+}
+
 pub fn depth_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> f32 {
     let Some(level) = tex.level(mip) else { return 0.0 };
     let off = texel_offset(tex, mip, x, y, layer);
+    if let Some((base, len)) = band_acquire_read(level) {
+        let data: &[u8] = unsafe { std::slice::from_raw_parts(base, len) };
+        return read_depth_bytes(tex.format, data, off);
+    }
     let data = level.data.lock().unwrap();
     read_depth_bytes(tex.format, &data, off)
 }
@@ -75,6 +128,11 @@ pub fn depth_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> f
 pub fn depth_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, depth: f32) {
     let Some(level) = tex.level(mip) else { return };
     let off = texel_offset(tex, mip, x, y, layer);
+    if let Some((base, len)) = band_acquire_write(level, y) {
+        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
+        write_depth_bytes(tex.format, data, off, depth, None);
+        return;
+    }
     let mut data = level.data.lock().unwrap();
     write_depth_bytes(tex.format, &mut data, off, depth, None);
 }
@@ -82,6 +140,10 @@ pub fn depth_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, dep
 pub fn stencil_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> u8 {
     let Some(level) = tex.level(mip) else { return 0 };
     let off = texel_offset(tex, mip, x, y, layer);
+    if let Some((base, len)) = band_acquire_read(level) {
+        let data: &[u8] = unsafe { std::slice::from_raw_parts(base, len) };
+        return read_stencil_bytes(tex.format, data, off);
+    }
     let data = level.data.lock().unwrap();
     read_stencil_bytes(tex.format, &data, off)
 }
@@ -89,6 +151,11 @@ pub fn stencil_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) ->
 pub fn stencil_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, stencil: u8) {
     let Some(level) = tex.level(mip) else { return };
     let off = texel_offset(tex, mip, x, y, layer);
+    if let Some((base, len)) = band_acquire_write(level, y) {
+        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
+        write_stencil_bytes(tex.format, data, off, stencil);
+        return;
+    }
     let mut data = level.data.lock().unwrap();
     write_stencil_bytes(tex.format, &mut data, off, stencil);
 }
@@ -609,33 +676,38 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
     } else {
         (x.clamp(0, level.width as i32 - 1), y.clamp(0, level.height as i32 - 1))
     };
-    let data = level.data.lock().unwrap();
     let pl = plane_layout(tex.format, wgpu::TextureAspect::All, level.width, level.height);
     let rb = pl.storage_row_bytes;
     let layer_idx = (view.base_array_layer as i32 + layer.max(0)) as usize;
-    if bw == 1 && bh == 1 {
-        let off = layer_idx * pl.storage_layer_stride + (wy.max(0) as usize) * rb + (wx.max(0) as usize) * texel_bytes(tex.format);
-        let end = (off + texel_bytes(tex.format)).min(data.len());
-        if off >= data.len() {
-            return None;
+    let fetch = |data: &[u8]| -> Option<Vec<u8>> {
+        if bw == 1 && bh == 1 {
+            let off = layer_idx * pl.storage_layer_stride + (wy.max(0) as usize) * rb + (wx.max(0) as usize) * texel_bytes(tex.format);
+            let end = (off + texel_bytes(tex.format)).min(data.len());
+            if off >= data.len() {
+                return None;
+            }
+            let mut out = data[off..end].to_vec();
+            out.resize(texel_bytes(tex.format), 0);
+            Some(out)
+        } else {
+            let bx = (wx.max(0) as u32) / bw;
+            let by = (wy.max(0) as u32) / bh;
+            let off = layer_idx * pl.storage_layer_stride + (by as usize) * rb + (bx as usize) * texel_bytes(tex.format);
+            let end = (off + texel_bytes(tex.format)).min(data.len());
+            if off >= data.len() {
+                return None;
+            }
+            let mut out = data[off..end].to_vec();
+            out.resize(texel_bytes(tex.format), 0);
+            Some(out)
         }
-        let mut out = data[off..end].to_vec();
-        out.resize(texel_bytes(tex.format), 0);
-        Some(out)
-    } else {
-        // BC block fetch: gather block bytes (decode is Phase 3)
-        let bx = (wx.max(0) as u32) / bw;
-        let by = (wy.max(0) as u32) / bh;
-        let _blocks_per_row = (level.width.div_ceil(bw)) as usize;
-        let off = layer_idx * pl.storage_layer_stride + (by as usize) * rb + (bx as usize) * texel_bytes(tex.format);
-        let end = (off + texel_bytes(tex.format)).min(data.len());
-        if off >= data.len() {
-            return None;
-        }
-        let mut out = data[off..end].to_vec();
-        out.resize(texel_bytes(tex.format), 0);
-        Some(out)
+    };
+    if let Some((base, len)) = band_acquire_read(level) {
+        let data: &[u8] = unsafe { std::slice::from_raw_parts(base, len) };
+        return fetch(data);
     }
+    let data = level.data.lock().unwrap();
+    fetch(&data)
 }
 
 pub fn fetch_texel_linear(view: &TextureViewInner, mip: u32, x: i32, y: i32, layer: i32, sampler: Option<&SamplerInner>) -> [f32; 4] {
@@ -953,6 +1025,14 @@ pub fn image_store(img: &Val, coord: &Val, layer: Option<i32>, value: &Val, _sha
     let rb = row_bytes(tex.format, level.width);
     let layer_idx = (view.base_array_layer as i32 + layer.unwrap_or(0).max(0)) as usize;
     let off = layer_idx * rb * level.height as usize + (y as usize) * rb + (x as usize) * texel_bytes(tex.format);
+    if let Some((base, len)) = band_acquire_write(level, y as u32) {
+        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
+        let end = (off + bytes.len()).min(data.len());
+        if off < data.len() && end > off {
+            data[off..end].copy_from_slice(&bytes[..end - off]);
+        }
+        return;
+    }
     let mut data = level.data.lock().unwrap();
     let end = (off + bytes.len()).min(data.len());
     if off < data.len() && end > off {
@@ -973,6 +1053,16 @@ pub fn image_atomic(img: &Val, coord: &Val, layer: Option<i32>, fun: naga::ir::A
     let rb = row_bytes(tex.format, level.width);
     let layer_idx = (view.base_array_layer as i32 + layer.unwrap_or(0).max(0)) as usize;
     let off = layer_idx * rb * level.height as usize + (y as usize) * rb + (x as usize) * texel_bytes(tex.format);
+    if let Some((base, len)) = band_acquire_write(level, y as u32) {
+        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
+        if off + 4 > data.len() {
+            return;
+        }
+        let old = Val::U32(u32::from_le_bytes(data[off..off + 4].try_into().unwrap()));
+        let (new_val, _) = atomic_apply(&old, value, fun, |_| Val::U32(0));
+        data[off..off + 4].copy_from_slice(&(new_val.as_u64() as u32).to_le_bytes());
+        return;
+    }
     let mut data = level.data.lock().unwrap();
     if off + 4 > data.len() {
         return;
