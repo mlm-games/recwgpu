@@ -481,6 +481,18 @@ fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, forma
     bias
 }
 
+pub(crate) fn outcomes_equal(a: &FragOutcome, b: &FragOutcome) -> bool {
+    a.killed == b.killed
+        && a.failed == b.failed
+        && a.colors == b.colors
+        && a.second == b.second
+        && match (a.frag_depth, b.frag_depth) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        }
+}
+
 pub(crate) fn execute_once(
     ctx: &DrawCtx,
     verts: &[ScreenVert; 3],

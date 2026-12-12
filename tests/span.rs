@@ -101,6 +101,29 @@ fn render(disable_span: bool) -> Vec<u8> {
             return vec4<f32>(in.col.rgb * a, 0.9);
         }
     "#;
+    let sdf_fs = r#"
+        @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+            let d = length(in.pos.xy - vec2<f32>(27.0, 40.0)) - 12.0;
+            let wdt = fwidth(d);
+            let a = 1.0 - smoothstep(-wdt, wdt, d);
+            return vec4<f32>(vec3<f32>(0.1, 0.8, 0.7) * a, a);
+        }
+    "#;
+    let checker_fs = r#"
+        @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+            let k = step(0.5, fract(in.pos.x * 0.125) + fract(in.pos.y * 0.125));
+            let m = clamp(k, 0.0, 1.0);
+            let c = mix(vec3<f32>(0.9, 0.3, 0.2), vec3<f32>(0.1, 0.2, 0.9), m);
+            return vec4<f32>(c, 1.0);
+        }
+    "#;
+    let radial_fs = r#"
+        @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+            let d = length(in.pos.xy - vec2<f32>(74.0, 48.0));
+            let a = 1.0 - smoothstep(6.0, 16.0, d);
+            return vec4<f32>(vec3<f32>(0.9, 0.8, 0.2) * a, a);
+        }
+    "#;
     let vlayout = [Some(wgpu::VertexBufferLayout {
         array_stride: 32,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -201,6 +224,9 @@ fn render(disable_span: bool) -> Vec<u8> {
     let (solid_pipe, solid_bg) = make_pipe(solid_fs, false);
     let (sampled_pipe, sampled_bg) = make_pipe(sampled_fs, true);
     let (grad_pipe, grad_bg) = make_pipe(grad_fs, false);
+    let (sdf_pipe, sdf_bg) = make_pipe(sdf_fs, false);
+    let (checker_pipe, checker_bg) = make_pipe(checker_fs, false);
+    let (radial_pipe, radial_bg) = make_pipe(radial_fs, false);
 
     let mk_vbuffer = |verts: &[f32]| {
         let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -239,6 +265,33 @@ fn render(disable_span: bool) -> Vec<u8> {
     let tri_buf = mk_vbuffer(&tri);
     let quad_buf = mk_vbuffer(&quad);
     let grad_buf = mk_vbuffer(&grad);
+    let sdf_quad: [f32; 48] = [
+        -0.95, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.1, 0.3, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.1, -0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        -0.95, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.1, -0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        -0.95, -0.9, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let checker_quad: [f32; 48] = [
+        0.15, 0.95, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.95, 0.95, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.95, 0.35, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        0.15, 0.95, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.95, 0.35, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        0.15, 0.35, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let radial_quad: [f32; 48] = [
+        0.3, -0.1, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.98, -0.1, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.98, -0.95, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        0.3, -0.1, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.98, -0.95, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        0.3, -0.95, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let sdf_buf = mk_vbuffer(&sdf_quad);
+    let checker_buf = mk_vbuffer(&checker_quad);
+    let radial_buf = mk_vbuffer(&radial_quad);
 
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -270,6 +323,18 @@ fn render(disable_span: bool) -> Vec<u8> {
         pass.set_pipeline(&grad_pipe);
         pass.set_bind_group(0, &grad_bg, &[]);
         pass.set_vertex_buffer(0, grad_buf.slice(..));
+        pass.draw(0..6, 0..1);
+        pass.set_pipeline(&sdf_pipe);
+        pass.set_bind_group(0, &sdf_bg, &[]);
+        pass.set_vertex_buffer(0, sdf_buf.slice(..));
+        pass.draw(0..6, 0..1);
+        pass.set_pipeline(&checker_pipe);
+        pass.set_bind_group(0, &checker_bg, &[]);
+        pass.set_vertex_buffer(0, checker_buf.slice(..));
+        pass.draw(0..6, 0..1);
+        pass.set_pipeline(&radial_pipe);
+        pass.set_bind_group(0, &radial_bg, &[]);
+        pass.set_vertex_buffer(0, radial_buf.slice(..));
         pass.draw(0..6, 0..1);
     }
     let row_bytes = w * 4;

@@ -289,6 +289,7 @@ pub struct FragmentStateOwned {
     pub targets: Vec<Option<wgpu::ColorTargetState>>,
     pub constants: HashMap<String, f64>,
     pub solid: bool,
+    pub edge_span: bool,
     pub capture_keys: Option<Arc<std::collections::HashSet<(u8, usize, usize)>>>,
     pub tile_ok: bool,
     pub has_deriv: bool,
