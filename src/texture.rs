@@ -71,18 +71,32 @@ struct BandEntry {
     len: usize,
     y0: u32,
     y1: u32,
+    pass_gen: u64,
+}
+
+static BAND_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn band_begin_pass() -> u64 {
+    BAND_GEN.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 thread_local! {
     static BANDS: std::cell::RefCell<Vec<BandEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BAND_CURRENT_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-pub fn band_register_id(level: usize, ptr: usize, len: usize, y0: u32, y1: u32) {
+pub fn band_register_id(level: usize, ptr: usize, len: usize, y0: u32, y1: u32, pass_gen: u64) {
+    BAND_CURRENT_GEN.with(|g| g.set(pass_gen));
     BANDS.with(|bands| {
         let mut bands = bands.borrow_mut();
         bands.retain(|b| b.level != level);
-        bands.push(BandEntry { level, ptr, len, y0, y1 });
+        bands.push(BandEntry { level, ptr, len, y0, y1, pass_gen });
     });
+}
+
+pub fn band_clear_thread() {
+    BAND_CURRENT_GEN.with(|g| g.set(0));
+    BANDS.with(|bands| bands.borrow_mut().clear());
 }
 
 pub fn band_unregister_id(level: usize) {
@@ -93,15 +107,10 @@ pub fn band_unregister_id(level: usize) {
 
 fn band_lookup(level: &TexLevel, y: Option<u32>) -> Option<(*mut u8, usize)> {
     let id = level as *const TexLevel as usize;
-    if level.data.try_lock().is_ok() {
-        BANDS.with(|bands| {
-            bands.borrow_mut().retain(|b| b.level != id);
-        });
-        return None;
-    }
+    let pass_gen = BAND_CURRENT_GEN.with(|g| g.get());
     BANDS.with(|bands| {
         for b in bands.borrow().iter() {
-            if b.level == id {
+            if b.level == id && b.pass_gen == pass_gen {
                 if let Some(y) = y {
                     if y < b.y0 || y >= b.y1 {
                         continue;

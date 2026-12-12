@@ -619,9 +619,11 @@ pub fn capture_key(fk: FuncKey, expr_idx: usize) -> CaptureKey {
     }
 }
 
+pub type Captures = Vec<(CaptureKey, Val)>;
+
 pub struct NeighbourValues {
-    pub x: Option<Arc<std::collections::HashMap<CaptureKey, Val>>>,
-    pub y: Option<Arc<std::collections::HashMap<CaptureKey, Val>>>,
+    pub x: Option<Arc<Captures>>,
+    pub y: Option<Arc<Captures>>,
 }
 
 pub struct Runner {
@@ -632,7 +634,7 @@ pub struct Runner {
     pub next_frame: Cell<u32>,
     pub capture: Option<Capture>,
     pub capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
-    pub captured: RefCell<std::collections::HashMap<CaptureKey, Val>>,
+    pub captured: RefCell<Captures>,
     pub neighbour_values: Option<Arc<NeighbourValues>>,
     pub neighbour: Option<Arc<Neighbour>>,
     pub in_neighbour: bool,
@@ -648,7 +650,7 @@ impl Runner {
             next_frame: Cell::new(1),
             capture: None,
             capture_keys: None,
-            captured: RefCell::new(HashMap::new()),
+            captured: RefCell::new(Vec::new()),
             neighbour_values: None,
             neighbour: None,
             in_neighbour: false,
@@ -984,7 +986,9 @@ impl Runner {
                 if record_all {
                     let key = capture_key(fk, h.index());
                     let mut captured = self.captured.borrow_mut();
-                    captured.entry(key).or_insert_with(|| v.clone());
+                    if !captured.iter().any(|(k, _)| *k == key) {
+                        captured.push((key, v.clone()));
+                    }
                 }
                 if h.index() < frame.cache.len() {
                     frame.cache[h.index()] = Some(v.clone());
@@ -1239,7 +1243,7 @@ impl Runner {
                 DerivativeAxis::X | DerivativeAxis::Width => &values.x,
                 DerivativeAxis::Y => &values.y,
             };
-            return map.as_ref().and_then(|m| m.get(&key)).cloned();
+            return map.as_ref().and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()));
         }
         let neighbour = self.neighbour.clone()?;
         if self.in_neighbour {

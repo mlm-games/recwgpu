@@ -1006,9 +1006,10 @@ fn rasterize_collected(
             locked.push((id, ptr, len, guard));
         }
     }
+    let band_gen = tex::band_begin_pass();
     if !use_parallel {
         for (id, ptr, len, _) in &locked {
-            tex::band_register_id(*id, *ptr, *len, 0, th);
+            tex::band_register_id(*id, *ptr, *len, 0, th, band_gen);
         }
         for prim in collected {
             rasterize_one(state, prim, targets, depth_target, occ_ranges, None);
@@ -1041,7 +1042,7 @@ fn rasterize_collected(
             let locked_band = &locked_ref;
             scope.spawn(move |_| {
                 for (id, ptr, len) in locked_band {
-                    tex::band_register_id(*id, *ptr, *len, y0.max(0) as u32, y1.max(0) as u32);
+                    tex::band_register_id(*id, *ptr, *len, y0.max(0) as u32, y1.max(0) as u32, band_gen);
                 }
                 for &i in indices {
                     rasterize_one(
@@ -2060,21 +2061,21 @@ fn to_screen(v: &ClipVert, viewport: (f32, f32, f32, f32, f32, f32)) -> ScreenVe
     }
 }
 
-fn bary_at_pixel(verts: &[ScreenVert; 3], area: f32, px: i32, py: i32) -> [f32; 3] {
+fn bary_at_pixel(verts: &[ScreenVert; 3], inv_area: f32, px: i32, py: i32) -> [f32; 3] {
     let cx = px as f32 + 0.5;
     let cy = py as f32 + 0.5;
-    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) / area;
-    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) / area;
+    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
+    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) * inv_area;
     [l0, l1, 1.0 - l0 - l1]
 }
 
-fn row_span_cover(verts: &[ScreenVert; 3], area: f32, py: i32, min_x: i32, max_x: i32) -> Option<(i32, i32)> {
-    let inside = |px: i32| bary_at_pixel(verts, area, px, py).iter().all(|l| *l >= 0.0);
-    let b0 = bary_at_pixel(verts, area, min_x, py);
+fn row_span_cover(verts: &[ScreenVert; 3], inv_area: f32, py: i32, min_x: i32, max_x: i32) -> Option<(i32, i32)> {
+    let inside = |px: i32| bary_at_pixel(verts, inv_area, px, py).iter().all(|l| *l >= 0.0);
+    let b0 = bary_at_pixel(verts, inv_area, min_x, py);
     let slopes = [
-        (verts[1].y - verts[2].y) / area,
-        (verts[2].y - verts[0].y) / area,
-        (verts[0].y - verts[1].y) / area,
+        (verts[1].y - verts[2].y) * inv_area,
+        (verts[2].y - verts[0].y) * inv_area,
+        (verts[0].y - verts[1].y) * inv_area,
     ];
     let mut lo = min_x as f32;
     let mut hi = max_x as f32;
@@ -2135,7 +2136,7 @@ fn solid_samples_targets(ctx: &DrawCtx, targets: &[Option<TargetInfo>], depth_ta
 fn probe_row_span(
     ctx: &DrawCtx,
     verts: &[ScreenVert; 3],
-    area: f32,
+    inv_area: f32,
     py: i32,
     x0: i32,
     x1: i32,
@@ -2157,24 +2158,75 @@ fn probe_row_span(
     let mut all_killed = true;
     let mut any_killed = false;
     let mut failed = false;
-    for &px in &probes {
-        let bary = bary_at_pixel(verts, area, px, py);
-        let centre = interp_screen(verts, bary);
-        match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front) {
-            Some(o) => {
-                if o.killed {
-                    any_killed = true;
-                } else {
+    let jit_probed = if ctx.frag.jit.is_some() {
+        match frag_setup(ctx) {
+            Some(setup) => {
+                let mut last_origin: Option<i32> = None;
+                let mut last_outcomes: Vec<Option<FragOutcome>> = Vec::new();
+                let mut ok = true;
+                for &px in &probes {
+                    let outcome = if last_origin == Some(px - 1) {
+                        last_outcomes.get(1).cloned().flatten()
+                    } else {
+                        let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
+                        for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+                            let bary = bary_at_pixel(verts, inv_area, px + dx, py + dy);
+                            pixels[i] = Some(TilePixel { px: (px + dx) as u32, py: (py + dy) as u32, bary, centre: interp_screen(verts, bary) });
+                        }
+                        let outs = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front);
+                        last_origin = Some(px);
+                        last_outcomes = outs;
+                        last_outcomes.first().cloned().flatten()
+                    };
+                    match outcome {
+                        Some(o) => {
+                            if o.killed {
+                                any_killed = true;
+                            } else {
+                                all_killed = false;
+                            }
+                            if o.failed {
+                                failed = true;
+                            }
+                            outcomes.push(o);
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+    if !jit_probed {
+        outcomes.clear();
+        all_killed = true;
+        any_killed = false;
+        failed = false;
+        for &px in &probes {
+            let bary = bary_at_pixel(verts, inv_area, px, py);
+            let centre = interp_screen(verts, bary);
+            match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front) {
+                Some(o) => {
+                    if o.killed {
+                        any_killed = true;
+                    } else {
+                        all_killed = false;
+                    }
+                    if o.failed {
+                        failed = true;
+                    }
+                    outcomes.push(o);
+                }
+                None => {
+                    failed = true;
                     all_killed = false;
                 }
-                if o.failed {
-                    failed = true;
-                }
-                outcomes.push(o);
-            }
-            None => {
-                failed = true;
-                all_killed = false;
             }
         }
     }
@@ -2227,10 +2279,11 @@ fn rasterize_triangle_band(
     if area == 0.0 || min_x >= max_x || min_y >= max_y {
         return;
     }
+    let inv_area = 1.0 / area;
     if ctx.frag.solid && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
         let mut spans: Vec<(i32, i32, i32)> = Vec::new();
         for py in min_y..max_y {
-            if let Some((x0, x1)) = row_span_cover(&verts, area, py, min_x, max_x) {
+            if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
                 spans.push((py, x0, x1));
             }
         }
@@ -2238,7 +2291,7 @@ fn rasterize_triangle_band(
             return;
         }
         let (py0, x00, _) = spans[0];
-        let bary0 = bary_at_pixel(&verts, area, x00, py0);
+        let bary0 = bary_at_pixel(&verts, inv_area, x00, py0);
         let centre0 = interp_screen(&verts, bary0);
         let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front) else {
             return;
@@ -2253,15 +2306,15 @@ fn rasterize_triangle_band(
     }
     if ctx.frag.probe_span && !ctx.frag.tile_ok && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
         for py in min_y..max_y {
-            let Some((x0, x1)) = row_span_cover(&verts, area, py, min_x, max_x) else { continue };
+            let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
             let legacy_row = |rx0: i32, rx1: i32, rpy: i32, rverts: &[ScreenVert; 3]| {
                 for px in rx0..rx1 {
-                    let bary = bary_at_pixel(rverts, area, px, rpy);
+                    let bary = bary_at_pixel(rverts, inv_area, px, rpy);
                     let centre = interp_screen(rverts, bary);
                     shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front);
                 }
             };
-            match probe_row_span(ctx, &verts, area, py, x0, x1, prim_index, front_is_front) {
+            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front) {
                 Some((fill_lo, fill_hi, outcome)) => {
                     legacy_row(x0, fill_lo, py, &verts);
                     if !outcome.killed {
@@ -2285,8 +2338,8 @@ fn rasterize_triangle_band(
                     if py >= max_y {
                         continue;
                     }
-                    let Some((x0, x1)) = row_span_cover(&verts, area, py, min_x, max_x) else { continue };
-                    if let Some(fill) = probe_row_span(ctx, &verts, area, py, x0, x1, prim_index, front_is_front) {
+                    let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
+                    if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front) {
                         fills[ri] = Some(fill);
                     }
                 }
@@ -2307,8 +2360,8 @@ fn rasterize_triangle_band(
                     }
                     let cx = px as f32 + 0.5;
                     let cy = py as f32 + 0.5;
-                    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) / area;
-                    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) / area;
+                    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
+                    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) * inv_area;
                     let l2 = 1.0 - l0 - l1;
                     if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
                         continue;
@@ -2335,8 +2388,8 @@ fn rasterize_triangle_band(
         for px in min_x..max_x {
             let cx = px as f32 + 0.5;
             let cy = py as f32 + 0.5;
-            let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) / area;
-            let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) / area;
+            let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
+            let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) * inv_area;
             let l2 = 1.0 - l0 - l1;
             if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
                 continue;
@@ -2372,4 +2425,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{execute_once, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, FragOutcome, TilePixel};
+pub(crate) use crate::shade::{execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, FragOutcome, TilePixel};

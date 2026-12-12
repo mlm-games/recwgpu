@@ -106,13 +106,14 @@ fn centre_at(verts: &[ScreenVert; 3], bary: [f32; 3]) -> (f32, f32, f32, f32) {
      den)
 }
 
+#[derive(Clone)]
 pub(crate) struct FragOutcome {
     pub(crate) killed: bool,
     pub(crate) failed: bool,
-    pub(crate) colors: HashMap<u32, [f32; 4]>,
-    pub(crate) second: HashMap<u32, [f32; 4]>,
+    pub(crate) colors: Vec<(u32, [f32; 4])>,
+    pub(crate) second: Vec<(u32, [f32; 4])>,
     pub(crate) frag_depth: Option<f32>,
-    pub(crate) captures: HashMap<CaptureKey, Val>,
+    pub(crate) captures: Vec<(CaptureKey, Val)>,
 }
 
 pub(crate) enum ExecMode {
@@ -128,7 +129,7 @@ pub(crate) struct FragSetup {
     shared: Arc<ExecShared>,
 }
 
-fn frag_setup(ctx: &DrawCtx) -> Option<FragSetup> {
+pub(crate) fn frag_setup(ctx: &DrawCtx) -> Option<FragSetup> {
     let (shared, idx, entry) = match (&ctx.frag.shared, &ctx.frag.entry) {
         (Some(s), Some((i, e))) => (s.clone(), *i, e.clone()),
         _ => return None,
@@ -166,28 +167,34 @@ fn collect_slots(v: &Val, out: &mut Vec<u64>) {
     }
 }
 
-fn flat_refs<'a>(v: &'a Val, out: &mut Vec<&'a Val>) {
+fn collect_vals(v: &Val, out: &mut Vec<Val>) {
     match v {
         Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
             for e in elems {
-                flat_refs(e, out);
+                collect_vals(e, out);
             }
         }
         Val::Mat { elems, .. } => {
             for e in elems {
-                flat_refs(e, out);
+                collect_vals(e, out);
             }
         }
-        _ => out.push(v),
+        _ => out.push(v.clone()),
     }
 }
 
-fn interp_slots(ctx: &DrawCtx, verts: &[ScreenVert; 3], bary: [f32; 3], degenerate: bool) -> Vec<(u32, Vec<u64>)> {
+struct SlotScratch {
+    by_loc: Vec<(u32, Vec<u64>)>,
+    ra: Vec<Val>,
+    rb: Vec<Val>,
+    rc: Vec<Val>,
+}
+
+fn interp_slots_into(ctx: &DrawCtx, verts: &[ScreenVert; 3], bary: [f32; 3], degenerate: bool, scratch: &mut SlotScratch) {
     let inv_ws = [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w];
-    let mut out: Vec<(u32, Vec<u64>)> = Vec::with_capacity(verts[0].clip.varyings.len());
-    let mut ra: Vec<&Val> = Vec::new();
-    let mut rb: Vec<&Val> = Vec::new();
-    let mut rc: Vec<&Val> = Vec::new();
+    let out = &mut scratch.by_loc;
+    out.clear();
+    let (ra, rb, rc) = (&mut scratch.ra, &mut scratch.rb, &mut scratch.rc);
     for (loc, va) in &verts[0].clip.varyings {
         let vb = verts[1].clip.varyings.get(loc).unwrap_or(va);
         let vc = verts[2].clip.varyings.get(loc).unwrap_or(va);
@@ -195,30 +202,25 @@ fn interp_slots(ctx: &DrawCtx, verts: &[ScreenVert; 3], bary: [f32; 3], degenera
         let is_flat = degenerate
             || matches!(interpolation, Some(Interpolation::Flat))
             || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
-        let slots: Vec<u64> = if is_flat {
-            let mut v = Vec::new();
-            collect_slots(va, &mut v);
-            v
+        let mut slots: Vec<u64> = Vec::new();
+        if is_flat {
+            collect_slots(va, &mut slots);
         } else {
             ra.clear();
             rb.clear();
             rc.clear();
-            flat_refs(va, &mut ra);
-            flat_refs(vb, &mut rb);
-            flat_refs(vc, &mut rc);
+            collect_vals(va, ra);
+            collect_vals(vb, rb);
+            collect_vals(vc, rc);
             let perspective = !matches!(interpolation, Some(Interpolation::Linear));
-            ra.iter()
-                .enumerate()
-                .map(|(i, x)| {
-                    let y = rb.get(i).copied().unwrap_or(x);
-                    let z = rc.get(i).copied().unwrap_or(x);
-                    val_slot(&crate::raster::interp3(x, y, z, bary, inv_ws, perspective))
-                })
-                .collect()
-        };
+            slots.extend(ra.iter().enumerate().map(|(i, x)| {
+                let y = rb.get(i).unwrap_or(x);
+                let z = rc.get(i).unwrap_or(x);
+                val_slot(&crate::raster::interp3(x, y, z, bary, inv_ws, perspective))
+            }));
+        }
         out.push((*loc, slots));
     }
-    out
 }
 
 struct JitArgCtx<'a> {
@@ -269,7 +271,31 @@ fn build_jit_packet(
     packet: &mut [u64],
 ) {
     let jit = ctx.frag.jit.as_ref().expect("jit present");
-    let slots_by_loc = interp_slots(ctx, verts, bary, degenerate);
+    thread_local! {
+        static SLOT_SCRATCH: std::cell::RefCell<SlotScratch> = const { std::cell::RefCell::new(SlotScratch { by_loc: Vec::new(), ra: Vec::new(), rb: Vec::new(), rc: Vec::new() }) };
+    }
+    SLOT_SCRATCH.with(|scratch| {
+        let mut guard = scratch.borrow_mut();
+        interp_slots_into(ctx, verts, bary, degenerate, &mut guard);
+        build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, &guard.by_loc);
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_jit_packet_with(
+    ctx: &DrawCtx,
+    setup: &FragSetup,
+    verts: &[ScreenVert; 3],
+    bary: [f32; 3],
+    centre: &ScreenVert,
+    px: u32,
+    py: u32,
+    prim_index: u32,
+    front_facing: bool,
+    packet: &mut [u64],
+    slots_by_loc: &[(u32, Vec<u64>)],
+) {
+    let jit = ctx.frag.jit.as_ref().expect("jit present");
     let pos_slots: [u64; 4] = [(px as f32 + 0.5).to_bits() as u64, (py as f32 + 0.5).to_bits() as u64, centre.depth01.to_bits() as u64, centre.inv_w.to_bits() as u64];
     let bary_den = bary[0] * verts[0].inv_w + bary[1] * verts[1].inv_w + bary[2] * verts[2].inv_w;
     let bary_persp: [u64; 3] = if bary_den != 0.0 {
@@ -290,7 +316,7 @@ fn build_jit_packet(
     let local_id_slot: [u64; 3] = [(px % 2) as u64, (py % 2) as u64, 0];
     let local_idx_slot: [u64; 1] = [((py % 2) * 2 + (px % 2)) as u64];
     let actx = JitArgCtx {
-        slots_by_loc: &slots_by_loc,
+        slots_by_loc,
         pos_slots: &pos_slots,
         bary_persp: &bary_persp,
         bary_plain: &bary_plain,
@@ -413,7 +439,7 @@ fn execute_fragment(
             .map(|a| build_io(fmodule, a.ty, a.binding.as_ref(), &resolver))
             .collect()
     };
-    let jit_attempt: Option<(Option<Val>, bool, HashMap<CaptureKey, Val>)> = if jit_compatible {
+    let jit_attempt: Option<(Option<Val>, bool, Vec<(CaptureKey, Val)>)> = if jit_compatible {
         let jit = ctx.frag.jit.as_ref().unwrap();
         thread_local! {
             static JIT_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
@@ -428,7 +454,7 @@ fn execute_fragment(
             outp.resize(jit.out_slots(), 0);
             match mode {
                 ExecMode::Tile(values) => {
-                    let empty: HashMap<CaptureKey, Val> = HashMap::new();
+                    let empty: Vec<(CaptureKey, Val)> = Vec::new();
                     let xm = values.x.as_ref().map(|m| &**m).unwrap_or(&empty);
                     let ym = values.y.as_ref().map(|m| &**m).unwrap_or(&empty);
                     jit.invoke_packet_buf(inp, outp, Some((xm, ym)))
@@ -492,26 +518,26 @@ fn execute_fragment(
     })
     };
     if killed {
-        return FragOutcome { killed: true, failed: false, colors: HashMap::new(), second: HashMap::new(), frag_depth: None, captures };
+        return FragOutcome { killed: true, failed: false, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures };
     }
     let Some(result_val) = result else {
-        return FragOutcome { killed: false, failed: true, colors: HashMap::new(), second: HashMap::new(), frag_depth: None, captures };
+        return FragOutcome { killed: false, failed: true, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures };
     };
     let outputs = match &fentry.function.result {
         Some(r) => extract_io(fmodule, r.ty, r.binding.as_ref(), result_val),
         None => Vec::new(),
     };
-    let mut colors: HashMap<u32, [f32; 4]> = HashMap::new();
-    let mut second: HashMap<u32, [f32; 4]> = HashMap::new();
+    let mut colors: Vec<(u32, [f32; 4])> = Vec::new();
+    let mut second: Vec<(u32, [f32; 4])> = Vec::new();
     let mut frag_depth: Option<f32> = None;
     for (binding, val) in outputs {
         match &binding {
             Binding::Location { location, blend_src, .. } => {
                 let c = val_to_vec4(&val);
                 if *blend_src == Some(1) {
-                    second.insert(*location, c);
+                    second.push((*location, c));
                 } else {
-                    colors.insert(*location, c);
+                    colors.push((*location, c));
                 }
             }
             Binding::BuiltIn(BuiltIn::FragDepth) => {
@@ -556,12 +582,12 @@ fn write_fragment(
         let Some(target) = target else { continue };
         let Some(state_opt) = frag.targets.get(i) else { continue };
         let Some(target_state) = state_opt else { continue };
-        let Some(color) = outcome.colors.get(&(i as u32)) else { continue };
+        let Some(color) = outcome.colors.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| c) else { continue };
         blend_write(
             target,
             target_state,
             *color,
-            outcome.second.get(&(i as u32)).copied(),
+            outcome.second.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| *c),
             ctx.blend_constant,
             px,
             py,
@@ -625,8 +651,8 @@ fn capture_only_map(
     py: i64,
     prim_index: u32,
     front_facing: bool,
-    outside: &mut HashMap<(i64, i64), Arc<HashMap<CaptureKey, Val>>>,
-) -> Arc<HashMap<CaptureKey, Val>> {
+    outside: &mut HashMap<(i64, i64), Arc<Vec<(CaptureKey, Val)>>>,
+) -> Arc<Vec<(CaptureKey, Val)>> {
     if let Some(found) = outside.get(&(px, py)) {
         return found.clone();
     }
@@ -647,6 +673,46 @@ fn capture_only_map(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_tile(
+    ctx: &DrawCtx,
+    setup: &FragSetup,
+    verts: &[ScreenVert; 3],
+    pixels: &[Option<TilePixel>; 4],
+    prim_index: u32,
+    front_facing: bool,
+) -> Vec<Option<FragOutcome>> {
+    let mut outcomes: Vec<Option<FragOutcome>> = (0..4).map(|_| None).collect();
+    let mut caps: Vec<Option<Arc<Vec<(CaptureKey, Val)>>>> = (0..4).map(|_| None).collect();
+    let mut outside: HashMap<(i64, i64), Arc<Vec<(CaptureKey, Val)>>> = HashMap::new();
+    for idx in [3usize, 1, 2, 0] {
+        let Some(pix) = pixels[idx].as_ref() else { continue };
+        let (dx, dy): (i64, i64) = [(0, 0), (1, 0), (0, 1), (1, 1)][idx];
+        let resolve = |mate_dx: i64, mate_dy: i64, outside: &mut HashMap<(i64, i64), Arc<Vec<(CaptureKey, Val)>>>| -> Arc<Vec<(CaptureKey, Val)>> {
+            if (0..=1).contains(&mate_dx) && (0..=1).contains(&mate_dy) {
+                let mi = (mate_dy * 2 + mate_dx) as usize;
+                if pixels[mi].is_some() {
+                    if let Some(found) = &caps[mi] {
+                        return found.clone();
+                    }
+                }
+            }
+            let mx = pix.px as i64 + (mate_dx - dx);
+            let my = pix.py as i64 + (mate_dy - dy);
+            capture_only_map(ctx, setup, verts, mx, my, prim_index, front_facing, outside)
+        };
+        let x_map = resolve(dx + 1, dy, &mut outside);
+        let y_map = resolve(dx, dy + 1, &mut outside);
+        let values = Arc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
+        let outcome = execute_fragment(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, &ExecMode::Tile(values));
+        if idx != 0 {
+            caps[idx] = Some(Arc::new(outcome.captures.clone()));
+        }
+        outcomes[idx] = Some(outcome);
+    }
+    outcomes
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shade_quad_tile(
     ctx: &DrawCtx,
     verts: &[ScreenVert; 3],
@@ -658,32 +724,7 @@ pub(crate) fn shade_quad_tile(
     occlusion_counter: &Arc<AtomicU64>,
 ) {
     let Some(setup) = frag_setup(ctx) else { return };
-    let mut outcomes: Vec<Option<FragOutcome>> = (0..4).map(|_| None).collect();
-    let mut caps: Vec<Option<Arc<HashMap<CaptureKey, Val>>>> = (0..4).map(|_| None).collect();
-    let mut outside: HashMap<(i64, i64), Arc<HashMap<CaptureKey, Val>>> = HashMap::new();
-    for idx in [3usize, 1, 2, 0] {
-        let Some(pix) = pixels[idx].as_ref() else { continue };
-        let (dx, dy): (i64, i64) = [(0, 0), (1, 0), (0, 1), (1, 1)][idx];
-        let resolve = |mate_dx: i64, mate_dy: i64, outside: &mut HashMap<(i64, i64), Arc<HashMap<CaptureKey, Val>>>| -> Arc<HashMap<CaptureKey, Val>> {
-            if (0..=1).contains(&mate_dx) && (0..=1).contains(&mate_dy) {
-                let mi = (mate_dy * 2 + mate_dx) as usize;
-                if pixels[mi].is_some() {
-                    if let Some(found) = &caps[mi] {
-                        return found.clone();
-                    }
-                }
-            }
-            let mx = pix.px as i64 + (mate_dx - dx);
-            let my = pix.py as i64 + (mate_dy - dy);
-            capture_only_map(ctx, &setup, verts, mx, my, prim_index, front_facing, outside)
-        };
-        let x_map = resolve(dx + 1, dy, &mut outside);
-        let y_map = resolve(dx, dy + 1, &mut outside);
-        let values = Arc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
-        let outcome = execute_fragment(ctx, &setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, &ExecMode::Tile(values));
-        caps[idx] = Some(Arc::new(outcome.captures.clone()));
-        outcomes[idx] = Some(outcome);
-    }
+    let outcomes = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_facing);
     for idx in 0..4 {
         let Some(pix) = pixels[idx].as_ref() else { continue };
         if let Some(outcome) = outcomes[idx].as_ref() {
@@ -691,6 +732,7 @@ pub(crate) fn shade_quad_tile(
         }
     }
 }
+
 
 fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, format: wgpu::TextureFormat) -> f32 {
     let denom = (verts[1].y - verts[2].y) * (verts[0].x - verts[2].x)
@@ -899,12 +941,12 @@ pub(crate) fn shade_solid_span(
         let Some(target) = target else { continue };
         let Some(state_opt) = frag.targets.get(i) else { continue };
         let Some(target_state) = state_opt else { continue };
-        let Some(color) = outcome.colors.get(&(i as u32)) else { continue };
+        let Some(color) = outcome.colors.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| c) else { continue };
         blend_span_write(
             target,
             target_state,
             *color,
-            outcome.second.get(&(i as u32)).copied(),
+            outcome.second.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| *c),
             ctx.blend_constant,
             x0,
             x1,

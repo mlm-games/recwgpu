@@ -384,8 +384,8 @@ impl CompiledEntry {
     pub fn invoke(
         &self,
         args: &[Val],
-        deriv: Option<(&HashMap<CaptureKey, Val>, &HashMap<CaptureKey, Val>)>,
-    ) -> (Option<Val>, bool, HashMap<CaptureKey, Val>) {
+        deriv: Option<(&[(CaptureKey, Val)], &[(CaptureKey, Val)])>,
+    ) -> (Option<Val>, bool, Vec<(CaptureKey, Val)>) {
         let mut in_packet = vec![0u64; self.in_slots];
         let mut pos = 0usize;
         for (i, ty) in self.arg_tys.iter().enumerate() {
@@ -418,8 +418,8 @@ impl CompiledEntry {
     pub fn invoke_packet(
         &self,
         in_packet: &mut [u64],
-        deriv: Option<(&HashMap<CaptureKey, Val>, &HashMap<CaptureKey, Val>)>,
-    ) -> (Option<Val>, bool, HashMap<CaptureKey, Val>) {
+        deriv: Option<(&[(CaptureKey, Val)], &[(CaptureKey, Val)])>,
+    ) -> (Option<Val>, bool, Vec<(CaptureKey, Val)>) {
         let mut out_packet = vec![0u64; self.out_slots];
         self.invoke_packet_buf(in_packet, &mut out_packet, deriv)
     }
@@ -428,8 +428,8 @@ impl CompiledEntry {
         &self,
         in_packet: &mut [u64],
         out_packet: &mut [u64],
-        deriv: Option<(&HashMap<CaptureKey, Val>, &HashMap<CaptureKey, Val>)>,
-    ) -> (Option<Val>, bool, HashMap<CaptureKey, Val>) {
+        deriv: Option<(&[(CaptureKey, Val)], &[(CaptureKey, Val)])>,
+    ) -> (Option<Val>, bool, Vec<(CaptureKey, Val)>) {
         let mut pos = self.arg_slots_total();
         let mut site_present = Vec::with_capacity(self.deriv_sites.len());
         for site in &self.deriv_sites {
@@ -438,14 +438,14 @@ impl CompiledEntry {
             let key_y = (0u8, self.entry_idx, site.operand_expr);
             let mut present = false;
             if let Some((xm, ym)) = &deriv {
-                if let Some(v) = xm.get(&key_x) {
+                if let Some(v) = xm.iter().find(|(k, _)| *k == key_x).map(|(_, v)| v) {
                     let mut tmp = Vec::new();
                     val_to_slots(v, &site.ty, &mut tmp);
                     in_packet[pos..pos + tmp.len()].copy_from_slice(&tmp);
                     present = true;
                 }
                 pos += n;
-                if let Some(v) = ym.get(&key_y) {
+                if let Some(v) = ym.iter().find(|(k, _)| *k == key_y).map(|(_, v)| v) {
                     let mut tmp = Vec::new();
                     val_to_slots(v, &site.ty, &mut tmp);
                     in_packet[pos..pos + tmp.len()].copy_from_slice(&tmp);
@@ -466,11 +466,11 @@ impl CompiledEntry {
         let f: JitFn = unsafe { std::mem::transmute(self.func_ptr) };
         let killed = unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) } != 0;
         let result = self.result_ty.as_ref().map(|ty| slots_to_val(&out_packet, ty));
-        let mut captures = HashMap::new();
+        let mut captures: Vec<(CaptureKey, Val)> = Vec::with_capacity(self.captures.len());
         let mut cpos = self.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
         for spec in &self.captures {
             let v = slots_to_val(&out_packet[cpos..], &spec.ty);
-            captures.insert(spec.key, v);
+            captures.push((spec.key, v));
             cpos += spec.ty.lane_count();
         }
         (result, killed, captures)
