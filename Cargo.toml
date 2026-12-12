@@ -21,6 +21,10 @@ raw-window-handle = "0.6"
 
 [dev-dependencies]
 pollster = "0.4"
+font-awl = { version = "0.2", features = ["basic"] }
+repose-core = { path = "../repose/crates/repose-core" }
+repose-render-wgpu = { path = "../repose/crates/repose-render-wgpu" }
+repose-text = { path = "../repose/crates/repose-text" }
 vello_cpu = "=0.5.0"
 
 [profile.release]
