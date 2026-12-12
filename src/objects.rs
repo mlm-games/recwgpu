@@ -247,7 +247,9 @@ impl BufferInterface for BufferBody {
     ) -> Result<DispatchBufferMappedRange, wgpu::MapRangeError> {
         let mapped = self.inner.mapped.lock().unwrap();
         let Some((_, map_range)) = mapped.as_ref().map(|(m, r)| (*m, r.clone())) else {
-            panic!("recwgpu: get_mapped_range on unmapped buffer (MapRangeError is not constructible by custom backends on wgpu 31)");
+            return Err(wgpu::MapRangeError::from_message(
+                "get_mapped_range on unmapped buffer".to_string(),
+            ));
         };
         let start = (sub_range.start.max(map_range.start)) as usize;
         let end = (sub_range.end.min(map_range.end)) as usize;

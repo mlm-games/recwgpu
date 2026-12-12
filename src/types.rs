@@ -66,6 +66,7 @@ pub fn adapter_info() -> wgpu::AdapterInfo {
         device_pci_bus_id: String::new(),
         transient_saves_memory: None,
         limit_bucket: None,
+        queue_families: Vec::new(),
     }
 }
 

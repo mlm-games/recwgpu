@@ -91,9 +91,9 @@ impl InstanceInterface for InstanceBody {
                     discarded: Default::default(),
                 }),
             })),
-            other => panic!(
-                "recwgpu: unsupported surface target {other:?} (CreateSurfaceError is not constructible by custom backends on wgpu 31; see upstream PR gfx-rs/wgpu#8849 surface hunk)"
-            ),
+            other => Err(wgpu::CreateSurfaceError::from_message(format!(
+                "recwgpu: unsupported surface target {other:?}"
+            ))),
         }
     }
 

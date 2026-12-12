@@ -20,10 +20,12 @@ Performance: the interpreter is a correctness tier, not a fast path. On a
 ~1.2 ms on GPU. Specialised fast paths (span fills, dual-number derivatives)
 are future work; `examples/bench.rs` reproduces the numbers.
 
-Known upstream blocker: `wgpu::CreateSurfaceError` has no constructor on
-wgpu 31, so a custom backend cannot gracefully refuse an unsupported surface
-target (see create_surface in src/backend.rs). Everything else on the
-desktop path is unblocked.
+Upstream blocker (worked around): `wgpu::CreateSurfaceError` and
+`MapRangeError` have no constructors on stock wgpu 31, so a custom backend
+cannot gracefully refuse an unsupported surface target or bad buffer
+mapping. Cargo.toml therefore patches wgpu to
+mlm-games/wgpu@custom-error-constructors (PR gfx-rs/wgpu#11421) until that
+merges and is released; remove the `[patch.crates-io]` section then.
 
 Blend kernel formulas adapted from vello_cpu's lowp compose/blend
 (linebender/vello, Copyright 2025 the Vello Authors, Apache-2.0 OR MIT;
