@@ -58,11 +58,205 @@ pub fn expand_bgl_public(b: &wgpu::BindGroupLayout) -> Arc<BindGroupLayoutBody> 
         .clone()
 }
 
-pub fn expand_bgl(d: &DispatchBindGroupLayout) -> Arc<BindGroupLayoutBody> {
-    d.as_custom::<BindGroupLayoutWrapper>()
-        .expect("recwgpu: bind group layout is not custom")
+pub fn expand_public_buffer(b: &wgpu::Buffer) -> Arc<BufferInner> {
+    b.as_custom::<BufferBody>()
+        .expect("recwgpu: buffer is not custom")
         .inner
         .clone()
+}
+
+pub fn expand_public_texture(t: &wgpu::Texture) -> Arc<TextureInner> {
+    t.as_custom::<TextureBody>()
+        .expect("recwgpu: texture is not custom")
+        .inner
+        .clone()
+}
+
+pub fn expand_public_view(v: &wgpu::TextureView) -> Arc<TextureViewInner> {
+    v.as_custom::<TextureViewBody>()
+        .expect("recwgpu: texture view is not custom")
+        .inner
+        .clone()
+}
+
+pub fn expand_sampler_public(s: &wgpu::Sampler) -> Arc<SamplerInner> {
+    s.as_custom::<SamplerBody>()
+        .expect("recwgpu: sampler is not custom")
+        .inner
+        .clone()
+}
+
+fn storage_format_to_wgpu(f: naga::ir::StorageFormat) -> wgpu::TextureFormat {
+    use naga::ir::StorageFormat as F;
+    use wgpu::TextureFormat as T;
+    match f {
+        F::R8Unorm => T::R8Unorm,
+        F::R8Snorm => T::R8Snorm,
+        F::R8Uint => T::R8Uint,
+        F::R8Sint => T::R8Sint,
+        F::R16Uint => T::R16Uint,
+        F::R16Sint => T::R16Sint,
+        F::R16Float => T::R16Float,
+        F::Rg8Unorm => T::Rg8Unorm,
+        F::Rg8Snorm => T::Rg8Snorm,
+        F::Rg8Uint => T::Rg8Uint,
+        F::Rg8Sint => T::Rg8Sint,
+        F::R32Uint => T::R32Uint,
+        F::R32Sint => T::R32Sint,
+        F::R32Float => T::R32Float,
+        F::Rg16Uint => T::Rg16Uint,
+        F::Rg16Sint => T::Rg16Sint,
+        F::Rg16Float => T::Rg16Float,
+        F::Rgba8Unorm => T::Rgba8Unorm,
+        F::Rgba8Snorm => T::Rgba8Snorm,
+        F::Rgba8Uint => T::Rgba8Uint,
+        F::Rgba8Sint => T::Rgba8Sint,
+        F::Bgra8Unorm => T::Bgra8Unorm,
+        F::Rgb10a2Uint => T::Rgb10a2Uint,
+        F::Rgb10a2Unorm => T::Rgb10a2Unorm,
+        F::Rg11b10Ufloat => T::Rg11b10Ufloat,
+        F::R64Uint => T::R64Uint,
+        F::Rg32Uint => T::Rg32Uint,
+        F::Rg32Sint => T::Rg32Sint,
+        F::Rg32Float => T::Rg32Float,
+        F::Rgba16Uint => T::Rgba16Uint,
+        F::Rgba16Sint => T::Rgba16Sint,
+        F::Rgba16Float => T::Rgba16Float,
+        F::Rgba32Uint => T::Rgba32Uint,
+        F::Rgba32Sint => T::Rgba32Sint,
+        F::Rgba32Float => T::Rgba32Float,
+        F::R16Unorm => T::R16Unorm,
+        F::R16Snorm => T::R16Snorm,
+        F::Rg16Unorm => T::Rg16Unorm,
+        F::Rg16Snorm => T::Rg16Snorm,
+        F::Rgba16Unorm => T::Rgba16Unorm,
+        F::Rgba16Snorm => T::Rgba16Snorm,
+    }
+}
+
+fn reflect_global_type(module: &naga::Module, ty: naga::Handle<naga::ir::Type>) -> Option<wgpu::BindingType> {
+    use naga::ir::{AddressSpace, ImageClass, ImageDimension, ScalarKind, TypeInner};
+    let inner = &module.types[ty].inner;
+    let pointee = match inner {
+        TypeInner::Pointer { base, .. } => &module.types[*base].inner,
+        other => other,
+    };
+    match pointee {
+        TypeInner::Image { dim, arrayed, class } => {
+            let view_dimension = match dim {
+                ImageDimension::D1 => wgpu::TextureViewDimension::D1,
+                ImageDimension::D2 => {
+                    if *arrayed {
+                        wgpu::TextureViewDimension::D2Array
+                    } else {
+                        wgpu::TextureViewDimension::D2
+                    }
+                }
+                ImageDimension::D3 => wgpu::TextureViewDimension::D3,
+                ImageDimension::Cube => {
+                    if *arrayed {
+                        wgpu::TextureViewDimension::CubeArray
+                    } else {
+                        wgpu::TextureViewDimension::Cube
+                    }
+                }
+            };
+            let not_multisampled = wgpu::TextureViewDimension::D2;
+            let _ = not_multisampled;
+            Some(match class {
+                ImageClass::Depth { multi } => wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension,
+                    multisampled: *multi,
+                },
+                ImageClass::Sampled { kind, multi } => wgpu::BindingType::Texture {
+                    sample_type: match kind {
+                        ScalarKind::Sint => wgpu::TextureSampleType::Sint,
+                        ScalarKind::Uint => wgpu::TextureSampleType::Uint,
+                        _ => wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    view_dimension,
+                    multisampled: *multi,
+                },
+                ImageClass::Storage { format, access } => wgpu::BindingType::StorageTexture {
+                    access: if access.contains(naga::ir::StorageAccess::STORE) {
+                        wgpu::StorageTextureAccess::WriteOnly
+                    } else {
+                        wgpu::StorageTextureAccess::ReadOnly
+                    },
+                    format: storage_format_to_wgpu(*format),
+                    view_dimension,
+                },
+                ImageClass::External => wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension,
+                    multisampled: false,
+                },
+            })
+        }
+        TypeInner::Sampler { comparison } => Some(wgpu::BindingType::Sampler(if *comparison {
+            wgpu::SamplerBindingType::Comparison
+        } else {
+            wgpu::SamplerBindingType::Filtering
+        })),
+        _ => {
+            let _ = AddressSpace::Handle;
+            None
+        }
+    }
+}
+
+/// Reflect a bind group layout from shader globals (auto-layout support).
+/// Merges visibility across the given (module, stage) pairs.
+pub fn reflect_bind_group_layout(
+    modules: &[(Arc<naga::Module>, naga::ShaderStage)],
+    group: u32,
+) -> Arc<BindGroupLayoutBody> {
+    use naga::ir::AddressSpace;
+    let mut by_binding: std::collections::HashMap<u32, wgpu::BindGroupLayoutEntry> = std::collections::HashMap::new();
+    for (module, stage) in modules {
+        let visibility = match stage {
+            naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
+            naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
+            naga::ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
+            _ => wgpu::ShaderStages::NONE,
+        };
+        for (_, global) in module.global_variables.iter() {
+            let Some(binding) = &global.binding else { continue };
+            if binding.group != group {
+                continue;
+            }
+            let ty = match global.space {
+                AddressSpace::Uniform | AddressSpace::Immediate => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                AddressSpace::Storage { access } => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: !access.contains(naga::ir::StorageAccess::STORE),
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                AddressSpace::Handle => {
+                    let Some(t) = reflect_global_type(module, global.ty) else { continue };
+                    t
+                }
+                _ => continue,
+            };
+            let entry = by_binding.entry(binding.binding).or_insert(wgpu::BindGroupLayoutEntry {
+                binding: binding.binding,
+                visibility: wgpu::ShaderStages::NONE,
+                ty,
+                count: None,
+            });
+            entry.visibility |= visibility;
+        }
+    }
+    let mut entries: Vec<wgpu::BindGroupLayoutEntry> = by_binding.into_values().collect();
+    entries.sort_by_key(|e| e.binding);
+    Arc::new(BindGroupLayoutBody { entries })
 }
 
 pub fn make_texture_inner(desc: &wgpu::TextureDescriptor<'_>) -> Arc<TextureInner> {

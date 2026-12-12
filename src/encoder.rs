@@ -18,27 +18,6 @@ pub struct CommandBufferWrapper {
 
 impl CommandBufferInterface for CommandBufferWrapper {}
 
-pub fn expand_public_buffer(b: &wgpu::Buffer) -> Arc<BufferInner> {
-    b.as_custom::<BufferBody>()
-        .expect("recwgpu: buffer is not custom")
-        .inner
-        .clone()
-}
-
-pub fn expand_public_texture(t: &wgpu::Texture) -> Arc<TextureInner> {
-    t.as_custom::<TextureBody>()
-        .expect("recwgpu: texture is not custom")
-        .inner
-        .clone()
-}
-
-pub fn expand_public_view(v: &wgpu::TextureView) -> Arc<TextureViewInner> {
-    v.as_custom::<TextureViewBody>()
-        .expect("recwgpu: texture view is not custom")
-        .inner
-        .clone()
-}
-
 fn set_bg(
     map: &mut HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
     index: u32,
@@ -304,13 +283,10 @@ pub struct ComputePipelineWrapper {
 
 impl ComputePipelineInterface for ComputePipelineWrapper {
     fn get_bind_group_layout(&self, index: u32) -> DispatchBindGroupLayout {
-        let bgl = self
-            .inner
-            .layout
-            .bind_group_layouts
-            .get(index as usize)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(BindGroupLayoutBody { entries: Vec::new() }));
+        let bgl = match self.inner.layout.bind_group_layouts.get(index as usize).cloned() {
+            Some(b) => b,
+            None => reflection_fallback_compute(&self.inner, index),
+        };
         DispatchBindGroupLayout::custom(BindGroupLayoutWrapper { inner: bgl })
     }
     fn get_subgroup_size(&self) -> Option<u32> {
@@ -325,15 +301,36 @@ pub struct RenderPipelineWrapper {
 
 impl RenderPipelineInterface for RenderPipelineWrapper {
     fn get_bind_group_layout(&self, index: u32) -> DispatchBindGroupLayout {
-        let bgl = self
-            .inner
-            .layout
-            .bind_group_layouts
-            .get(index as usize)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(BindGroupLayoutBody { entries: Vec::new() }));
+        let bgl = match self.inner.layout.bind_group_layouts.get(index as usize).cloned() {
+            Some(b) => b,
+            None => reflection_fallback_render(&self.inner, index),
+        };
         DispatchBindGroupLayout::custom(BindGroupLayoutWrapper { inner: bgl })
     }
+}
+
+
+fn reflection_fallback_compute(pipeline: &ComputePipelineBody, index: u32) -> Arc<BindGroupLayoutBody> {
+    match &pipeline.module.module {
+        Some(module) => reflect_bind_group_layout(&[(module.clone(), naga::ShaderStage::Compute)], index),
+        None => Arc::new(BindGroupLayoutBody { entries: Vec::new() }),
+    }
+}
+
+fn reflection_fallback_render(pipeline: &RenderPipelineBody, index: u32) -> Arc<BindGroupLayoutBody> {
+    let mut modules: Vec<(Arc<naga::Module>, naga::ShaderStage)> = Vec::new();
+    if let Some(m) = &pipeline.vertex_module.module {
+        modules.push((m.clone(), naga::ShaderStage::Vertex));
+    }
+    if let Some(frag) = &pipeline.fragment {
+        if let Some(m) = &frag.module.module {
+            modules.push((m.clone(), naga::ShaderStage::Fragment));
+        }
+    }
+    if modules.is_empty() {
+        return Arc::new(BindGroupLayoutBody { entries: Vec::new() });
+    }
+    reflect_bind_group_layout(&modules, index)
 }
 
 #[derive(Debug)]

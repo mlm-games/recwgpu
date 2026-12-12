@@ -426,6 +426,23 @@ impl DeviceInterface for DeviceBody {
                 wgpu::BindingResource::Sampler(sampler) => {
                     BoundResource::Sampler(expand_sampler_public(sampler))
                 }
+                wgpu::BindingResource::ExternalTexture(_) => {
+                    self.state.note_unsupported("external texture sampled as transparent black");
+                    BoundResource::TextureView(make_view_inner(
+                        make_texture_inner(&wgpu::TextureDescriptor {
+                            label: None,
+                            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            texture_binding_view_dimension: None,
+                            view_formats: &[],
+                        }),
+                        &wgpu::TextureViewDescriptor::default(),
+                    ))
+                }
                 _ => {
                     self.state.note_unsupported("bind group entry external texture / blas / tlas");
                     continue;
@@ -696,9 +713,3 @@ impl DeviceInterface for DeviceBody {
     }
 }
 
-pub fn expand_sampler_public(s: &wgpu::Sampler) -> Arc<SamplerInner> {
-    s.as_custom::<SamplerBody>()
-        .expect("recwgpu: sampler is not custom")
-        .inner
-        .clone()
-}
