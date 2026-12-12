@@ -102,51 +102,57 @@ fn centre_at(verts: &[ScreenVert; 3], bary: [f32; 3]) -> (f32, f32, f32, f32) {
      den)
 }
 
+pub(crate) struct FragOutcome {
+    pub(crate) killed: bool,
+    pub(crate) failed: bool,
+    pub(crate) colors: HashMap<u32, [f32; 4]>,
+    pub(crate) second: HashMap<u32, [f32; 4]>,
+    pub(crate) frag_depth: Option<f32>,
+    pub(crate) captures: HashMap<CaptureKey, Val>,
+}
+
+pub(crate) enum ExecMode {
+    Legacy,
+    CaptureOnly,
+    Tile(Arc<NeighbourValues>),
+}
+
+pub(crate) struct FragSetup {
+    fmodule: Arc<naga::Module>,
+    fentry_idx: usize,
+    fentry: naga::ir::EntryPoint,
+    shared: Arc<ExecShared>,
+}
+
+fn frag_setup(ctx: &DrawCtx) -> Option<FragSetup> {
+    let (shared, idx, entry) = match (&ctx.frag_shared, &ctx.frag_entry) {
+        (Some(s), Some((i, e))) => (s.clone(), *i, e.clone()),
+        _ => return None,
+    };
+    let fmodule = shared.module.clone();
+    Some(FragSetup { fmodule, fentry_idx: idx, fentry: entry, shared })
+}
+
+thread_local! {
+    static RUNNER_POOL: std::cell::RefCell<Option<Runner>> = const { std::cell::RefCell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn shade_and_write(
-    state: &Arc<DeviceState>,
+fn execute_fragment(
     ctx: &DrawCtx,
-    verts: [ScreenVert; 3],
+    setup: &FragSetup,
+    verts: &[ScreenVert; 3],
     bary: [f32; 3],
-    centre: ScreenVert,
+    centre: &ScreenVert,
     px: u32,
     py: u32,
     prim_index: u32,
-    targets: &[Option<TargetInfo>],
-    depth_target: Option<&TargetInfo>,
-    occlusion_counter: &Arc<AtomicU64>,
     front_facing: bool,
-) {
-    let pipeline = &ctx.pipeline;
-    let module = &ctx.module;
-    let blend_constant = ctx.blend_constant;
-    let stencil_reference = ctx.stencil_reference;
-    let scissor = ctx.scissor;
-    if px < scissor.0 || py < scissor.1 || px >= scissor.0 + scissor.2 || py >= scissor.1 + scissor.3 {
-        return;
-    }
-    let depth_state = pipeline.depth_stencil.as_ref();
-    let frag_depth_interp = centre.depth01;
-
-    let Some(frag) = &pipeline.fragment else {
-        if let Some(dt) = depth_target {
-            if depth_stencil_test(pipeline, depth_state, dt, px, py, frag_depth_interp, front_facing, stencil_reference, &verts) {
-                occlusion_counter.fetch_add(1, Ordering::Relaxed);
-            }
-        } else {
-            occlusion_counter.fetch_add(1, Ordering::Relaxed);
-        }
-        return;
-    };
-    if ctx.frag_failed {
-        return;
-    }
-    let (fmodule, fentry_idx, fentry_owned, shared) = match (&ctx.frag_shared, &ctx.frag_entry) {
-        (Some(shared), Some((idx, entry))) => (shared.module.clone(), *idx, entry.clone(), shared.clone()),
-        _ => return,
-    };
-    let fentry = &fentry_owned;
-
+    mode: &ExecMode,
+) -> FragOutcome {
+    let fmodule = &setup.fmodule;
+    let fentry = &setup.fentry;
+    let fentry_idx = setup.fentry_idx;
     let area_for_interp = {
         let a = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
         a.abs()
@@ -154,9 +160,8 @@ pub(crate) fn shade_and_write(
     let varyings = if area_for_interp < 1e-12 {
         centre.clip.varyings.clone()
     } else {
-        interp_varyings(&ctx.frag_interp, &verts, bary)
+        interp_varyings(&ctx.frag_interp, verts, bary)
     };
-
     let build_args = |pxc: u32, pyc: u32, interp: &HashMap<u32, Val>, depth_at: f32, invw_at: f32, bary_at_p: [f32; 3]| -> Vec<Val> {
         let resolver = |binding: &Binding| -> Option<Val> {
             match binding {
@@ -195,36 +200,66 @@ pub(crate) fn shade_and_write(
             .function
             .arguments
             .iter()
-            .map(|a| build_io(&fmodule, a.ty, a.binding.as_ref(), &resolver))
+            .map(|a| build_io(fmodule, a.ty, a.binding.as_ref(), &resolver))
             .collect()
     };
-
-    let mut runner = Runner::new(shared.clone());
-    if crate::raster::module_has_derivative(&fmodule) && area_for_interp >= 1e-12 {
-        let (bary_x, _) = bary_at(&verts, px as f32 + 1.5, py as f32 + 0.5);
-        let (bary_y, _) = bary_at(&verts, px as f32 + 0.5, py as f32 + 1.5);
-        let interp_x = interp_varyings(&ctx.frag_interp, &verts, bary_x);
-        let interp_y = interp_varyings(&ctx.frag_interp, &verts, bary_y);
-        let (_, _, depth_x, invw_x) = centre_at(&verts, bary_x);
-        let (_, _, depth_y, invw_y) = centre_at(&verts, bary_y);
+    let legacy_neighbour = if matches!(mode, ExecMode::Legacy) && ctx.frag_has_deriv && area_for_interp >= 1e-12 {
+        let (bary_x, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
+        let (bary_y, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
+        let interp_x = interp_varyings(&ctx.frag_interp, verts, bary_x);
+        let interp_y = interp_varyings(&ctx.frag_interp, verts, bary_y);
+        let (_, _, depth_x, invw_x) = centre_at(verts, bary_x);
+        let (_, _, depth_y, invw_y) = centre_at(verts, bary_y);
         let args_x = build_args(px + 1, py, &interp_x, depth_x, invw_x, bary_x);
         let args_y = build_args(px, py + 1, &interp_y, depth_y, invw_y, bary_y);
-        runner.neighbour = Some(Arc::new(Neighbour::new(
-            shared.clone(),
-            fentry_idx,
-            0,
-            args_x,
-            args_y,
-        )));
-    }
+        Some(Arc::new(Neighbour::new(setup.shared.clone(), fentry_idx, 0, args_x, args_y)))
+    } else {
+        None
+    };
     let args = build_args(px, py, &varyings, centre.depth01, centre.inv_w, bary);
-    let (result, killed) = runner.run_entry_idx(fentry, fentry_idx, args);
+    let (result, killed, captures) = RUNNER_POOL.with(|pool| {
+        let mut slot = pool.borrow_mut();
+        let runner = slot.get_or_insert_with(|| Runner::new(setup.shared.clone()));
+        if !Arc::ptr_eq(&runner.shared, &setup.shared) {
+            *runner = Runner::new(setup.shared.clone());
+        } else {
+            runner.reset();
+        }
+        runner.capture = None;
+        runner.neighbour = None;
+        runner.neighbour_values = None;
+        runner.in_neighbour = false;
+        runner.capture_keys = None;
+        match mode {
+            ExecMode::Legacy => {
+                runner.neighbour = legacy_neighbour;
+            }
+            ExecMode::CaptureOnly => {
+                runner.in_neighbour = true;
+                runner.capture_keys = ctx.frag_capture_keys.clone();
+            }
+            ExecMode::Tile(values) => {
+                runner.neighbour_values = Some(values.clone());
+                runner.capture_keys = ctx.frag_capture_keys.clone();
+            }
+        }
+        let (result, killed) = runner.run_entry_idx(fentry, fentry_idx, args);
+        let captures = runner.captured.borrow().clone();
+        runner.neighbour = None;
+        runner.neighbour_values = None;
+        runner.capture_keys = None;
+        runner.in_neighbour = false;
+        runner.reset();
+        (result, killed, captures)
+    });
     if killed {
-        return;
+        return FragOutcome { killed: true, failed: false, colors: HashMap::new(), second: HashMap::new(), frag_depth: None, captures };
     }
-    let Some(result_val) = result else { return };
+    let Some(result_val) = result else {
+        return FragOutcome { killed: false, failed: true, colors: HashMap::new(), second: HashMap::new(), frag_depth: None, captures };
+    };
     let outputs = match &fentry.function.result {
-        Some(r) => extract_io(&fmodule, r.ty, r.binding.as_ref(), result_val),
+        Some(r) => extract_io(fmodule, r.ty, r.binding.as_ref(), result_val),
         None => Vec::new(),
     };
     let mut colors: HashMap<u32, [f32; 4]> = HashMap::new();
@@ -246,9 +281,31 @@ pub(crate) fn shade_and_write(
             _ => {}
         }
     }
-    let depth_value = frag_depth.unwrap_or(frag_depth_interp);
+    FragOutcome { killed: false, failed: false, colors, second, frag_depth, captures }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_fragment(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    outcome: &FragOutcome,
+    px: u32,
+    py: u32,
+    depth_fallback: f32,
+    front_facing: bool,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    occlusion_counter: &Arc<AtomicU64>,
+) {
+    if outcome.killed || outcome.failed {
+        return;
+    }
+    let pipeline = &ctx.pipeline;
+    let Some(frag) = &pipeline.fragment else { return };
+    let depth_state = pipeline.depth_stencil.as_ref();
+    let depth_value = outcome.frag_depth.unwrap_or(depth_fallback);
     let passed = if let Some(dt) = depth_target {
-        depth_stencil_test(pipeline, depth_state, dt, px, py, depth_value, front_facing, stencil_reference, &verts)
+        depth_stencil_test(pipeline, depth_state, dt, px, py, depth_value, front_facing, ctx.stencil_reference, verts)
     } else {
         true
     };
@@ -256,21 +313,143 @@ pub(crate) fn shade_and_write(
         return;
     }
     occlusion_counter.fetch_add(1, Ordering::Relaxed);
-    let _ = module;
     for (i, target) in targets.iter().enumerate() {
         let Some(target) = target else { continue };
         let Some(state_opt) = frag.targets.get(i) else { continue };
         let Some(target_state) = state_opt else { continue };
-        let Some(color) = colors.get(&(i as u32)) else { continue };
+        let Some(color) = outcome.colors.get(&(i as u32)) else { continue };
         blend_write(
             target,
             target_state,
             *color,
-            second.get(&(i as u32)).copied(),
-            blend_constant,
+            outcome.second.get(&(i as u32)).copied(),
+            ctx.blend_constant,
             px,
             py,
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_and_write(
+    _state: &Arc<DeviceState>,
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    bary: [f32; 3],
+    centre: &ScreenVert,
+    px: u32,
+    py: u32,
+    prim_index: u32,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    occlusion_counter: &Arc<AtomicU64>,
+    front_facing: bool,
+) {
+    let scissor = ctx.scissor;
+    if px < scissor.0 || py < scissor.1 || px >= scissor.0 + scissor.2 || py >= scissor.1 + scissor.3 {
+        return;
+    }
+    let pipeline = &ctx.pipeline;
+    let depth_state = pipeline.depth_stencil.as_ref();
+    if pipeline.fragment.is_none() {
+        let passed = if let Some(dt) = depth_target {
+            depth_stencil_test(pipeline, depth_state, dt, px, py, centre.depth01, front_facing, ctx.stencil_reference, verts)
+        } else {
+            true
+        };
+        if passed {
+            occlusion_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    if ctx.frag_failed {
+        return;
+    }
+    let Some(setup) = frag_setup(ctx) else { return };
+    let outcome = execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy);
+    write_fragment(ctx, verts, &outcome, px, py, centre.depth01, front_facing, targets, depth_target, occlusion_counter);
+}
+
+pub(crate) struct TilePixel {
+    pub px: u32,
+    pub py: u32,
+    pub bary: [f32; 3],
+    pub centre: ScreenVert,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_only_map(
+    ctx: &DrawCtx,
+    setup: &FragSetup,
+    verts: &[ScreenVert; 3],
+    px: i64,
+    py: i64,
+    prim_index: u32,
+    front_facing: bool,
+    outside: &mut HashMap<(i64, i64), Arc<HashMap<CaptureKey, Val>>>,
+) -> Arc<HashMap<CaptureKey, Val>> {
+    if let Some(found) = outside.get(&(px, py)) {
+        return found.clone();
+    }
+    let (bary, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 0.5);
+    let (_, _, depth, den) = centre_at(verts, bary);
+    let centre = ScreenVert {
+        x: px as f32 + 0.5,
+        y: py as f32 + 0.5,
+        depth01: depth,
+        inv_w: den,
+        ndc: [0.0, 0.0],
+        clip: verts[0].clip.clone(),
+    };
+    let outcome = execute_fragment(ctx, setup, verts, bary, &centre, px.max(0) as u32, py.max(0) as u32, prim_index, front_facing, &ExecMode::CaptureOnly);
+    let map = Arc::new(outcome.captures);
+    outside.insert((px, py), map.clone());
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_quad_tile(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    pixels: [Option<TilePixel>; 4],
+    prim_index: u32,
+    front_facing: bool,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    occlusion_counter: &Arc<AtomicU64>,
+) {
+    let Some(setup) = frag_setup(ctx) else { return };
+    let mut outcomes: Vec<Option<FragOutcome>> = (0..4).map(|_| None).collect();
+    let mut caps: Vec<Option<Arc<HashMap<CaptureKey, Val>>>> = (0..4).map(|_| None).collect();
+    let mut outside: HashMap<(i64, i64), Arc<HashMap<CaptureKey, Val>>> = HashMap::new();
+    for idx in [3usize, 1, 2, 0] {
+        let Some(pix) = pixels[idx].as_ref() else { continue };
+        let (dx, dy): (i64, i64) = [(0, 0), (1, 0), (0, 1), (1, 1)][idx];
+        let resolve = |mate_dx: i64, mate_dy: i64, outside: &mut HashMap<(i64, i64), Arc<HashMap<CaptureKey, Val>>>| -> Arc<HashMap<CaptureKey, Val>> {
+            if (0..=1).contains(&mate_dx) && (0..=1).contains(&mate_dy) {
+                let mi = (mate_dy * 2 + mate_dx) as usize;
+                if pixels[mi].is_some() {
+                    if let Some(found) = &caps[mi] {
+                        return found.clone();
+                    }
+                }
+            }
+            let mx = pix.px as i64 + (mate_dx - dx);
+            let my = pix.py as i64 + (mate_dy - dy);
+            capture_only_map(ctx, &setup, verts, mx, my, prim_index, front_facing, outside)
+        };
+        let x_map = resolve(dx + 1, dy, &mut outside);
+        let y_map = resolve(dx, dy + 1, &mut outside);
+        let values = Arc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
+        let outcome = execute_fragment(ctx, &setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, &ExecMode::Tile(values));
+        caps[idx] = Some(Arc::new(outcome.captures.clone()));
+        outcomes[idx] = Some(outcome);
+    }
+    for idx in 0..4 {
+        let Some(pix) = pixels[idx].as_ref() else { continue };
+        if let Some(outcome) = outcomes[idx].as_ref() {
+            write_fragment(ctx, verts, outcome, pix.px, pix.py, pix.centre.depth01, front_facing, targets, depth_target, occlusion_counter);
+        }
     }
 }
 

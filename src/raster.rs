@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use naga::ir::{Binding, BuiltIn, Interpolation};
+use naga::ir::{Binding, BuiltIn, Expression, Interpolation, SampleLevel};
 use naga::{Arena, Module};
 use naga::Handle;
 use wgpu::custom::*;
@@ -742,6 +742,9 @@ pub(crate) struct DrawCtx {
     pub(crate) frag_entry: Option<(usize, naga::ir::EntryPoint)>,
     pub(crate) frag_failed: bool,
     pub(crate) frag_interp: HashMap<u32, Option<Interpolation>>,
+    pub(crate) frag_capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
+    pub(crate) frag_tile_ok: bool,
+    pub(crate) frag_has_deriv: bool,
 }
 
 pub(crate) enum PrimKind {
@@ -1013,9 +1016,10 @@ fn rasterize_one(
                     return;
                 }
             }
+            let arr = [sv.clone(), sv.clone(), sv.clone()];
             shade_and_write(
                 state, ctx,
-                [sv.clone(), sv.clone(), sv.clone()], [1.0, 0.0, 0.0], sv.clone(),
+                &arr, [1.0, 0.0, 0.0], sv,
                 x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true,
             );
         }
@@ -1037,9 +1041,10 @@ fn rasterize_one(
                         continue;
                     }
                 }
+                let arr = [sa.clone(), sb.clone(), sa.clone()];
                 shade_and_write(
                     state, ctx,
-                    [sa.clone(), sb.clone(), sa.clone()], [1.0 - t, t, 0.0], s.clone(),
+                    &arr, [1.0 - t, t, 0.0], &s,
                     x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false,
                 );
             }
@@ -1100,22 +1105,179 @@ fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencil
 fn build_frag_ctx(
     pipeline: &RenderPipelineBody,
     snap: &DrawSnapshot,
-) -> (Option<Arc<ExecShared>>, Option<(usize, naga::ir::EntryPoint)>, bool, HashMap<u32, Option<Interpolation>>) {
+) -> (Option<Arc<ExecShared>>, Option<(usize, naga::ir::EntryPoint)>, bool, HashMap<u32, Option<Interpolation>>, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool) {
     let Some(frag) = &pipeline.fragment else {
-        return (None, None, false, HashMap::new());
+        return (None, None, false, HashMap::new(), None, false, false);
     };
     let Some(fmodule) = frag.module.module.clone() else {
-        return (None, None, true, HashMap::new());
+        return (None, None, true, HashMap::new(), None, false, false);
     };
     let Some((idx, entry)) = find_entry(&fmodule, naga::ShaderStage::Fragment, &frag.entry_point) else {
-        return (None, None, true, HashMap::new());
+        return (None, None, true, HashMap::new(), None, false, false);
     };
     let mut interp_map: HashMap<u32, Option<Interpolation>> = HashMap::new();
     for arg in &entry.function.arguments {
         collect_interp_map(&fmodule, arg.ty, arg.binding.as_ref(), &mut interp_map);
     }
     let shared = make_shared(fmodule.clone(), &snap.bind_groups, Some(&pipeline.layout), &frag.constants, &snap.immediates);
-    (Some(shared), Some((idx, entry.clone())), false, interp_map)
+    let keys = collect_capture_keys(&fmodule);
+    let has_deriv = !keys.is_empty() || module_has_derivative(&fmodule);
+    let capture_keys = if keys.is_empty() { None } else { Some(Arc::new(keys.clone())) };
+    let tile_ok = has_deriv
+        && std::env::var("RECWGPU_DISABLE_TILE_DERIVATIVES").as_deref() != Ok("1")
+        && !keys.is_empty()
+        && !module_has_side_effects(&fmodule)
+        && keys.iter().all(|k| operand_clean(&fmodule, *k));
+    (Some(shared), Some((idx, entry.clone())), false, interp_map, capture_keys, tile_ok, has_deriv)
+}
+
+fn collect_capture_keys(module: &Module) -> std::collections::HashSet<CaptureKey> {
+    let mut keys: std::collections::HashSet<CaptureKey> = std::collections::HashSet::new();
+    let mut scan = |fk: FuncKey, arena: &Arena<Expression>| {
+        for (_, e) in arena.iter() {
+            match e {
+                Expression::Derivative { expr, .. } => {
+                    keys.insert(capture_key(fk, expr.index()));
+                }
+                Expression::ImageSample { coordinate, level, .. } => {
+                    if matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }) {
+                        keys.insert(capture_key(fk, coordinate.index()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    for (i, ep) in module.entry_points.iter().enumerate() {
+        scan(FuncKey::Entry(i), &ep.function.expressions);
+    }
+    for (h, f) in module.functions.iter() {
+        scan(FuncKey::Func(h.index()), &f.expressions);
+    }
+    keys
+}
+
+fn expr_children(expr: &Expression, in_entry: bool) -> (Vec<usize>, bool) {
+    use naga::ir::Expression::*;
+    let mut v: Vec<usize> = Vec::new();
+    let mut dirty = false;
+    match expr {
+        Compose { components, .. } => v.extend(components.iter().map(|h| h.index())),
+        Access { base, index } => { v.push(base.index()); v.push(index.index()); }
+        AccessIndex { base, .. } => v.push(base.index()),
+        Splat { value, .. } => v.push(value.index()),
+        Swizzle { vector, .. } => v.push(vector.index()),
+        Unary { expr, .. } => v.push(expr.index()),
+        Binary { left, right, .. } => { v.push(left.index()); v.push(right.index()); }
+        Select { condition, accept, reject } => { v.push(condition.index()); v.push(accept.index()); v.push(reject.index()); }
+        Relational { argument, .. } => v.push(argument.index()),
+        Math { arg, arg1, arg2, arg3, .. } => {
+            v.push(arg.index());
+            if let Some(h) = arg1 { v.push(h.index()); }
+            if let Some(h) = arg2 { v.push(h.index()); }
+            if let Some(h) = arg3 { v.push(h.index()); }
+        }
+        As { expr, .. } => v.push(expr.index()),
+        Bitcast { expr, .. } => v.push(expr.index()),
+        Load { pointer } => v.push(pointer.index()),
+        ImageLoad { coordinate, array_index, .. } => {
+            v.push(coordinate.index());
+            if let Some(h) = array_index { v.push(h.index()); }
+        }
+        ImageQuery { image, .. } => v.push(image.index()),
+        ArrayLength(ptr) => v.push(ptr.index()),
+        ImageSample { coordinate, array_index, offset, level, depth_ref, .. } => {
+            v.push(coordinate.index());
+            if let Some(h) = array_index { v.push(h.index()); }
+            if let Some(h) = offset { v.push(h.index()); }
+            if let Some(h) = depth_ref { v.push(h.index()); }
+            match level {
+                SampleLevel::Exact(h) | SampleLevel::Bias(h) => v.push(h.index()),
+                SampleLevel::Gradient { x, y } => { v.push(x.index()); v.push(y.index()); }
+                SampleLevel::Auto | SampleLevel::Zero => {}
+            }
+            if matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }) {
+                dirty = true;
+            }
+        }
+        Derivative { .. } => dirty = true,
+        CallResult(_) | AtomicResult { .. } | WorkGroupUniformLoadResult { .. } => dirty = true,
+        FunctionArgument(_) => { if !in_entry { dirty = true; } }
+        Literal(_) | Constant(_) | Override(_) | ZeroValue(_) | GlobalVariable(_) | LocalVariable(_) => {}
+        _ => dirty = true,
+    }
+    (v, dirty)
+}
+
+fn operand_clean(module: &Module, key: CaptureKey) -> bool {
+    let (kind, fidx, eidx) = key;
+    let arena: &Arena<Expression> = match kind {
+        0 => match module.entry_points.get(fidx) {
+            Some(ep) => &ep.function.expressions,
+            None => return false,
+        },
+        1 => match module.functions.iter().find(|(h, _)| h.index() == fidx) {
+            Some((_, f)) => &f.expressions,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let by_idx: HashMap<usize, &Expression> = arena.iter().map(|(h, e)| (h.index(), e)).collect();
+    let mut visited: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut stack: Vec<usize> = vec![eidx];
+    while let Some(idx) = stack.pop() {
+        if !visited.insert(idx) {
+            continue;
+        }
+        let Some(expr) = by_idx.get(&idx) else { return false };
+        let (children, dirty) = expr_children(expr, kind == 0);
+        if dirty {
+            return false;
+        }
+        stack.extend(children);
+    }
+    true
+}
+
+fn pointer_root_global(expr: &Expression, arena: &Arena<Expression>) -> Option<Handle<naga::ir::GlobalVariable>> {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                let next: &Expression = &arena[*base];
+                cur = next;
+            }
+            Expression::GlobalVariable(g) => return Some(*g),
+            _ => return None,
+        }
+    }
+}
+
+fn block_has_side_effects(block: &naga::ir::Block, arena: &Arena<Expression>, module: &Module) -> bool {
+    block.iter().any(|stmt| stmt_has_side_effects(stmt, arena, module))
+}
+
+fn stmt_has_side_effects(stmt: &naga::ir::Statement, arena: &Arena<Expression>, module: &Module) -> bool {
+    use naga::ir::Statement::*;
+    match stmt {
+        ImageStore { .. } | ControlBarrier(_) | MemoryBarrier(_) => true,
+        Store { pointer, .. } | Atomic { pointer, .. } => {
+            match pointer_root_global(&arena[*pointer], arena) {
+                Some(g) => !matches!(module.global_variables[g].space, naga::ir::AddressSpace::Function),
+                None => false,
+            }
+        }
+        Block(b) => block_has_side_effects(b, arena, module),
+        If { accept, reject, .. } => block_has_side_effects(accept, arena, module) || block_has_side_effects(reject, arena, module),
+        Loop { body, continuing, .. } => block_has_side_effects(body, arena, module) || block_has_side_effects(continuing, arena, module),
+        Switch { cases, .. } => cases.iter().any(|c| block_has_side_effects(&c.body, arena, module)),
+        _ => false,
+    }
+}
+
+fn module_has_side_effects(module: &Module) -> bool {
+    module.entry_points.iter().any(|e| block_has_side_effects(&e.function.body, &e.function.expressions, module))
+        || module.functions.iter().any(|(_, f)| block_has_side_effects(&f.body, &f.expressions, module))
 }
 
 fn collect_interp_map(
@@ -1189,7 +1351,7 @@ fn collect_draw(
     let mut seq: Vec<ClipVert> = Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
     let mut seq_meta: Vec<(u32, u32)> = Vec::new(); // (vertex_index, instance_index) per seq item, flattened per instance loop below
 
-    let (frag_shared, frag_entry, frag_failed, frag_interp) = build_frag_ctx(&pipeline, snap);
+    let (frag_shared, frag_entry, frag_failed, frag_interp, frag_capture_keys, frag_tile_ok, frag_has_deriv) = build_frag_ctx(&pipeline, snap);
     let ctx = Arc::new(DrawCtx {
         pipeline: pipeline.clone(),
         module: module.clone(),
@@ -1206,6 +1368,9 @@ fn collect_draw(
         frag_entry,
         frag_failed,
         frag_interp,
+        frag_capture_keys,
+        frag_tile_ok,
+        frag_has_deriv,
     });
 
     for &instance_index in &instance_indices {
@@ -1536,6 +1701,36 @@ fn rasterize_triangle_band(
     if area == 0.0 || min_x >= max_x || min_y >= max_y {
         return;
     }
+    if ctx.frag_tile_ok && area.abs() >= 1e-12 {
+        let mut ty = min_y;
+        while ty < max_y {
+            let mut tx = min_x;
+            while tx < max_x {
+                let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
+                for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+                    let px = tx + dx;
+                    let py = ty + dy;
+                    if px >= max_x || py >= max_y {
+                        continue;
+                    }
+                    let cx = px as f32 + 0.5;
+                    let cy = py as f32 + 0.5;
+                    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) / area;
+                    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) / area;
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
+                        continue;
+                    }
+                    let bary = [l0, l1, l2];
+                    pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre: interp_screen(&verts, bary) });
+                }
+                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter);
+                tx += 2;
+            }
+            ty += 2;
+        }
+        return;
+    }
     for py in min_y..max_y {
         for px in min_x..max_x {
             let cx = px as f32 + 0.5;
@@ -1550,7 +1745,7 @@ fn rasterize_triangle_band(
             let centre = interp_screen(&verts, bary);
             shade_and_write(
                 state, ctx,
-                [verts[0].clone(), verts[1].clone(), verts[2].clone()], bary, centre,
+                &verts, bary, &centre,
                 px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front,
             );
         }
@@ -1577,4 +1772,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{present_surface, shade_and_write};
+pub(crate) use crate::shade::{present_surface, shade_and_write, shade_quad_tile, TilePixel};

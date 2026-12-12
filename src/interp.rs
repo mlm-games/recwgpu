@@ -609,6 +609,21 @@ pub struct Neighbour {
     pub args_y: Vec<Val>,
 }
 
+pub type CaptureKey = (u8, usize, usize);
+
+pub fn capture_key(fk: FuncKey, expr_idx: usize) -> CaptureKey {
+    match fk {
+        FuncKey::Entry(i) => (0, i, expr_idx),
+        FuncKey::Func(i) => (1, i, expr_idx),
+        FuncKey::Global => (2, 0, expr_idx),
+    }
+}
+
+pub struct NeighbourValues {
+    pub x: Option<Arc<std::collections::HashMap<CaptureKey, Val>>>,
+    pub y: Option<Arc<std::collections::HashMap<CaptureKey, Val>>>,
+}
+
 pub struct Runner {
     pub shared: Arc<ExecShared>,
     pub workgroup: Arc<Mutex<HashMap<usize, Arc<Mutex<Vec<u8>>>>>>,
@@ -616,6 +631,9 @@ pub struct Runner {
     pub frames: RefCell<HashMap<u32, FrameData>>,
     pub next_frame: Cell<u32>,
     pub capture: Option<Capture>,
+    pub capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
+    pub captured: RefCell<std::collections::HashMap<CaptureKey, Val>>,
+    pub neighbour_values: Option<Arc<NeighbourValues>>,
     pub neighbour: Option<Arc<Neighbour>>,
     pub in_neighbour: bool,
 }
@@ -629,9 +647,20 @@ impl Runner {
             frames: RefCell::new(HashMap::new()),
             next_frame: Cell::new(1),
             capture: None,
+            capture_keys: None,
+            captured: RefCell::new(HashMap::new()),
+            neighbour_values: None,
             neighbour: None,
             in_neighbour: false,
         }
+    }
+
+    pub fn reset(&self) {
+        self.frames.borrow_mut().clear();
+        self.private.borrow_mut().clear();
+        *self.workgroup.lock().unwrap() = HashMap::new();
+        self.captured.borrow_mut().clear();
+        self.next_frame.set(1);
     }
 
     pub fn with_workgroup(shared: Arc<ExecShared>, wg: Arc<Mutex<HashMap<usize, Arc<Mutex<Vec<u8>>>>>>) -> Runner {
@@ -945,6 +974,16 @@ impl Runner {
                         *slot = Some(v.clone());
                     }
                 }
+                let record_all = self
+                    .capture_keys
+                    .as_ref()
+                    .map(|keys| keys.contains(&capture_key(fk, h.index())))
+                    .unwrap_or(false);
+                if record_all {
+                    let key = capture_key(fk, h.index());
+                    let mut captured = self.captured.borrow_mut();
+                    captured.entry(key).or_insert_with(|| v.clone());
+                }
                 frame.cache.insert(h.index(), v.clone());
             }
         }
@@ -1188,6 +1227,16 @@ impl Runner {
     }
 
     pub(crate) fn neighbour_value(&self, frame_id: Option<u32>, arena: &Arena<Expression>, expr: Handle<Expression>, axis: DerivativeAxis) -> Option<Val> {
+        if let Some(values) = &self.neighbour_values {
+            let fid = frame_id?;
+            let cur_func_key = self.frames.borrow().get(&fid)?.func_key;
+            let key = capture_key(cur_func_key, expr.index());
+            let map = match axis {
+                DerivativeAxis::X | DerivativeAxis::Width => &values.x,
+                DerivativeAxis::Y => &values.y,
+            };
+            return map.as_ref().and_then(|m| m.get(&key)).cloned();
+        }
         let neighbour = self.neighbour.clone()?;
         if self.in_neighbour {
             return None;
