@@ -9,7 +9,7 @@ rust-version = "1.89"
 
 [dependencies]
 wgpu = { version = "31", features = ["custom", "wgsl", "naga-ir", "spirv"] }
-naga = { version = "=31.0.1", features = ["wgsl-in", "spv-in"] }
+naga = { version = "31", features = ["wgsl-in", "spv-in"] }
 bytemuck = "1.25"
 softbuffer = "0.4"
 rayon = "1.12"
@@ -32,3 +32,4 @@ opt-level = 3
 
 [patch.crates-io]
 wgpu = { git = "https://github.com/mlm-games/wgpu", branch = "custom-error-constructors" }
+naga = { git = "https://github.com/mlm-games/wgpu", branch = "custom-error-constructors" }

@@ -650,7 +650,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1660,34 +1660,7 @@ dependencies = [
  "indexmap",
  "libm",
  "log",
- "naga-types 31.0.0",
- "num-traits",
- "once_cell",
- "petgraph 0.8.3",
- "rustc-hash 1.1.0",
- "spirv",
- "thiserror 2.0.21",
- "unicode-ident",
-]
-
-[[package]]
-name = "naga"
-version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17ba9a16a6cd50901d4f029de1ad351bd014bcc23d883c66f1911b0f27b7f508"
-dependencies = [
- "arrayvec",
- "bit-set 0.11.1",
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "codespan-reporting",
- "half",
- "hashbrown 0.17.2",
- "indexmap",
- "libm",
- "log",
- "naga-types 31.0.1",
+ "naga-types",
  "num-traits",
  "once_cell",
  "petgraph 0.8.3",
@@ -1701,18 +1674,6 @@ dependencies = [
 name = "naga-types"
 version = "31.0.0"
 source = "git+https://github.com/mlm-games/wgpu?branch=custom-error-constructors#d981bbafc4a0973fce2f04ae93c7fac6b11b88b3"
-dependencies = [
- "bytemuck",
- "hashbrown 0.17.2",
- "indexmap",
- "rustc-hash 1.1.0",
-]
-
-[[package]]
-name = "naga-types"
-version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2428c828d90a9e4a88a0ad1a1e963136a5ae7e852c3bd9c120d6e0cdafa80cc3"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.2",
@@ -2492,7 +2453,7 @@ dependencies = [
  "fearless_simd_macros",
  "font-awl",
  "log",
- "naga 31.0.1",
+ "naga",
  "pollster 0.4.0",
  "raw-window-handle",
  "rayon",
@@ -2679,7 +2640,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3025,7 +2986,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3544,7 +3505,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "js-sys",
  "log",
- "naga 31.0.0",
+ "naga",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -3573,8 +3534,8 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "log",
- "naga 31.0.0",
- "naga-types 31.0.0",
+ "naga",
+ "naga-types",
  "num-traits",
  "profiling",
  "raw-window-handle",
@@ -3656,8 +3617,8 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "log",
- "naga 31.0.0",
- "naga-types 31.0.0",
+ "naga",
+ "naga-types",
  "ndk-sys",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -3691,7 +3652,7 @@ name = "wgpu-naga-bridge"
 version = "31.0.0"
 source = "git+https://github.com/mlm-games/wgpu?branch=custom-error-constructors#d981bbafc4a0973fce2f04ae93c7fac6b11b88b3"
 dependencies = [
- "naga 31.0.0",
+ "naga",
  "wgpu-types",
 ]
 
@@ -3718,7 +3679,7 @@ dependencies = [
  "js-sys",
  "log",
  "macro_rules_attribute",
- "naga-types 31.0.0",
+ "naga-types",
  "raw-window-handle",
  "static_assertions",
  "web-sys",
@@ -3758,7 +3719,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
