@@ -121,9 +121,15 @@ impl std::fmt::Debug for TextureInner {
 }
 
 impl TextureInner {
+    pub fn level(&self, mip: u32) -> Option<&TexLevel> {
+        self.levels.get(mip as usize)
+    }
+
     pub fn level_dims(&self, mip: u32) -> (u32, u32, u32) {
-        let l = &self.levels[mip as usize];
-        (l.width, l.height, l.depth_layers)
+        match self.level(mip) {
+            Some(l) => (l.width, l.height, l.depth_layers),
+            None => (1, 1, 1),
+        }
     }
 
     pub fn total_samples(&self) -> u32 {
@@ -353,6 +359,25 @@ pub enum Draw {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PassBits {
+    pub blend_constant: wgpu::Color,
+    pub viewport: Option<(f32, f32, f32, f32, f32, f32)>,
+    pub scissor: Option<(u32, u32, u32, u32)>,
+    pub stencil_reference: u32,
+}
+
+impl Default for PassBits {
+    fn default() -> Self {
+        Self {
+            blend_constant: wgpu::Color::TRANSPARENT,
+            viewport: None,
+            scissor: None,
+            stencil_reference: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DrawSnapshot {
     pub pipeline: Option<Arc<RenderPipelineBody>>,
@@ -360,6 +385,7 @@ pub struct DrawSnapshot {
     pub vertex_buffers: Vec<Option<(Arc<BufferInner>, u64, Option<u64>)>>,
     pub index_buffer: Option<(Arc<BufferInner>, wgpu::IndexFormat, u64, Option<u64>)>,
     pub immediates: Vec<u8>,
+    pub bits: PassBits,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +419,15 @@ impl Default for RenderBundleState {
 
 
 impl RenderPassState {
+    pub fn bits(&self) -> PassBits {
+        PassBits {
+            blend_constant: self.blend_constant,
+            viewport: self.viewport,
+            scissor: self.scissor,
+            stencil_reference: self.stencil_reference,
+        }
+    }
+
     pub fn push_draw(&mut self, draw: Draw) {
         let snap = DrawSnapshot {
             pipeline: self.pipeline.clone(),
@@ -400,6 +435,7 @@ impl RenderPassState {
             vertex_buffers: self.vertex_buffers.clone(),
             index_buffer: self.index_buffer.clone(),
             immediates: self.immediates.clone(),
+            bits: self.bits(),
         };
         self.draws.push(PassDraw::Own(SnapshotDraw { snap, draw }));
     }
@@ -413,6 +449,7 @@ impl RenderBundleState {
             vertex_buffers: self.vertex_buffers.clone(),
             index_buffer: self.index_buffer.clone(),
             immediates: self.immediates.clone(),
+            bits: PassBits::default(),
         };
         self.draws.push(SnapshotDraw { snap, draw });
     }
@@ -453,7 +490,7 @@ pub struct RenderPassDescOwned {
 #[derive(Debug, Clone)]
 pub enum PassDraw {
     Own(SnapshotDraw),
-    Bundle(Box<RenderBundleState>),
+    Bundle(Box<RenderBundleState>, PassBits),
 }
 
 #[derive(Debug)]
@@ -473,10 +510,17 @@ pub struct RenderPassState {
     pub occlusion_passed: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ComputeSnapshot {
+    pub pipeline: Option<Arc<ComputePipelineBody>>,
+    pub bind_groups: HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
+    pub immediates: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub enum DispatchRec {
-    Workgroups { x: u32, y: u32, z: u32 },
-    Indirect { buffer: Arc<BufferInner>, offset: u64 },
+    Workgroups { x: u32, y: u32, z: u32, snap: ComputeSnapshot },
+    Indirect { buffer: Arc<BufferInner>, offset: u64, snap: ComputeSnapshot },
 }
 
 #[derive(Debug)]
@@ -485,6 +529,16 @@ pub struct ComputePassState {
     pub bind_groups: HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
     pub immediates: Vec<u8>,
     pub dispatches: Vec<DispatchRec>,
+}
+
+impl ComputePassState {
+    pub fn snapshot(&self) -> ComputeSnapshot {
+        ComputeSnapshot {
+            pipeline: self.pipeline.clone(),
+            bind_groups: self.bind_groups.clone(),
+            immediates: self.immediates.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -614,6 +668,11 @@ pub fn format_block_dims(format: wgpu::TextureFormat) -> (u32, u32) {
 }
 
 pub fn texel_bytes(format: wgpu::TextureFormat) -> usize {
+    // block_copy_size(None) reports the depth texel size (4) for the combined
+    // format; our storage holds depth (4) + stencil (1) padded to 8.
+    if format == wgpu::TextureFormat::Depth32FloatStencil8 {
+        return 8;
+    }
     format.block_copy_size(None).unwrap_or(4).max(1) as usize
 }
 
@@ -627,4 +686,58 @@ pub fn level_byte_size(format: wgpu::TextureFormat, w: u32, h: u32, depth: u32) 
 pub fn row_bytes(format: wgpu::TextureFormat, w: u32) -> usize {
     let (bw, _) = format_block_dims(format);
     (w.max(1)).div_ceil(bw) as usize * texel_bytes(format)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneLayout {
+    /// Bytes per row in texture storage for this plane.
+    pub storage_row_bytes: usize,
+    /// Bytes between array layers in texture storage for this plane.
+    pub storage_layer_stride: usize,
+    /// Bytes per texel/block of this plane in a packed buffer copy.
+    pub block_bytes: usize,
+    /// Offset of this plane's texel bytes within a storage texel.
+    pub offset_in_texel: usize,
+}
+
+pub fn stencil_offset_in_texel(format: wgpu::TextureFormat) -> usize {
+    match format {
+        wgpu::TextureFormat::Depth32FloatStencil8 => 4,
+        _ => 0,
+    }
+}
+
+/// Single source of truth for plane offset math in texture storage.
+/// `level_width`/`level_height` are the full texture level dimensions.
+pub fn plane_layout(
+    format: wgpu::TextureFormat,
+    aspect: wgpu::TextureAspect,
+    level_width: u32,
+    level_height: u32,
+) -> PlaneLayout {
+    let (bw, bh) = format_block_dims(format);
+    let texel = texel_bytes(format);
+    let blocks_w = (level_width.max(1)).div_ceil(bw) as usize;
+    let blocks_h = (level_height.max(1)).div_ceil(bh) as usize;
+    let storage_row_bytes = blocks_w * texel;
+    match aspect {
+        wgpu::TextureAspect::DepthOnly => PlaneLayout {
+            storage_row_bytes,
+            storage_layer_stride: storage_row_bytes * blocks_h,
+            block_bytes: 4,
+            offset_in_texel: 0,
+        },
+        wgpu::TextureAspect::StencilOnly => PlaneLayout {
+            storage_row_bytes,
+            storage_layer_stride: storage_row_bytes * blocks_h,
+            block_bytes: 1,
+            offset_in_texel: stencil_offset_in_texel(format),
+        },
+        _ => PlaneLayout {
+            storage_row_bytes,
+            storage_layer_stride: storage_row_bytes * blocks_h,
+            block_bytes: texel,
+            offset_in_texel: 0,
+        },
+    }
 }

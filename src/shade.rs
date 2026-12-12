@@ -106,7 +106,8 @@ fn centre_at(verts: &[ScreenVert; 3], bary: [f32; 3]) -> (f32, f32, f32, f32) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shade_and_write(
     state: &Arc<DeviceState>,
-    pass: &RenderPassState,
+    blend_constant: wgpu::Color,
+    stencil_reference: u32,
     pipeline: &Arc<RenderPipelineBody>,
     module: &Arc<naga::Module>,
     bind_groups: &HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
@@ -131,7 +132,7 @@ pub(crate) fn shade_and_write(
 
     let Some(frag) = &pipeline.fragment else {
         if let Some(dt) = depth_target {
-            if depth_stencil_test(pipeline, depth_state, dt, px, py, frag_depth_interp, front_facing, pass.stencil_reference, &verts) {
+            if depth_stencil_test(pipeline, depth_state, dt, px, py, frag_depth_interp, front_facing, stencil_reference, &verts) {
                 occlusion_counter.fetch_add(1, Ordering::Relaxed);
             }
         } else {
@@ -257,7 +258,7 @@ pub(crate) fn shade_and_write(
     }
     let depth_value = frag_depth.unwrap_or(frag_depth_interp);
     let passed = if let Some(dt) = depth_target {
-        depth_stencil_test(pipeline, depth_state, dt, px, py, depth_value, front_facing, pass.stencil_reference, &verts)
+        depth_stencil_test(pipeline, depth_state, dt, px, py, depth_value, front_facing, stencil_reference, &verts)
     } else {
         true
     };
@@ -276,7 +277,7 @@ pub(crate) fn shade_and_write(
             target_state,
             *color,
             second.get(&(i as u32)).copied(),
-            pass.blend_constant,
+            blend_constant,
             px,
             py,
         );
@@ -456,7 +457,7 @@ fn blend_write(
                 && blend.alpha.dst_factor == wgpu::BlendFactor::One
                 && blend.alpha.operation == wgpu::BlendOperation::Add;
             if is_premult || is_plus {
-                let level = &tex.levels[target.mip as usize];
+                let Some(level) = tex.level(target.mip) else { return };
                 let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
                 let src_bytes = tex::encode_texel_raw(tex.format, color);
                 let mut data = level.data.lock().unwrap();
@@ -475,7 +476,7 @@ fn blend_write(
             }
         }
     }
-    let level = &tex.levels[target.mip as usize];
+    let Some(level) = tex.level(target.mip) else { return };
     let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
     let result: [f32; 4] = {
         let dst_bytes: Vec<u8> = {

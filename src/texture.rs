@@ -66,38 +66,39 @@ pub fn is_stencil(format: wgpu::TextureFormat) -> bool {
 }
 
 pub fn depth_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> f32 {
-    let level = &tex.levels[mip as usize];
+    let Some(level) = tex.level(mip) else { return 0.0 };
     let off = texel_offset(tex, mip, x, y, layer);
     let data = level.data.lock().unwrap();
     read_depth_bytes(tex.format, &data, off)
 }
 
 pub fn depth_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, depth: f32) {
-    let level = &tex.levels[mip as usize];
+    let Some(level) = tex.level(mip) else { return };
     let off = texel_offset(tex, mip, x, y, layer);
     let mut data = level.data.lock().unwrap();
     write_depth_bytes(tex.format, &mut data, off, depth, None);
 }
 
 pub fn stencil_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> u8 {
-    let level = &tex.levels[mip as usize];
+    let Some(level) = tex.level(mip) else { return 0 };
     let off = texel_offset(tex, mip, x, y, layer);
     let data = level.data.lock().unwrap();
     read_stencil_bytes(tex.format, &data, off)
 }
 
 pub fn stencil_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, stencil: u8) {
-    let level = &tex.levels[mip as usize];
+    let Some(level) = tex.level(mip) else { return };
     let off = texel_offset(tex, mip, x, y, layer);
     let mut data = level.data.lock().unwrap();
     write_stencil_bytes(tex.format, &mut data, off, stencil);
 }
 
 pub fn texel_offset(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> usize {
-    let level = &tex.levels[mip as usize];
-    let rb = row_bytes(tex.format, level.width);
-    // block-compressed formats: offset in row-block units is handled by callers using fetch_raw
-    (layer as usize) * rb * (level.height as usize) + (y as usize) * rb + (x as usize) * texel_bytes(tex.format)
+    let Some(level) = tex.level(mip) else { return 0 };
+    let pl = plane_layout(tex.format, wgpu::TextureAspect::All, level.width, level.height);
+    (layer as usize) * pl.storage_layer_stride
+        + (y as usize) * pl.storage_row_bytes
+        + (x as usize) * pl.block_bytes
 }
 
 fn read_depth_bytes(format: wgpu::TextureFormat, data: &[u8], off: usize) -> f32 {
@@ -446,15 +447,11 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
         (x.clamp(0, level.width as i32 - 1), y.clamp(0, level.height as i32 - 1))
     };
     let data = level.data.lock().unwrap();
-    let rb = row_bytes(tex.format, level.width);
-    let layer_idx = if view.dimension == wgpu::TextureViewDimension::Cube {
-        // cube faces stored as array layers 0..6 in level order
-        layer.max(0) as usize
-    } else {
-        (view.base_array_layer as i32 + layer.max(0)) as usize
-    };
+    let pl = plane_layout(tex.format, wgpu::TextureAspect::All, level.width, level.height);
+    let rb = pl.storage_row_bytes;
+    let layer_idx = (view.base_array_layer as i32 + layer.max(0)) as usize;
     if bw == 1 && bh == 1 {
-        let off = layer_idx * rb * level.height as usize + (wy.max(0) as usize) * rb + (wx.max(0) as usize) * texel_bytes(tex.format);
+        let off = layer_idx * pl.storage_layer_stride + (wy.max(0) as usize) * rb + (wx.max(0) as usize) * texel_bytes(tex.format);
         let end = (off + texel_bytes(tex.format)).min(data.len());
         if off >= data.len() {
             return None;
@@ -467,7 +464,7 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
         let bx = (wx.max(0) as u32) / bw;
         let by = (wy.max(0) as u32) / bh;
         let _blocks_per_row = (level.width.div_ceil(bw)) as usize;
-        let off = layer_idx * rb * level.height.div_ceil(bh) as usize + (by as usize) * rb + (bx as usize) * texel_bytes(tex.format);
+        let off = layer_idx * pl.storage_layer_stride + (by as usize) * rb + (bx as usize) * texel_bytes(tex.format);
         let end = (off + texel_bytes(tex.format)).min(data.len());
         if off >= data.len() {
             return None;
@@ -726,7 +723,7 @@ pub fn image_store(img: &Val, coord: &Val, layer: Option<i32>, value: &Val, _sha
     if x < 0 || y < 0 {
         return;
     }
-    let level = &tex.levels[view.base_mip_level as usize];
+    let Some(level) = tex.level(view.base_mip_level) else { return };
     let vals: Vec<f32> = value.flat_scalars().iter().map(|v| v.as_f32()).collect();
     let mut arr = [0.0f32; 4];
     arr[3] = 1.0;
@@ -770,7 +767,7 @@ pub fn image_atomic(img: &Val, coord: &Val, layer: Option<i32>, fun: naga::ir::A
     if x < 0 || y < 0 {
         return;
     }
-    let level = &tex.levels[view.base_mip_level as usize];
+    let Some(level) = tex.level(view.base_mip_level) else { return };
     let rb = row_bytes(tex.format, level.width);
     let layer_idx = (view.base_array_layer as i32 + layer.unwrap_or(0).max(0)) as usize;
     let off = layer_idx * rb * level.height as usize + (y as usize) * rb + (x as usize) * texel_bytes(tex.format);
@@ -806,6 +803,19 @@ pub fn image_query(img: &Val, query: ImageQuery, level: Option<u32>) -> Val {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_layout_values() {
+        use wgpu::TextureAspect::*;
+        let all = plane_layout(wgpu::TextureFormat::Rgba8Unorm, All, 64, 32);
+        assert_eq!((all.storage_row_bytes, all.storage_layer_stride, all.block_bytes, all.offset_in_texel), (256, 8192, 4, 0));
+        let depth = plane_layout(wgpu::TextureFormat::Depth32FloatStencil8, DepthOnly, 64, 32);
+        assert_eq!((depth.storage_row_bytes, depth.storage_layer_stride, depth.block_bytes, depth.offset_in_texel), (512, 16384, 4, 0));
+        let stencil = plane_layout(wgpu::TextureFormat::Depth32FloatStencil8, StencilOnly, 64, 32);
+        assert_eq!((stencil.block_bytes, stencil.offset_in_texel), (1, 4));
+        let stencil24 = plane_layout(wgpu::TextureFormat::Depth24PlusStencil8, StencilOnly, 64, 32);
+        assert_eq!((stencil24.block_bytes, stencil24.offset_in_texel), (1, 0));
+    }
 
     #[test]
     fn texel_roundtrip_formats() {

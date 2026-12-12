@@ -248,7 +248,8 @@ impl RenderPassInterface for RenderPassWrapper {
         let mut st = self.state.lock().unwrap();
         for bundle in render_bundles {
             if let Some(body) = bundle.as_custom::<RenderBundleBody>() {
-                st.draws.push(PassDraw::Bundle(Box::new(body.state.clone())));
+                let bits = st.bits();
+                st.draws.push(PassDraw::Bundle(Box::new(body.state.clone()), bits));
             }
         }
     }
@@ -310,13 +311,18 @@ impl ComputePassInterface for ComputePassWrapper {
     fn end_pipeline_statistics_query(&mut self) {}
 
     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
-        self.state.lock().unwrap().dispatches.push(DispatchRec::Workgroups { x, y, z });
+        let mut st = self.state.lock().unwrap();
+        let snap = st.snapshot();
+        st.dispatches.push(DispatchRec::Workgroups { x, y, z, snap });
     }
 
     fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
-        self.state.lock().unwrap().dispatches.push(DispatchRec::Indirect {
+        let mut st = self.state.lock().unwrap();
+        let snap = st.snapshot();
+        st.dispatches.push(DispatchRec::Indirect {
             buffer: expand_buffer(indirect_buffer),
             offset: indirect_offset,
+            snap,
         });
     }
 

@@ -33,34 +33,6 @@ fn buffer_write(buf: &BufferInner, offset: u64, data: &[u8]) {
     }
 }
 
-fn plane_texel_bytes(format: wgpu::TextureFormat, aspect: wgpu::TextureAspect) -> usize {
-    match aspect {
-        wgpu::TextureAspect::DepthOnly => 4,
-        wgpu::TextureAspect::StencilOnly => 1,
-        _ => texel_bytes(format),
-    }
-}
-
-fn plane_row_bytes(format: wgpu::TextureFormat, width: u32, aspect: wgpu::TextureAspect) -> usize {
-    match aspect {
-        wgpu::TextureAspect::DepthOnly => width as usize * 4,
-        wgpu::TextureAspect::StencilOnly => width as usize,
-        _ => row_bytes(format, width),
-    }
-}
-
-fn plane_layer_stride(tex: &TextureInner, mip: u32, aspect: wgpu::TextureAspect) -> usize {
-    let level = &tex.levels[mip as usize];
-    let (bw, bh) = format_block_dims(tex.format);
-    let block_rows = if aspect == wgpu::TextureAspect::All {
-        level.height.div_ceil(bh)
-    } else {
-        level.height
-    };
-    let _ = bw;
-    plane_row_bytes(tex.format, level.width, aspect) * block_rows as usize
-}
-
 pub fn write_texture_data(
     tex: &TextureInner,
     mip: u32,
@@ -82,25 +54,24 @@ fn write_texture_data_correct(
     layout: &TexelCopyBufferLayoutOwned,
     size: wgpu::Extent3d,
 ) {
-    let level = &tex.levels[mip as usize];
+    let Some(level) = tex.level(mip) else { return };
+    let pl = plane_layout(tex.format, aspect, level.width, level.height);
     let (bw, bh) = format_block_dims(tex.format);
     let block_cols = size.width.div_ceil(bw);
     let block_rows = size.height.div_ceil(bh);
-    let src_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * plane_texel_bytes(tex.format, aspect) as u32) as u32) as usize;
+    let src_row_bytes = layout.bytes_per_row.unwrap_or(block_cols * pl.block_bytes as u32) as usize;
     let src_rows_per_image = layout.rows_per_image.unwrap_or(block_rows) as usize;
-    let dst_row_bytes = plane_row_bytes(tex.format, level.width, aspect);
-    let dst_layer_stride = plane_layer_stride(tex, mip, aspect);
-    let block_bytes = plane_texel_bytes(tex.format, aspect);
     let mut guard = level.data.lock().unwrap();
     for layer in 0..size.depth_or_array_layers.max(1) {
         let dst_layer = origin.z + layer;
         for row in 0..block_rows {
             let src_off = layout.offset as usize
                 + (layer as usize * src_rows_per_image + row as usize) * src_row_bytes;
-            let dst_off = dst_layer as usize * dst_layer_stride
-                + ((origin.y / bh) + row) as usize * dst_row_bytes
-                + (origin.x / bw) as usize * block_bytes;
-            let copy_len = (block_cols as usize) * block_bytes;
+            let dst_off = dst_layer as usize * pl.storage_layer_stride
+                + ((origin.y / bh) + row) as usize * pl.storage_row_bytes
+                + (origin.x / bw) as usize * pl.block_bytes
+                + pl.offset_in_texel;
+            let copy_len = (block_cols as usize) * pl.block_bytes;
             if src_off + copy_len <= data.len() && dst_off + copy_len <= guard.len() {
                 guard[dst_off..dst_off + copy_len].copy_from_slice(&data[src_off..src_off + copy_len]);
             }
@@ -129,14 +100,15 @@ fn texture_copy_bytes_needed(
     aspect: wgpu::TextureAspect,
 ) -> usize {
     let (bw, bh) = format_block_dims(format);
+    let block_bytes = plane_layout(format, aspect, 1, 1).block_bytes;
     let block_cols = size.width.div_ceil(bw) as usize;
     let block_rows = size.height.div_ceil(bh) as usize;
-    let src_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * plane_texel_bytes(format, aspect)) as u32) as usize;
+    let src_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * block_bytes) as u32) as usize;
     let rows_per_image = layout.rows_per_image.unwrap_or(block_rows as u32) as usize;
     layout.offset as usize
         + (size.depth_or_array_layers.max(1) as usize).saturating_sub(1) * rows_per_image * src_row_bytes
         + (block_rows - 1) * src_row_bytes
-        + block_cols * plane_texel_bytes(format, aspect)
+        + block_cols * block_bytes
 }
 
 fn copy_texture_to_buffer(
@@ -148,26 +120,25 @@ fn copy_texture_to_buffer(
     layout: &TexelCopyBufferLayoutOwned,
     size: wgpu::Extent3d,
 ) {
+    let Some(level) = src.level(mip) else { return };
+    let pl = plane_layout(src.format, aspect, level.width, level.height);
     let (bw, bh) = format_block_dims(src.format);
-    let level = &src.levels[mip as usize];
     let block_cols = size.width.div_ceil(bw);
     let block_rows = size.height.div_ceil(bh);
-    let dst_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * plane_texel_bytes(src.format, aspect) as u32) as u32) as usize;
+    let dst_row_bytes = layout.bytes_per_row.unwrap_or(block_cols * pl.block_bytes as u32) as usize;
     let dst_rows_per_image = layout.rows_per_image.unwrap_or(block_rows) as usize;
-    let src_row = plane_row_bytes(src.format, level.width, aspect);
-    let layer_stride = plane_layer_stride(src, mip, aspect);
-    let block_bytes = plane_texel_bytes(src.format, aspect);
     let mut out = vec![0u8; texture_copy_bytes_needed(src.format, layout, size, aspect)];
     let data = level.data.lock().unwrap();
     for layer in 0..size.depth_or_array_layers.max(1) {
         let src_layer = origin.z + layer;
         for row in 0..block_rows {
-            let src_off = src_layer as usize * layer_stride
-                + ((origin.y / bh) + row) as usize * src_row
-                + (origin.x / bw) as usize * block_bytes;
+            let src_off = src_layer as usize * pl.storage_layer_stride
+                + ((origin.y / bh) + row) as usize * pl.storage_row_bytes
+                + (origin.x / bw) as usize * pl.block_bytes
+                + pl.offset_in_texel;
             let dst_off = layout.offset as usize
                 + (layer as usize * dst_rows_per_image + row as usize) * dst_row_bytes;
-            let copy_len = (block_cols as usize) * block_bytes;
+            let copy_len = (block_cols as usize) * pl.block_bytes;
             if src_off + copy_len <= data.len() && dst_off + copy_len <= out.len() {
                 out[dst_off..dst_off + copy_len].copy_from_slice(&data[src_off..src_off + copy_len]);
             }
@@ -188,28 +159,25 @@ fn copy_texture_to_texture(
     dst_aspect: wgpu::TextureAspect,
     size: wgpu::Extent3d,
 ) {
-    let format = src.format;
-    let (bw, bh) = format_block_dims(format);
+    let (bw, bh) = format_block_dims(src.format);
+    let (Some(src_level), Some(dst_level)) = (src.level(src_mip), dst.level(dst_mip)) else { return };
+    let src_pl = plane_layout(src.format, src_aspect, src_level.width, src_level.height);
+    let dst_pl = plane_layout(dst.format, dst_aspect, dst_level.width, dst_level.height);
     let block_cols = size.width.div_ceil(bw);
     let block_rows = size.height.div_ceil(bh);
-    let src_level = &src.levels[src_mip as usize];
-    let dst_level = &dst.levels[dst_mip as usize];
-    let src_row = plane_row_bytes(format, src_level.width, src_aspect);
-    let dst_row = plane_row_bytes(format, dst_level.width, dst_aspect);
-    let src_stride = plane_layer_stride(src, src_mip, src_aspect);
-    let dst_stride = plane_layer_stride(dst, dst_mip, dst_aspect);
-    let block_bytes = plane_texel_bytes(format, src_aspect);
     let src_data = src_level.data.lock().unwrap().clone();
     let mut dst_data = dst_level.data.lock().unwrap();
     for layer in 0..size.depth_or_array_layers.max(1) {
         for row in 0..block_rows {
-            let src_off = (src_origin.z + layer) as usize * src_stride
-                + ((src_origin.y / bh) + row) as usize * src_row
-                + (src_origin.x / bw) as usize * block_bytes;
-            let dst_off = (dst_origin.z + layer) as usize * dst_stride
-                + ((dst_origin.y / bh) + row) as usize * dst_row
-                + (dst_origin.x / bw) as usize * block_bytes;
-            let copy_len = (block_cols as usize) * block_bytes;
+            let src_off = (src_origin.z + layer) as usize * src_pl.storage_layer_stride
+                + ((src_origin.y / bh) + row) as usize * src_pl.storage_row_bytes
+                + (src_origin.x / bw) as usize * src_pl.block_bytes
+                + src_pl.offset_in_texel;
+            let dst_off = (dst_origin.z + layer) as usize * dst_pl.storage_layer_stride
+                + ((dst_origin.y / bh) + row) as usize * dst_pl.storage_row_bytes
+                + (dst_origin.x / bw) as usize * dst_pl.block_bytes
+                + dst_pl.offset_in_texel;
+            let copy_len = (block_cols as usize) * src_pl.block_bytes;
             if src_off + copy_len <= src_data.len() && dst_off + copy_len <= dst_data.len() {
                 dst_data[dst_off..dst_off + copy_len].copy_from_slice(&src_data[src_off..src_off + copy_len]);
             }
@@ -220,24 +188,30 @@ fn copy_texture_to_texture(
 fn clear_texture_region(tex: &TextureInner, range: &wgpu::ImageSubresourceRange) {
     let mip_count = range.mip_level_count.unwrap_or(tex.mip_level_count.saturating_sub(range.base_mip_level).max(1));
     let layer_count = range.array_layer_count.unwrap_or_else(|| {
-        let total = match tex.dimension {
-            wgpu::TextureDimension::D3 => tex.size.depth_or_array_layers,
-            _ => tex.size.depth_or_array_layers,
-        };
-        total.saturating_sub(range.base_array_layer).max(1)
+        tex.size
+            .depth_or_array_layers
+            .saturating_sub(range.base_array_layer)
+            .max(1)
     });
+    let (bw, bh) = format_block_dims(tex.format);
     for mip in range.base_mip_level..range.base_mip_level + mip_count {
-        for aspect in [range.aspect] {
-            let level = &tex.levels[mip as usize];
-            let stride = plane_layer_stride(tex, mip, aspect);
-            let mut data = level.data.lock().unwrap();
-            for layer in range.base_array_layer..range.base_array_layer + layer_count {
-                let start = layer as usize * stride;
-                let end = (start + stride).min(data.len());
-                if start < data.len() {
-                    // depth/stencil clear values are handled by render pass loads; encoder clear is zero fill
-                    for b in &mut data[start..end] {
-                        *b = 0;
+        let Some(level) = tex.level(mip) else { continue };
+        let pl = plane_layout(tex.format, range.aspect, level.width, level.height);
+        let blocks_w = level.width.div_ceil(bw) as usize;
+        let blocks_h = level.height.div_ceil(bh) as usize;
+        let mut data = level.data.lock().unwrap();
+        for layer in range.base_array_layer..range.base_array_layer + layer_count {
+            for by in 0..blocks_h {
+                for bx in 0..blocks_w {
+                    let off = layer as usize * pl.storage_layer_stride
+                        + by * pl.storage_row_bytes
+                        + bx * pl.block_bytes
+                        + pl.offset_in_texel;
+                    let end = (off + pl.block_bytes).min(data.len());
+                    if off < data.len() {
+                        for b in &mut data[off..end] {
+                            *b = 0;
+                        }
                     }
                 }
             }
@@ -353,46 +327,42 @@ pub(crate) fn make_shared(
 }
 
 fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
-    let Some(pipeline) = pass.pipeline.clone() else {
-        state.note_unsupported("compute pass without pipeline");
-        return;
-    };
-    let Some(module) = pipeline.module.module.clone() else {
-        state.note_unsupported(format!("compute shader failed to parse: {:?}", pipeline.module.error));
-        return;
-    };
-    let Some((entry_idx, entry)) = find_entry(&module, naga::ShaderStage::Compute, &pipeline.entry_point) else {
-        state.note_unsupported(format!("compute entry point {} not found", pipeline.entry_point));
-        return;
-    };
-    let shared = make_shared(module.clone(), &pass.bind_groups, Some(&pipeline.layout), &pipeline.constants, &pass.immediates);
-    let mut workgroup_size = entry.workgroup_size;
-    if let Some(overrides) = &entry.workgroup_size_overrides {
-        let runner = Runner::new(shared.clone());
-        for i in 0..3 {
-            if let Some(h) = overrides[i] {
-                let v = runner.eval(None, &module.global_expressions, h);
-                workgroup_size[i] = v.as_u64() as u32;
-            }
-        }
-    }
-    if module_has_barrier(entry) {
-        state.note_unsupported("compute workgroup barriers execute sequentially (workgroup-shared reductions may be incorrect)");
-    }
-    let mut dispatch_list: Vec<[u32; 3]> = Vec::new();
-    for d in &pass.dispatches {
-        match d {
-            DispatchRec::Workgroups { x, y, z } => dispatch_list.push([*x, *y, *z]),
-            DispatchRec::Indirect { buffer, offset } => {
+    for dispatch in &pass.dispatches {
+        let (dims, snap) = match dispatch {
+            DispatchRec::Workgroups { x, y, z, snap } => ([*x, *y, *z], snap),
+            DispatchRec::Indirect { buffer, offset, snap } => {
                 let data = buffer_snapshot(buffer, *offset, 12);
-                let gx = u32::from_le_bytes(data[0..4].try_into().unwrap_or([0; 4]));
-                let gy = u32::from_le_bytes(data[4..8].try_into().unwrap_or([0; 4]));
-                let gz = u32::from_le_bytes(data[8..12].try_into().unwrap_or([0; 4]));
-                dispatch_list.push([gx, gy, gz]);
+                let g = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+                ([g(0), g(1), g(2)], snap)
+            }
+        };
+        let Some(pipeline) = &snap.pipeline else {
+            state.note_unsupported("compute dispatch without pipeline");
+            continue;
+        };
+        let Some(module) = pipeline.module.module.clone() else {
+            state.note_unsupported(format!("compute shader failed to parse: {:?}", pipeline.module.error));
+            continue;
+        };
+        let Some((entry_idx, entry)) = find_entry(&module, naga::ShaderStage::Compute, &pipeline.entry_point) else {
+            state.note_unsupported(format!("compute entry point {} not found", pipeline.entry_point));
+            continue;
+        };
+        let shared = make_shared(module.clone(), &snap.bind_groups, Some(&pipeline.layout), &pipeline.constants, &snap.immediates);
+        let mut workgroup_size = entry.workgroup_size;
+        if let Some(overrides) = &entry.workgroup_size_overrides {
+            let runner = Runner::new(shared.clone());
+            for i in 0..3 {
+                if let Some(h) = overrides[i] {
+                    let v = runner.eval(None, &module.global_expressions, h);
+                    workgroup_size[i] = v.as_u64() as u32;
+                }
             }
         }
-    }
-    for [dx, dy, dz] in dispatch_list {
+        if module_has_barrier(entry) {
+            state.note_unsupported("compute workgroup barriers execute sequentially (workgroup-shared reductions may be incorrect)");
+        }
+        let [dx, dy, dz] = dims;
         for wz in 0..dz.max(1) {
             for wy in 0..dy.max(1) {
                 for wx in 0..dx.max(1) {
@@ -433,6 +403,7 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
             }
         }
     }
+    let _ = &pass.pipeline;
 }
 
 fn module_has_barrier(entry: &naga::ir::EntryPoint) -> bool {
@@ -671,9 +642,11 @@ fn expand_draws(pass: &RenderPassState) -> Vec<(DrawSnapshot, Draw)> {
     for pd in &pass.draws {
         match pd {
             PassDraw::Own(sd) => out.push((sd.snap.clone(), sd.draw.clone())),
-            PassDraw::Bundle(bundle) => {
+            PassDraw::Bundle(bundle, bits) => {
                 for sd in &bundle.draws {
-                    out.push((sd.snap.clone(), sd.draw.clone()));
+                    let mut snap = sd.snap.clone();
+                    snap.bits = *bits;
+                    out.push((snap, sd.draw.clone()));
                 }
             }
         }
@@ -749,6 +722,10 @@ pub(crate) struct DrawCtx {
     pub(crate) module: Arc<Module>,
     pub(crate) bind_groups: HashMap<u32, (Arc<BindGroupBody>, Vec<wgpu::DynamicOffset>)>,
     pub(crate) immediates: Vec<u8>,
+    pub(crate) viewport: (f32, f32, f32, f32, f32, f32),
+    pub(crate) scissor: (u32, u32, u32, u32),
+    pub(crate) blend_constant: wgpu::Color,
+    pub(crate) stencil_reference: u32,
 }
 
 pub(crate) enum PrimKind {
@@ -797,26 +774,14 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
         }
     }
 
-    let viewport = pass.viewport.unwrap_or_else(|| {
-        let (w, h) = targets.iter().flatten().next().map(|t| {
-            let (lw, lh, _) = t.tex.level_dims(t.mip);
-            (lw as f32, lh as f32)
-        }).or_else(|| depth_target.as_ref().map(|t| {
-            let (lw, lh, _) = t.tex.level_dims(t.mip);
-            (lw as f32, lh as f32)
-        })).unwrap_or((1.0, 1.0));
-        (0.0, 0.0, w, h, 0.0, 1.0)
-    });
-    let scissor = pass.scissor.unwrap_or_else(|| {
-        let (w, h) = targets.iter().flatten().next().map(|t| {
-            let (lw, lh, _) = t.tex.level_dims(t.mip);
-            (lw, lh)
-        }).or_else(|| depth_target.as_ref().map(|t| {
-            let (lw, lh, _) = t.tex.level_dims(t.mip);
-            (lw, lh)
-        })).unwrap_or((0, 0));
-        (0, 0, w, h)
-    });
+    let full_dims = targets
+        .iter()
+        .flatten()
+        .next()
+        .map(|t| t.tex.level_dims(t.mip))
+        .or_else(|| depth_target.as_ref().map(|t| t.tex.level_dims(t.mip)))
+        .map(|(w, h, _)| (w, h))
+        .unwrap_or((1, 1));
 
     let occlusion_counter = Arc::new(AtomicU64::new(0));
     let expanded = expand_draws(&pass);
@@ -825,11 +790,11 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
     for (snap, draw) in &expanded {
         let concrete_draws = expand_indirect(state, snap, draw);
         for cd in &concrete_draws {
-            collect_draw(state, snap, cd, viewport, draw_ordinal, &mut collected);
+            collect_draw(state, snap, cd, full_dims, draw_ordinal, &mut collected);
             draw_ordinal += 1;
         }
     }
-    rasterize_collected(state, &pass, &collected, &targets, depth_target.as_ref(), viewport, scissor, &occlusion_counter);
+    rasterize_collected(state, &collected, &targets, depth_target.as_ref(), &occlusion_counter);
     if let Some((qs, idx)) = &pass.occlusion_query {
         let mut data = qs.data.lock().unwrap();
         if (*idx as usize) < data.len() {
@@ -853,12 +818,9 @@ fn adaptive_band_h(width: u32, bytes_per_px: usize) -> u32 {
 
 fn rasterize_collected(
     state: &Arc<DeviceState>,
-    pass: &RenderPassState,
     collected: &[CollectedPrim],
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
-    viewport: (f32, f32, f32, f32, f32, f32),
-    scissor: (u32, u32, u32, u32),
     occlusion_counter: &Arc<AtomicU64>,
 ) {
     if collected.is_empty() {
@@ -886,7 +848,7 @@ fn rasterize_collected(
     let use_parallel = state.pool.is_some() && collected.len() >= 64 && n_bands > 1;
     if !use_parallel {
         for prim in collected {
-            rasterize_one(state, pass, prim, targets, depth_target, viewport, scissor, occlusion_counter, None);
+            rasterize_one(state, prim, targets, depth_target, occlusion_counter, None);
         }
         return;
     }
@@ -913,12 +875,9 @@ fn rasterize_collected(
                 for &i in indices {
                     rasterize_one(
                         state,
-                        pass,
                         &collected_ref[i as usize],
                         targets,
                         depth_target,
-                        viewport,
-                        scissor,
                         occlusion_counter,
                         Some((y0, y1)),
                     );
@@ -930,16 +889,12 @@ fn rasterize_collected(
 
 fn rasterize_one(
     state: &Arc<DeviceState>,
-    pass: &RenderPassState,
     prim: &CollectedPrim,
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
-    viewport: (f32, f32, f32, f32, f32, f32),
-    scissor: (u32, u32, u32, u32),
     occlusion_counter: &Arc<AtomicU64>,
     band: Option<(i32, i32)>,
 ) {
-    let _ = viewport;
     let ctx = &prim.ctx;
     match &prim.kind {
         PrimKind::Point(sv) => {
@@ -954,9 +909,9 @@ fn rasterize_one(
                 }
             }
             shade_and_write(
-                state, pass, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                state, ctx.blend_constant, ctx.stencil_reference, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
                 [sv.clone(), sv.clone(), sv.clone()], [1.0, 0.0, 0.0], sv.clone(),
-                x as u32, y as u32, prim.prim_index, targets, depth_target, scissor, occlusion_counter, true,
+                x as u32, y as u32, prim.prim_index, targets, depth_target, ctx.scissor, occlusion_counter, true,
             );
         }
         PrimKind::Line(sa, sb) => {
@@ -966,7 +921,7 @@ fn rasterize_one(
             for i in 0..=n {
                 let t = i as f32 / n as f32;
                 let mid = lerp_clip(a, b, t);
-                let s = to_screen(&mid, viewport);
+                let s = to_screen(&mid, ctx.viewport);
                 let x = s.x.floor() as i32;
                 let y = s.y.floor() as i32;
                 if x < 0 || y < 0 {
@@ -978,16 +933,16 @@ fn rasterize_one(
                     }
                 }
                 shade_and_write(
-                    state, pass, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                    state, ctx.blend_constant, ctx.stencil_reference, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
                     [sa.clone(), sb.clone(), sa.clone()], [1.0 - t, t, 0.0], s.clone(),
-                    x as u32, y as u32, prim.prim_index, targets, depth_target, scissor, occlusion_counter, false,
+                    x as u32, y as u32, prim.prim_index, targets, depth_target, ctx.scissor, occlusion_counter, false,
                 );
             }
         }
         PrimKind::Tri(verts, front_is_front) => {
             rasterize_triangle_band(
-                state, pass, ctx, verts, *front_is_front, prim.prim_index,
-                targets, depth_target, viewport, scissor, occlusion_counter, band,
+                state, ctx, verts, *front_is_front, prim.prim_index,
+                targets, depth_target, occlusion_counter, band,
             );
         }
     }
@@ -996,11 +951,11 @@ fn rasterize_one(
 fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
     match att.load_op {
         wgpu::LoadOp::Clear(color) => {
-            let level = &t.tex.levels[t.mip as usize];
+            let Some(level) = t.tex.level(t.mip) else { return };
             let bytes = tex::encode_texel_linear(t.tex.format, [color.r as f32, color.g as f32, color.b as f32, color.a as f32]);
             let mut data = level.data.lock().unwrap();
             if texel_bytes(t.tex.format) == bytes.len() && !tex::is_bc(t.tex.format) {
-                let layer_stride = plane_layer_stride(&t.tex, t.mip, wgpu::TextureAspect::All);
+                let layer_stride = plane_layout(t.tex.format, wgpu::TextureAspect::All, level.width, level.height).storage_layer_stride;
                 let start = t.layer as usize * layer_stride;
                 let end = (start + layer_stride).min(data.len());
                 if start < data.len() {
@@ -1017,15 +972,9 @@ fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
 fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencilAttachmentOwned) {
     if let Some(clear) = ds.depth_clear_value {
         if matches!(ds.depth_load_op, wgpu::LoadOp::Clear(_)) {
-            let level = &t.tex.levels[t.mip as usize];
             let (w, h, _) = t.tex.level_dims(t.mip);
             for y in 0..h {
                 for x in 0..w {
-                    let off = tex::texel_offset(&t.tex, t.mip, x, y, t.layer);
-                    let data = level.data.lock().unwrap();
-                    let _ = clear;
-                    let _ = off;
-                    drop(data);
                     tex::depth_write(&t.tex, t.mip, x, y, t.layer, clear);
                 }
             }
@@ -1033,7 +982,6 @@ fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencil
     }
     if let Some(clear) = ds.stencil_clear_value {
         if matches!(ds.stencil_load_op, wgpu::LoadOp::Clear(_)) {
-            let _level = &t.tex.levels[t.mip as usize];
             let (w, h, _) = t.tex.level_dims(t.mip);
             for y in 0..h {
                 for x in 0..w {
@@ -1048,7 +996,7 @@ fn collect_draw(
     state: &Arc<DeviceState>,
     snap: &DrawSnapshot,
     draw: &Draw,
-    viewport: (f32, f32, f32, f32, f32, f32),
+    full_dims: (u32, u32),
     draw_ordinal: u32,
     out: &mut Vec<CollectedPrim>,
 ) {
@@ -1104,6 +1052,13 @@ fn collect_draw(
         module: module.clone(),
         bind_groups: snap.bind_groups.clone(),
         immediates: snap.immediates.clone(),
+        viewport: snap
+            .bits
+            .viewport
+            .unwrap_or((0.0, 0.0, full_dims.0 as f32, full_dims.1 as f32, 0.0, 1.0)),
+        scissor: snap.bits.scissor.unwrap_or((0, 0, full_dims.0, full_dims.1)),
+        blend_constant: snap.bits.blend_constant,
+        stencil_reference: snap.bits.stencil_reference,
     });
 
     for &instance_index in &instance_indices {
@@ -1168,7 +1123,7 @@ fn collect_draw(
         // to keep assembly correct, process this instance's chunk immediately:
         let chunk_start = seq.len().saturating_sub(vertex_indices.len());
         let chunk: Vec<ClipVert> = seq[chunk_start..].to_vec();
-        assemble_collect(&ctx, &chunk, viewport, out);
+        assemble_collect(&ctx, &chunk, out);
         seq.truncate(chunk_start);
     }
     if instance_indices.is_empty() {
@@ -1231,9 +1186,9 @@ pub(crate) struct ScreenVert {
 fn assemble_collect(
     ctx: &Arc<DrawCtx>,
     seq: &[ClipVert],
-    viewport: (f32, f32, f32, f32, f32, f32),
     out: &mut Vec<CollectedPrim>,
 ) {
+    let viewport = ctx.viewport;
     let topology = ctx.pipeline.primitive.topology;
     let mut prim_index: u32 = 0;
     match topology {
@@ -1396,15 +1351,12 @@ fn to_screen(v: &ClipVert, viewport: (f32, f32, f32, f32, f32, f32)) -> ScreenVe
 
 fn rasterize_triangle_band(
     state: &Arc<DeviceState>,
-    pass: &RenderPassState,
     ctx: &DrawCtx,
     tri: &[ScreenVert; 3],
     front_is_front: bool,
     prim_index: u32,
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
-    _viewport: (f32, f32, f32, f32, f32, f32),
-    scissor: (u32, u32, u32, u32),
     occlusion_counter: &Arc<AtomicU64>,
     band: Option<(i32, i32)>,
 ) {
@@ -1425,14 +1377,14 @@ fn rasterize_triangle_band(
         .map(|(w, h, _)| (w, h))
         .or_else(|| depth_target.map(|t| { let (w, h, _) = t.tex.level_dims(t.mip); (w, h) }))
         .unwrap_or((0, 0));
-    let mut min_y = (verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min).floor() as i32).max(scissor.1 as i32).max(0);
-    let mut max_y = (verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(scissor.1 as i32 + scissor.3 as i32).min(th as i32);
+    let mut min_y = (verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min).floor() as i32).max(ctx.scissor.1 as i32).max(0);
+    let mut max_y = (verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(ctx.scissor.1 as i32 + ctx.scissor.3 as i32).min(th as i32);
     if let Some((by0, by1)) = band {
         min_y = min_y.max(by0);
         max_y = max_y.min(by1);
     }
-    let min_x = (verts.iter().map(|v| v.x).fold(f32::INFINITY, f32::min).floor() as i32).max(scissor.0 as i32).max(0);
-    let max_x = (verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(scissor.0 as i32 + scissor.2 as i32).min(tw as i32);
+    let min_x = (verts.iter().map(|v| v.x).fold(f32::INFINITY, f32::min).floor() as i32).max(ctx.scissor.0 as i32).max(0);
+    let max_x = (verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(ctx.scissor.0 as i32 + ctx.scissor.2 as i32).min(tw as i32);
     let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
     if area == 0.0 || min_x >= max_x || min_y >= max_y {
         return;
@@ -1450,9 +1402,9 @@ fn rasterize_triangle_band(
             let bary = [l0, l1, l2];
             let centre = interp_screen(&verts, bary);
             shade_and_write(
-                state, pass, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
+                state, ctx.blend_constant, ctx.stencil_reference, &ctx.pipeline, &ctx.module, &ctx.bind_groups, &ctx.immediates,
                 [verts[0].clone(), verts[1].clone(), verts[2].clone()], bary, centre,
-                px as u32, py as u32, prim_index, targets, depth_target, scissor, occlusion_counter, front_is_front,
+                px as u32, py as u32, prim_index, targets, depth_target, ctx.scissor, occlusion_counter, front_is_front,
             );
         }
     }
