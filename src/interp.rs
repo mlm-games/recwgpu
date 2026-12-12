@@ -298,7 +298,9 @@ impl Val {
             Val::U64(v) => *v != 0,
             Val::F32(v) => *v != 0.0,
             Val::F64(v) => *v != 0.0,
-            _ => panic!("recwgpu interp: expected bool, got {self:?}"),
+            Val::Vec(v) => v.first().map(|x| x.as_bool()).unwrap_or(false),
+            Val::Mat { elems, .. } => elems.first().map(|x| x.as_bool()).unwrap_or(false),
+            _ => false,
         }
     }
 
@@ -311,7 +313,9 @@ impl Val {
             Val::I64(v) => *v as f64,
             Val::U64(v) => *v as f64,
             Val::Bool(b) => if *b { 1.0 } else { 0.0 },
-            _ => panic!("recwgpu interp: expected numeric scalar, got {self:?}"),
+            Val::Vec(v) => v.first().map(|x| x.as_f64()).unwrap_or(0.0),
+            Val::Mat { elems, .. } => elems.first().map(|x| x.as_f64()).unwrap_or(0.0),
+            _ => 0.0,
         }
     }
 
@@ -328,7 +332,9 @@ impl Val {
             Val::F32(v) => *v as i64,
             Val::F64(v) => *v as i64,
             Val::Bool(b) => *b as i64,
-            _ => panic!("recwgpu interp: expected int scalar, got {self:?}"),
+            Val::Vec(v) => v.first().map(|x| x.as_i64()).unwrap_or(0),
+            Val::Mat { elems, .. } => elems.first().map(|x| x.as_i64()).unwrap_or(0),
+            _ => 0,
         }
     }
 
@@ -341,7 +347,9 @@ impl Val {
             Val::F32(v) => *v as u64,
             Val::F64(v) => *v as u64,
             Val::Bool(b) => *b as u64,
-            _ => panic!("recwgpu interp: expected uint scalar, got {self:?}"),
+            Val::Vec(v) => v.first().map(|x| x.as_u64()).unwrap_or(0),
+            Val::Mat { elems, .. } => elems.first().map(|x| x.as_u64()).unwrap_or(0),
+            _ => 0,
         }
     }
 
@@ -809,7 +817,11 @@ impl Runner {
             Statement::Store { pointer, value } => {
                 let ptr = match self.eval(Some(frame_id), arena, *pointer) {
                     Val::Ptr(p) => p,
-                    other => panic!("recwgpu interp: store pointer is {other:?}"),
+                    other => {
+                        log::warn!("recwgpu interp: store to non-pointer {other:?}, skipping");
+                        self.clear_cache(frame_id);
+                        return Flow::Normal;
+                    }
                 };
                 let v = self.eval(Some(frame_id), arena, *value);
                 let pointee = ptr_pointee(&module, &ptr.ty);
@@ -829,7 +841,14 @@ impl Runner {
             Statement::Atomic { pointer, fun, value, result } => {
                 let ptr = match self.eval(Some(frame_id), arena, *pointer) {
                     Val::Ptr(p) => p,
-                    other => panic!("recwgpu interp: atomic pointer is {other:?}"),
+                    other => {
+                        log::warn!("recwgpu interp: atomic on non-pointer {other:?}, skipping");
+                        if let Some(rh) = result {
+                            self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.atomic_results.insert(rh.index(), Val::U32(0)));
+                        }
+                        self.clear_cache(frame_id);
+                        return Flow::Normal;
+                    }
                 };
                 let val = self.eval(Some(frame_id), arena, *value);
                 let old = self.atomic_rmw(&ptr, *fun, &val, arena, frame_id);
@@ -838,7 +857,7 @@ impl Runner {
                         naga::ir::AtomicFunction::Exchange { compare: Some(_) } => old,
                         _ => old,
                     };
-                    self.frames.borrow_mut().get_mut(&frame_id).unwrap().atomic_results.insert(rh.index(), stored);
+                    self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.atomic_results.insert(rh.index(), stored));
                 }
                 self.clear_cache(frame_id);
                 Flow::Normal
@@ -855,11 +874,15 @@ impl Runner {
             Statement::WorkGroupUniformLoad { pointer, result } => {
                 let ptr = match self.eval(Some(frame_id), arena, *pointer) {
                     Val::Ptr(p) => p,
-                    other => panic!("recwgpu interp: wg uniform load pointer is {other:?}"),
+                    other => {
+                        log::warn!("recwgpu interp: workgroupUniformLoad of non-pointer {other:?}");
+                        self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.wg_load_results.insert(result.index(), Val::U32(0)));
+                        return Flow::Normal;
+                    }
                 };
                 let pointee = ptr_pointee(&module, &ptr.ty);
                 let v = decode_value(&module, pointee, &ptr.backing, ptr.offset, ptr.space);
-                self.frames.borrow_mut().get_mut(&frame_id).unwrap().wg_load_results.insert(result.index(), v);
+                self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.wg_load_results.insert(result.index(), v));
                 Flow::Normal
             }
             Statement::Call { function, arguments, result } => {
@@ -880,7 +903,10 @@ impl Runner {
                 }
                 Flow::Normal
             }
-            other => panic!("recwgpu interp: unsupported statement {other:?}"),
+            other => {
+                log::warn!("recwgpu interp: unsupported statement {other:?}, skipping");
+                Flow::Normal
+            }
         }
     }
 
@@ -986,12 +1012,16 @@ impl Runner {
                 Val::Vec(out)
             }
             Expression::FunctionArgument(i) => {
-                let fid = frame_id.expect("recwgpu interp: FunctionArgument outside function");
-                self.frames.borrow()[&fid].args[*i as usize].clone()
+                let Some(fid) = frame_id else { return Val::U32(0) };
+                self.frames
+                    .borrow()
+                    .get(&fid)
+                    .and_then(|f| f.args.get(*i as usize).cloned())
+                    .unwrap_or(Val::U32(0))
             }
             Expression::GlobalVariable(g) => self.global_value(*g),
             Expression::LocalVariable(l) => {
-                let fid = frame_id.expect("recwgpu interp: LocalVariable outside function");
+                let Some(fid) = frame_id else { return Val::U32(0) };
                 let (bytes, func_key) = {
                     let frames = self.frames.borrow();
                     let frame = &frames[&fid];
@@ -1009,7 +1039,10 @@ impl Runner {
             Expression::Load { pointer } => {
                 let ptr = match self.eval(frame_id, arena, *pointer) {
                     Val::Ptr(p) => p,
-                    other => panic!("recwgpu interp: load of non-pointer {other:?}"),
+                    other => {
+                        log::warn!("recwgpu interp: load of non-pointer {other:?}, reading zero");
+                        return Val::U32(0);
+                    }
                 };
                 let pointee = ptr_pointee(&module, &ptr.ty);
                 decode_value(&module, pointee, &ptr.backing, ptr.offset, ptr.space)
@@ -1108,33 +1141,36 @@ impl Runner {
                 bitcast_op(&module, *ty, &v)
             }
             Expression::CallResult(f) => {
-                let fid = frame_id.expect("recwgpu interp: CallResult outside function");
-                self.frames.borrow()[&fid]
-                    .call_results
-                    .get(&f.index())
-                    .cloned()
-                    .unwrap_or_else(|| panic!("recwgpu interp: CallResult for function {} before call", f.index()))
+                let Some(fid) = frame_id else { return Val::U32(0) };
+                self.frames
+                    .borrow()
+                    .get(&fid)
+                    .and_then(|fr| fr.call_results.get(&f.index()).cloned())
+                    .unwrap_or(Val::U32(0))
             }
             Expression::AtomicResult { .. } => {
-                let fid = frame_id.expect("recwgpu interp: AtomicResult outside function");
-                self.frames.borrow()[&fid]
-                    .atomic_results
-                    .get(&h.index())
-                    .cloned()
-                    .unwrap_or_else(|| panic!("recwgpu interp: AtomicResult evaluated before atomic statement"))
+                let Some(fid) = frame_id else { return Val::U32(0) };
+                self.frames
+                    .borrow()
+                    .get(&fid)
+                    .and_then(|fr| fr.atomic_results.get(&h.index()).cloned())
+                    .unwrap_or(Val::U32(0))
             }
             Expression::WorkGroupUniformLoadResult { .. } => {
-                let fid = frame_id.expect("recwgpu interp: WorkGroupUniformLoadResult outside function");
-                self.frames.borrow()[&fid]
-                    .wg_load_results
-                    .get(&h.index())
-                    .cloned()
-                    .unwrap_or_else(|| panic!("recwgpu interp: WorkGroupUniformLoadResult before load"))
+                let Some(fid) = frame_id else { return Val::U32(0) };
+                self.frames
+                    .borrow()
+                    .get(&fid)
+                    .and_then(|fr| fr.wg_load_results.get(&h.index()).cloned())
+                    .unwrap_or(Val::U32(0))
             }
             Expression::ArrayLength(ptr_expr) => {
                 let ptr = match self.eval(frame_id, arena, *ptr_expr) {
                     Val::Ptr(p) => p,
-                    other => panic!("recwgpu interp: ArrayLength of non-pointer {other:?}"),
+                    other => {
+                        log::warn!("recwgpu interp: ArrayLength of non-pointer {other:?}");
+                        return Val::U32(0);
+                    }
                 };
                 let pointee = ptr_pointee(&module, &ptr.ty);
                 let stride = match pointee {
@@ -1144,7 +1180,10 @@ impl Runner {
                 let remaining = ptr.backing.len().saturating_sub(ptr.offset);
                 Val::U32((remaining / stride.max(1)) as u32)
             }
-            other => panic!("recwgpu interp: unsupported expression {other:?}"),
+            other => {
+                log::warn!("recwgpu interp: unsupported expression {other:?}, evaluating to zero");
+                Val::U32(0)
+            }
         }
     }
 
@@ -1184,14 +1223,20 @@ impl Runner {
                 let (new_offset, new_ty) = ptr_access(&module, &ptr, index, _is_index);
                 Val::Ptr(PtrVal { offset: new_offset, ty: new_ty, ..ptr })
             }
-            Val::Vec(elems) => elems[index].clone(),
+            Val::Vec(elems) => elems.get(index).cloned().unwrap_or(Val::U32(0)),
             Val::Mat { elems, rows, .. } => {
                 let rows = rows as usize;
-                Val::Vec(elems[index * rows..(index + 1) * rows].to_vec())
+                elems
+                    .get(index * rows..(index + 1) * rows)
+                    .map(|s| Val::Vec(s.to_vec()))
+                    .unwrap_or(Val::U32(0))
             }
-            Val::Arr(elems) => elems[index].clone(),
-            Val::Struct(fields) => fields[index].clone(),
-            other => panic!("recwgpu interp: access on {other:?}"),
+            Val::Arr(elems) => elems.get(index).cloned().unwrap_or(Val::U32(0)),
+            Val::Struct(fields) => fields.get(index).cloned().unwrap_or(Val::U32(0)),
+            other => {
+                log::warn!("recwgpu interp: access on non-indexable {other:?}");
+                Val::U32(0)
+            }
         }
     }
 
@@ -1201,34 +1246,49 @@ impl Runner {
         let pointee = pointee_handle(&module, global.ty);
         match global.space {
             AddressSpace::Handle => {
-                let binding = global.binding.as_ref().expect("recwgpu interp: handle global without binding");
-                let res = self
-                    .shared
-                    .bindings
-                    .get(binding.group, binding.binding)
-                    .unwrap_or_else(|| panic!("recwgpu interp: missing binding {}:{}", binding.group, binding.binding));
+                let dummy_for_type = |module: &Module, ty: Handle<naga::ir::Type>| -> Val {
+                    match &module.types[ty].inner {
+                        naga::ir::TypeInner::Sampler { .. } => Val::Sampler(crate::texture::dummy_sampler()),
+                        _ => Val::Texture(crate::texture::dummy_texture_view()),
+                    }
+                };
+                let Some(binding) = &global.binding else {
+                    warn_once_missing_binding();
+                    return dummy_for_type(&module, pointee);
+                };
+                let Some(res) = self.shared.bindings.get(binding.group, binding.binding) else {
+                    warn_once_missing_binding();
+                    return dummy_for_type(&module, pointee);
+                };
                 match res {
                     BoundResource::TextureView(v) => Val::Texture(v.clone()),
                     BoundResource::Sampler(s) => Val::Sampler(s.clone()),
-                    BoundResource::Buffer { .. } => panic!("recwgpu interp: buffer bound to handle global"),
+                    BoundResource::Buffer { .. } => {
+                        log::warn!("recwgpu interp: buffer bound to handle global, using dummy");
+                        dummy_for_type(&module, pointee)
+                    }
                 }
             }
             AddressSpace::Storage { .. } | AddressSpace::Uniform => {
                 let space = Space::from_addr(global.space);
                 if let Some(binding) = &global.binding {
-                    let res = self
-                        .shared
-                        .bindings
-                        .get(binding.group, binding.binding)
-                        .unwrap_or_else(|| panic!("recwgpu interp: missing binding {}:{}", binding.group, binding.binding));
-                    match res {
-                        BoundResource::Buffer { buffer, offset, .. } => Val::Ptr(PtrVal {
+                    match self.shared.bindings.get(binding.group, binding.binding) {
+                        Some(BoundResource::Buffer { buffer, offset, .. }) => Val::Ptr(PtrVal {
                             backing: Backing::Buffer(buffer.clone(), *offset),
                             offset: 0,
                             ty: PtrTy::Handle(pointee),
                             space,
                         }),
-                        _ => panic!("recwgpu interp: non-buffer bound to storage/uniform global"),
+                        _ => {
+                            warn_once_missing_binding();
+                            let size = type_layout(&module, pointee, space).1.max(64);
+                            Val::Ptr(PtrVal {
+                                backing: Backing::Bytes(Arc::new(Mutex::new(vec![0u8; size]))),
+                                offset: 0,
+                                ty: PtrTy::Handle(pointee),
+                                space,
+                            })
+                        }
                     }
                 } else {
                     let size = type_layout(&module, pointee, space).1;
@@ -1269,9 +1329,22 @@ impl Runner {
                 ty: PtrTy::Handle(pointee),
                 space: Space::Uniform,
             }),
-            AddressSpace::Function => panic!("recwgpu interp: function-space global"),
-            _ => panic!("recwgpu interp: unsupported address space {:?}", global.space),
+            AddressSpace::Function => {
+                log::warn!("recwgpu interp: function-space global, reading zero");
+                Val::U32(0)
+            }
+            _ => {
+                log::warn!("recwgpu interp: unsupported address space {:?}", global.space);
+                Val::U32(0)
+            }
         }
+    }
+}
+
+fn warn_once_missing_binding() {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log::warn!("recwgpu interp: shader binding not set for this draw; using zero/dummy resource");
     }
 }
 
@@ -1410,7 +1483,10 @@ fn decode_handle(module: &Module, h: Handle<naga::ir::Type>, backing: &Backing, 
                     .collect(),
             )
         }
-        other => panic!("recwgpu interp: decode unsupported type {other:?}"),
+        other => {
+            log::warn!("recwgpu interp: decode unsupported type {other:?}, reading zero");
+            Val::U32(0)
+        }
     }
 }
 
@@ -1487,7 +1563,9 @@ fn encode_handle(module: &Module, h: Handle<naga::ir::Type>, v: &Val, backing: &
                 }
             }
         }
-        other => panic!("recwgpu interp: encode unsupported type {other:?}"),
+        other => {
+            log::warn!("recwgpu interp: encode unsupported type {other:?}, ignoring");
+        }
     }
 }
 
@@ -1617,7 +1695,11 @@ pub fn ptr_access(module: &Module, ptr: &PtrVal, index: usize, is_index: bool) -
                 let TypeInner::Struct { members, .. } = &module.types[h].inner else { unreachable!() };
                 (ptr.offset + offsets[index], PtrTy::Handle(members[index].ty))
             }
-            other => panic!("recwgpu interp: ptr access on {other:?}"),
+            TypeInner::Scalar(s) => (
+                ptr.offset + index * s.width as usize,
+                PtrTy::ValuePointer { size: None, scalar: *s },
+            ),
+            _ => (ptr.offset, ptr.ty.clone()),
         },
     }
 }
@@ -1806,7 +1888,7 @@ fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
             LogicalAnd | And => a && b,
             LogicalOr | InclusiveOr => a || b,
             ExclusiveOr => a ^ b,
-            _ => panic!("recwgpu interp: bool binary {op:?}"),
+            _ => false,
         });
     }
     match op {
@@ -1935,6 +2017,12 @@ pub fn relational_op(fun: RelationalFunction, v: &Val) -> Val {
 pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: Option<&Val>, module: &Module) -> Val {
     use MathFunction::*;
     let zero = || Val::F32(0.0);
+    let b_owned = b.cloned().unwrap_or_else(|| Val::U32(0));
+    let b = Some(&b_owned);
+    let pad3 = |mut v: Vec<Val>| -> Vec<Val> {
+        v.resize(3, Val::F32(0.0));
+        v
+    };
     match fun {
         Dot => {
             let ae = a.flat_scalars();
@@ -1959,8 +2047,8 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
             Val::I32(acc)
         }
         Cross => {
-            let x = a.flat_scalars();
-            let y = b.unwrap().flat_scalars();
+            let x = pad3(a.flat_scalars());
+            let y = pad3(b.unwrap().flat_scalars());
             Val::Vec(vec![
                 binary_op(BinaryOperator::Subtract, &binary_op(BinaryOperator::Multiply, &x[1], &y[2]), &binary_op(BinaryOperator::Multiply, &x[2], &y[1])),
                 binary_op(BinaryOperator::Subtract, &binary_op(BinaryOperator::Multiply, &x[2], &y[0]), &binary_op(BinaryOperator::Multiply, &x[0], &y[2])),
@@ -1979,7 +2067,8 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
             let be = b.unwrap().flat_scalars();
             let mut acc = 0f64;
             for (x, y) in ae.iter().zip(be.iter()) { let dd = x.as_f64() - y.as_f64(); acc += dd * dd; }
-            scalar_convert(&Val::F64(acc.sqrt()), ae[0].scalar_kind(), ae[0].scalar_width())
+            let inst = ae.first().cloned().unwrap_or_else(zero);
+            scalar_convert(&Val::F64(acc.sqrt()), inst.scalar_kind(), inst.scalar_width())
         }
         Normalize => {
             let e = a.flat_scalars();
@@ -1996,13 +2085,15 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
         }
         Reflect => {
             let i = a.flat_scalars();
-            let n = b.unwrap().flat_scalars();
+            let mut n = b.unwrap().flat_scalars();
+            n.resize(i.len(), Val::F32(0.0));
             let dot: f64 = i.iter().zip(n.iter()).map(|(x, y)| x.as_f64() * y.as_f64()).sum();
             Val::Vec(i.iter().enumerate().map(|(idx, x)| scalar_convert(&Val::F64(x.as_f64() - 2.0 * dot * n[idx].as_f64()), x.scalar_kind(), x.scalar_width())).collect())
         }
         Refract => {
             let i = a.flat_scalars();
-            let n = b.unwrap().flat_scalars();
+            let mut n = b.unwrap().flat_scalars();
+            n.resize(i.len(), Val::F32(0.0));
             let eta = c.map(|v| v.as_f64()).unwrap_or(1.0);
             let dot: f64 = i.iter().zip(n.iter()).map(|(x, y)| x.as_f64() * y.as_f64()).sum();
             let k = 1.0 - eta * eta * (1.0 - dot * dot);
@@ -2212,6 +2303,8 @@ fn unpack_op(fun: MathFunction, a: &Val) -> Val {
 
 fn extract_bits(x: &Val, off: u32, cnt: u32) -> Val {
     let v = x.as_u64();
+    let off = off.min(63);
+    let cnt = cnt.min(64);
     let mask = if cnt >= 64 { u64::MAX } else if cnt == 0 { 0 } else { (1u64 << cnt) - 1 };
     let r = (v >> off) & mask;
     if x.scalar_kind() == ScalarKind::Sint {
@@ -2224,6 +2317,8 @@ fn extract_bits(x: &Val, off: u32, cnt: u32) -> Val {
 
 fn insert_bits(base: &Val, ins: &Val, off: u32, cnt: u32) -> Val {
     let mut v = base.as_u64();
+    let off = off.min(63);
+    let cnt = cnt.min(64);
     let mask = if cnt >= 64 { u64::MAX } else { ((1u64 << cnt) - 1) << off };
     v = (v & !mask) | ((ins.as_u64() << off) & mask);
     if base.scalar_kind() == ScalarKind::Sint { Val::I32(v as i32) } else { Val::U32(v as u32) }

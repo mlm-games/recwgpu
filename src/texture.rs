@@ -214,6 +214,124 @@ pub fn decode_texel_linear(format: wgpu::TextureFormat, bytes: &[u8]) -> [f32; 4
     }
 }
 
+fn rgb565(c: u16) -> [u8; 3] {
+    let r = ((c >> 11) & 31) as u8;
+    let g = ((c >> 5) & 63) as u8;
+    let b = (c & 31) as u8;
+    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+}
+
+fn bc_color(
+    block: &[u8],
+    tx: u32,
+    ty: u32,
+    force_four_color: bool,
+    has_alpha: bool,
+) -> [f32; 4] {
+    let get = |i: usize| block.get(i).copied().unwrap_or(0);
+    let c0 = u16::from_le_bytes([get(0), get(1)]);
+    let c1 = u16::from_le_bytes([get(2), get(3)]);
+    let indices = u32::from_le_bytes([get(4), get(5), get(6), get(7)]);
+    let idx = (indices >> ((ty * 4 + tx) * 2)) & 3;
+    let e0 = rgb565(c0);
+    let e1 = rgb565(c1);
+    let mix = |a: u8, b: u8, wa: u32, wb: u32| -> f32 {
+        ((a as u32 * wa + b as u32 * wb) / (wa + wb)) as f32 / 255.0
+    };
+    let alpha = 255u8;
+    let (r, g, b) = match idx {
+        0 => (e0[0] as f32 / 255.0, e0[1] as f32 / 255.0, e0[2] as f32 / 255.0),
+        1 => (e1[0] as f32 / 255.0, e1[1] as f32 / 255.0, e1[2] as f32 / 255.0),
+        2 => (
+            mix(e0[0], e1[0], 2, 1),
+            mix(e0[1], e1[1], 2, 1),
+            mix(e0[2], e1[2], 2, 1),
+        ),
+        _ => {
+            if force_four_color || c0 > c1 {
+                (
+                    mix(e0[0], e1[0], 1, 2),
+                    mix(e0[1], e1[1], 1, 2),
+                    mix(e0[2], e1[2], 1, 2),
+                )
+            } else if has_alpha {
+                return [0.0, 0.0, 0.0, 0.0];
+            } else {
+                (
+                    mix(e0[0], e1[0], 1, 1),
+                    mix(e0[1], e1[1], 1, 1),
+                    mix(e0[2], e1[2], 1, 1),
+                )
+            }
+        }
+    };
+    [r, g, b, alpha as f32 / 255.0]
+}
+
+fn bc_alpha_value(block: &[u8], tx: u32, ty: u32) -> u8 {
+    let a0 = block.first().copied().unwrap_or(0) as u32;
+    let a1 = block.get(1).copied().unwrap_or(0) as u32;
+    let mut idx48: u64 = 0;
+    for i in 0..6 {
+        idx48 |= (block.get(2 + i).copied().unwrap_or(0) as u64) << (i * 8);
+    }
+    let idx = (idx48 >> ((ty * 4 + tx) * 3)) & 7;
+    let table: [u32; 8] = if a0 > a1 {
+        [a0, a1, (6 * a0 + a1) / 7, (5 * a0 + 2 * a1) / 7, (4 * a0 + 3 * a1) / 7, (3 * a0 + 4 * a1) / 7, (2 * a0 + 5 * a1) / 7, (a0 + 6 * a1) / 7]
+    } else {
+        [a0, a1, (4 * a0 + a1) / 5, (3 * a0 + 2 * a1) / 5, (2 * a0 + 3 * a1) / 5, (a0 + 4 * a1) / 5, 0, 255]
+    };
+    table[idx as usize].min(255) as u8
+}
+
+/// Decode one texel of a BC block. `block` is the full compressed block
+/// (8 or 16 bytes); tx/ty are the texel position inside the 4x4 block.
+/// Returns encoded-space values; caller applies sRGB conversion if needed.
+pub fn decode_bc_texel(format: wgpu::TextureFormat, block: &[u8], tx: u32, ty: u32) -> [f32; 4] {
+    use wgpu::TextureFormat::*;
+    match format {
+        Bc1RgbaUnorm | Bc1RgbaUnormSrgb => bc_color(block, tx, ty, false, true),
+        Bc2RgbaUnorm | Bc2RgbaUnormSrgb => {
+            let nibble = block.get(((ty * 4 + tx) / 2) as usize).copied().unwrap_or(0);
+            let a4 = if (tx + ty * 4) % 2 == 0 { nibble & 0x0f } else { nibble >> 4 };
+            let a = (a4 * 17) as f32 / 255.0;
+            let mut c = bc_color(&block[8..], tx, ty, true, false);
+            c[3] = a;
+            c
+        }
+        Bc3RgbaUnorm | Bc3RgbaUnormSrgb => {
+            let a = bc_alpha_value(block, tx, ty) as f32 / 255.0;
+            let mut c = bc_color(&block[8..], tx, ty, true, false);
+            c[3] = a;
+            c
+        }
+        Bc4RUnorm => {
+            let v = bc_alpha_value(block, tx, ty) as f32 / 255.0;
+            [v, 0.0, 0.0, 1.0]
+        }
+        Bc4RSnorm => {
+            let v = bc_alpha_value(block, tx, ty) as i8 as f32 / 127.0;
+            [v, 0.0, 0.0, 1.0]
+        }
+        Bc5RgUnorm => {
+            let x = bc_alpha_value(block, tx, ty) as f32 / 255.0;
+            let y = bc_alpha_value(&block[8..], tx, ty) as f32 / 255.0;
+            [x, y, 0.0, 1.0]
+        }
+        Bc5RgSnorm => {
+            let x = bc_alpha_value(block, tx, ty) as i8 as f32 / 127.0;
+            let y = bc_alpha_value(&block[8..], tx, ty) as i8 as f32 / 127.0;
+            [x, y, 0.0, 1.0]
+        }
+        _ => {
+            if !BC_LOGGED.swap(true, Ordering::SeqCst) {
+                eprintln!("recwgpu: BC decode for {format:?} not implemented; returning magenta");
+            }
+            [1.0, 0.0, 1.0, 1.0]
+        }
+    }
+}
+
 pub fn decode_texel_raw_f32(format: wgpu::TextureFormat, b: &[u8]) -> [f32; 4] {
     use wgpu::TextureFormat::*;
     let u8v = |i: usize| b.get(i).copied().unwrap_or(0) as f32 / 255.0;
@@ -377,17 +495,62 @@ pub fn encode_texel_raw(format: wgpu::TextureFormat, v: [f32; 4]) -> Vec<u8> {
     }
 }
 
+pub(crate) fn dummy_texture_view() -> Arc<TextureViewInner> {
+    static DUMMY: std::sync::OnceLock<Arc<TextureViewInner>> = std::sync::OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            let tex = crate::objects::make_texture_inner(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            crate::objects::make_view_inner(tex, &wgpu::TextureViewDescriptor::default())
+        })
+        .clone()
+}
+
+pub(crate) fn dummy_sampler() -> Arc<SamplerInner> {
+    static DUMMY: std::sync::OnceLock<Arc<SamplerInner>> = std::sync::OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            Arc::new(SamplerInner {
+                address_u: wgpu::AddressMode::ClampToEdge,
+                address_v: wgpu::AddressMode::ClampToEdge,
+                address_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                lod_min_clamp: 0.0,
+                lod_max_clamp: 0.0,
+                compare: None,
+            })
+        })
+        .clone()
+}
+
 fn view_of(v: &Val) -> Arc<TextureViewInner> {
     match v {
         Val::Texture(t) => t.clone(),
-        other => panic!("recwgpu texture: expected texture value, got {other:?}"),
+        other => {
+            log::warn!("recwgpu texture: expected texture value, got {other:?}; using dummy");
+            dummy_texture_view()
+        }
     }
 }
 
 fn sampler_of(v: &Val) -> Arc<SamplerInner> {
     match v {
         Val::Sampler(s) => s.clone(),
-        other => panic!("recwgpu texture: expected sampler value, got {other:?}"),
+        other => {
+            log::warn!("recwgpu texture: expected sampler value, got {other:?}; using dummy");
+            dummy_sampler()
+        }
     }
 }
 
@@ -476,6 +639,33 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
 }
 
 pub fn fetch_texel_linear(view: &TextureViewInner, mip: u32, x: i32, y: i32, layer: i32, sampler: Option<&SamplerInner>) -> [f32; 4] {
+    if is_bc(view.format) {
+        let (lw, lh, _) = view.texture.level_dims(view.base_mip_level + mip);
+        let (wx, wy) = match sampler {
+            Some(s) => (
+                wrap_index(x, lw as i32, s.address_u),
+                wrap_index(y, lh as i32, s.address_v),
+            ),
+            None => (
+                Some(x.clamp(0, lw as i32 - 1)),
+                Some(y.clamp(0, lh as i32 - 1)),
+            ),
+        };
+        let (Some(wx), Some(wy)) = (wx, wy) else {
+            return [0.0, 0.0, 0.0, 0.0];
+        };
+        return match fetch_texel_bytes(view, mip, wx, wy, layer, sampler, false) {
+            Some(block) => {
+                let raw = decode_bc_texel(view.format, &block, (wx % 4) as u32, (wy % 4) as u32);
+                if is_srgb(view.format) {
+                    [srgb_to_linear(raw[0]), srgb_to_linear(raw[1]), srgb_to_linear(raw[2]), raw[3]]
+                } else {
+                    raw
+                }
+            }
+            None => [0.0, 0.0, 0.0, 0.0],
+        };
+    }
     match fetch_texel_bytes(view, mip, x, y, layer, sampler, false) {
         Some(bytes) => decode_texel_linear(view.format, &bytes),
         None => [0.0, 0.0, 0.0, 0.0],
@@ -688,6 +878,18 @@ pub fn image_load(img: &Val, coord: &Val, layer: Option<i32>, mip: u32, _sample:
     let y = elems.get(1).map(|v| v.as_i64()).unwrap_or(0) as i32;
     let bytes = fetch_texel_bytes(&view, mip, x, y, layer.unwrap_or(0), None, false)
         .unwrap_or_else(|| vec![0u8; texel_bytes(view.format)]);
+    if is_bc(view.format) {
+        let (lw, lh, _) = view.texture.level_dims(view.base_mip_level + mip);
+        let cx = x.clamp(0, lw as i32 - 1).max(0);
+        let cy = y.clamp(0, lh as i32 - 1).max(0);
+        let raw = decode_bc_texel(view.format, &bytes, (cx % 4) as u32, (cy % 4) as u32);
+        let v = if is_srgb(view.format) {
+            [srgb_to_linear(raw[0]), srgb_to_linear(raw[1]), srgb_to_linear(raw[2]), raw[3]]
+        } else {
+            raw
+        };
+        return Val::Vec(v.iter().map(|x| Val::F32(*x)).collect());
+    }
     texel_to_val(view.format, &bytes)
 }
 

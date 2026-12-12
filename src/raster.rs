@@ -282,7 +282,7 @@ pub(crate) fn build_io(
                 .map(|m| build_io(module, m.ty, m.binding.as_ref(), resolver))
                 .collect(),
         ),
-        _ => panic!("recwgpu: IO value without binding for non-struct type"),
+        _ => zero_val(module, ty),
     }
 }
 
@@ -628,7 +628,19 @@ fn decode_vertex_attr(format: wgpu::VertexFormat, bytes: &[u8]) -> Val {
         Snorm16x4 => Val::Vec((0..4).map(|i| Val::F32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 32767.0)).collect()),
         Float16x2 => Val::Vec((0..2).map(|i| Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)])))).collect()),
         Float16x4 => Val::Vec((0..4).map(|i| Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)])))).collect()),
-        _ => panic!("recwgpu: unsupported vertex format {format:?}"),
+        Unorm10_10_10_2 => {
+            let v = u32v(0);
+            Val::Vec(vec![
+                Val::F32(((v & 0x3ff) as f32) / 1023.0),
+                Val::F32((((v >> 10) & 0x3ff) as f32) / 1023.0),
+                Val::F32((((v >> 20) & 0x3ff) as f32) / 1023.0),
+                Val::F32((((v >> 30) & 0x3) as f32) / 3.0),
+            ])
+        }
+        _ => {
+            log::warn!("recwgpu: unsupported vertex format {format:?}, decoding as float zeros");
+            Val::Vec(vec![Val::F32(0.0); 4])
+        }
     }
 }
 
@@ -795,6 +807,11 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
         }
     }
     rasterize_collected(state, &collected, &targets, depth_target.as_ref(), &occlusion_counter);
+    for att in pass.desc.color_attachments.iter().flatten() {
+        if let Some(resolve) = &att.resolve_target {
+            resolve_msaa(&att.view, resolve);
+        }
+    }
     if let Some((qs, idx)) = &pass.occlusion_query {
         let mut data = qs.data.lock().unwrap();
         if (*idx as usize) < data.len() {
@@ -804,6 +821,57 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
         let mut data = qs.data.lock().unwrap();
         if !data.is_empty() {
             data[0] = occlusion_counter.load(Ordering::SeqCst);
+        }
+    }
+}
+
+fn resolve_msaa(src: &Arc<TextureViewInner>, dst: &Arc<TextureViewInner>) {
+    if src.texture.sample_count <= 1 {
+        return;
+    }
+    let (Some(src_level), Some(dst_level)) = (
+        src.texture.level(src.base_mip_level),
+        dst.texture.level(dst.base_mip_level),
+    ) else {
+        return;
+    };
+    let (w, h, depth) = src.texture.level_dims(src.base_mip_level);
+    let plane_bytes = level_byte_size(src.texture.format, w, h, depth);
+    let src_data = src_level.data.lock().unwrap();
+    let mut dst_data = dst_level.data.lock().unwrap();
+    let src_layer_stride = plane_layout(src.texture.format, wgpu::TextureAspect::All, w, h).storage_layer_stride;
+    let dst_pl = plane_layout(dst.texture.format, wgpu::TextureAspect::All, w, h);
+    if src.texture.format == dst.texture.format {
+        for layer in 0..depth.min(dst_level.depth_layers) {
+            let s_off = src.base_array_layer as usize * src_layer_stride + layer as usize * src_layer_stride;
+            let d_off = dst.base_array_layer as usize * dst_pl.storage_layer_stride + layer as usize * dst_pl.storage_layer_stride;
+            let copy_len = plane_bytes / depth.max(1) as usize;
+            if s_off + copy_len <= src_data.len() && d_off + copy_len <= dst_data.len() {
+                dst_data[d_off..d_off + copy_len].copy_from_slice(&src_data[s_off..s_off + copy_len]);
+            }
+        }
+    } else {
+        let (bw, bh) = format_block_dims(src.texture.format);
+        for layer in 0..depth.min(dst_level.depth_layers) {
+            for by in 0..h.div_ceil(bh) {
+                for bx in 0..w.div_ceil(bw) {
+                    let s_off = (src.base_array_layer + layer) as usize * src_layer_stride
+                        + by as usize * plane_layout(src.texture.format, wgpu::TextureAspect::All, w, h).storage_row_bytes
+                        + bx as usize * texel_bytes(src.texture.format);
+                    if s_off + texel_bytes(src.texture.format) > src_data.len() {
+                        continue;
+                    }
+                    let linear = tex::decode_texel_linear(src.texture.format, &src_data[s_off..s_off + texel_bytes(src.texture.format)]);
+                    let encoded = tex::encode_texel_linear(dst.texture.format, linear);
+                    let d_off = (dst.base_array_layer + layer) as usize * dst_pl.storage_layer_stride
+                        + by as usize * dst_pl.storage_row_bytes
+                        + bx as usize * texel_bytes(dst.texture.format);
+                    let end = (d_off + encoded.len()).min(dst_data.len());
+                    if d_off < dst_data.len() && end > d_off {
+                        dst_data[d_off..end].copy_from_slice(&encoded[..end - d_off]);
+                    }
+                }
+            }
         }
     }
 }
