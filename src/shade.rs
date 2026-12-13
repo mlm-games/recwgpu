@@ -965,6 +965,65 @@ fn execute_tile_batch(
         Vec::new()
     };
     let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+    if has_deriv && batch_jit.has_batch_capture() {
+        let mut outside_coords: Vec<(i64, i64)> = Vec::new();
+        for pix in pixels.iter().flatten() {
+            for (nx, ny) in [(pix.px as i64 + 1, pix.py as i64), (pix.px as i64, pix.py as i64 + 1)] {
+                let inside = pixels.iter().flatten().any(|pp| pp.px as i64 == nx && pp.py as i64 == ny);
+                if !inside && !outside_coords.contains(&(nx, ny)) {
+                    outside_coords.push((nx, ny));
+                }
+            }
+        }
+        if !outside_coords.is_empty() {
+            thread_local! {
+                static OUTSIDE_PACKETS: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+            }
+            OUTSIDE_PACKETS.with(|packets| {
+                let mut packets = packets.borrow_mut();
+                packets.clear();
+                packets.resize(in_slots * 4, 0);
+                for lane in 0..4usize {
+                    let (nx, ny) = outside_coords[lane.min(outside_coords.len() - 1)];
+                    let packet = &mut packets[lane * in_slots..(lane + 1) * in_slots];
+                    if let Some(t) = template {
+                        let n = t.words.len().min(packet.len());
+                        packet[..n].copy_from_slice(&t.words[..n]);
+                    }
+                    let (bary, _) = bary_at(verts, nx as f32 + 0.5, ny as f32 + 0.5);
+                    let (_, _, depth, den) = centre_at(verts, bary);
+                    let centre = ScreenVert {
+                        x: nx as f32 + 0.5,
+                        y: ny as f32 + 0.5,
+                        depth01: depth,
+                        inv_w: den,
+                        ndc: [0.0, 0.0],
+                        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
+                    };
+                    build_jit_packet(ctx, setup, verts, bary, &centre, nx.max(0) as u32, ny.max(0) as u32, prim_index, front_facing, degenerate, packet, None, None);
+                    scalar_jit.fills_deriv_packets(packet, None);
+                }
+            });
+            TILE_BATCH_SCRATCH.with(|scratch| {
+                let mut g = scratch.borrow_mut();
+                let (_, batch_in, batch_out) = &mut *g;
+                batch_in.clear();
+                batch_in.resize(batch_jit.batch_in_slots(), 0);
+                OUTSIDE_PACKETS.with(|packets| {
+                    let packets = packets.borrow();
+                    transpose(&packets, batch_in);
+                });
+                batch_out.clear();
+                batch_out.resize(batch_jit.batch_out_slots(), 0);
+                if !batch_jit.run_batch4_capture(batch_in, batch_out) {
+                    let decoded = batch_jit.outcome_from_packet_batch(batch_out);
+                    for (lane, &(nx, ny)) in outside_coords.iter().enumerate() {
+                        outside.push(((nx, ny), std::rc::Rc::new(decoded[lane].captures.clone())));
+                    }
+                }
+            });
+        }
+    }
     let mut neighbourhoods: Vec<(std::rc::Rc<Vec<(CaptureKey, Val)>>, std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::with_capacity(4);
     if has_deriv {
         for pix in pixels.iter().flatten() {
@@ -1338,21 +1397,7 @@ fn blend_span_write(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn shade_solid_span(
-    ctx: &DrawCtx,
-    verts: &[ScreenVert; 3],
-    outcome: &FragOutcome,
-    x0: u32,
-    x1: u32,
-    py: u32,
-    targets: &[Option<TargetInfo>],
-    depth_target: Option<&TargetInfo>,
-    occlusion_counter: &Arc<AtomicU64>,
-) {
-    if outcome.killed || outcome.failed || x1 <= x0 {
-        return;
-    }
+fn span_pass_runs(ctx: &DrawCtx, depth_target: Option<&TargetInfo>, x0: u32, x1: u32, py: u32) -> Vec<(u32, u32)> {
     let pipeline = &ctx.pipeline;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let stencil_restrict = match (depth_target, pipeline.depth_stencil.as_ref()) {
@@ -1398,11 +1443,174 @@ pub(crate) fn shade_solid_span(
         if let Some(s) = run_start {
             runs.push((s, x1));
         }
-        if runs.is_empty() {
-            return;
-        }
     } else {
         runs.push((x0, x1));
+    }
+    runs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_affine_span_write(
+    target: &TargetInfo,
+    target_state: &wgpu::ColorTargetState,
+    ca: [f32; 4],
+    cb: [f32; 4],
+    xa: i32,
+    xb: i32,
+    blend_constant: wgpu::Color,
+    x0: u32,
+    x1: u32,
+    py: u32,
+) {
+    let tex = &target.tex;
+    if tex::is_bc(tex.format) || tex::is_depth(tex.format) || tex::is_stencil(tex.format) {
+        return;
+    }
+    let lerp = |x: u32| -> [f32; 4] {
+        let t = (x as i32 - xa) as f32 / (xb - xa) as f32;
+        [
+            ca[0] + (cb[0] - ca[0]) * t,
+            ca[1] + (cb[1] - ca[1]) * t,
+            ca[2] + (cb[2] - ca[2]) * t,
+            ca[3] + (cb[3] - ca[3]) * t,
+        ]
+    };
+    if !matches!(tex.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm)
+        || target_state.write_mask != wgpu::ColorWrites::ALL
+        || x1 <= x0
+    {
+        for px in x0..x1 {
+            blend_write(target, target_state, lerp(px), None, blend_constant, px, py);
+        }
+        return;
+    }
+    let enc = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let enc_px = |c: [f32; 4]| -> [u8; 4] {
+        if tex.format == wgpu::TextureFormat::Bgra8Unorm {
+            [enc(c[2]), enc(c[1]), enc(c[0]), enc(c[3])]
+        } else {
+            [enc(c[0]), enc(c[1]), enc(c[2]), enc(c[3])]
+        }
+    };
+    match &target_state.blend {
+        None => {
+            with_texel_segment(target, x0, x1, py, |seg| {
+                for (i, chunk) in seg.chunks_exact_mut(4).enumerate() {
+                    chunk.copy_from_slice(&enc_px(lerp(x0 + i as u32)));
+                }
+            });
+        }
+        Some(blend) => {
+            let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
+                && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            let is_plus = blend.color.src_factor == wgpu::BlendFactor::One
+                && blend.color.dst_factor == wgpu::BlendFactor::One
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::One
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            if is_premult || is_plus {
+                let mode = if is_premult { crate::blend::U8Blend::SrcOverPremult } else { crate::blend::U8Blend::Plus };
+                with_texel_segment(target, x0, x1, py, |seg| {
+                    let mut src_chunk = [0u8; 256];
+                    for (ci, dst_chunk) in seg.chunks_mut(256).enumerate() {
+                        let base_x = x0 + (ci * 64) as u32;
+                        let n = dst_chunk.len() / 4;
+                        for i in 0..n {
+                            src_chunk[i * 4..i * 4 + 4].copy_from_slice(&enc_px(lerp(base_x as u32 + i as u32)));
+                        }
+                        crate::blend::blend_span(dst_chunk, &src_chunk[..dst_chunk.len()], mode);
+                    }
+                });
+            } else {
+                for px in x0..x1 {
+                    blend_write(target, target_state, lerp(px), None, blend_constant, px, py);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_affine_span(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    outcome_a: &FragOutcome,
+    outcome_b: &FragOutcome,
+    xa: i32,
+    xb: i32,
+    x0: u32,
+    x1: u32,
+    py: u32,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    occlusion_counter: &Arc<AtomicU64>,
+) {
+    if outcome_a.killed || outcome_b.killed || outcome_a.failed || outcome_b.failed || x1 <= x0 || xb <= xa {
+        return;
+    }
+    let pipeline = &ctx.pipeline;
+    let runs = span_pass_runs(ctx, depth_target, x0, x1, py);
+    if runs.is_empty() {
+        return;
+    }
+    if let (Some(dt), Some(ds)) = (depth_target, pipeline.depth_stencil.as_ref()) {
+        if ds.depth_write_enabled.unwrap_or(false) {
+            let bias = depth_bias_const(verts, ds, dt.tex.format);
+            for &(rx0, rx1) in &runs {
+                for px in rx0..rx1 {
+                    let d = match (outcome_a.frag_depth, outcome_b.frag_depth) {
+                        (Some(da), Some(db)) => {
+                            let t = (px as i32 - xa) as f32 / (xb - xa) as f32;
+                            da + (db - da) * t
+                        }
+                        _ => {
+                            let (bary, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 0.5);
+                            centre_at(verts, bary).2
+                        }
+                    };
+                    tex::depth_write(&dt.tex, dt.mip, px, py, dt.layer, (d + bias).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+    occlusion_counter.fetch_add(runs.iter().map(|(a, b)| (*b - *a) as u64).sum(), Ordering::Relaxed);
+    let Some(frag) = &pipeline.fragment else { return };
+    for (i, target) in targets.iter().enumerate() {
+        let Some(target) = target else { continue };
+        let Some(state_opt) = frag.targets.get(i) else { continue };
+        let Some(target_state) = state_opt else { continue };
+        let Some(ca) = outcome_a.colors.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| *c) else { continue };
+        let Some(cb) = outcome_b.colors.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| *c) else { continue };
+        for &(rx0, rx1) in &runs {
+            blend_affine_span_write(target, target_state, ca, cb, xa, xb, ctx.blend_constant, rx0, rx1, py);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_solid_span(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    outcome: &FragOutcome,
+    x0: u32,
+    x1: u32,
+    py: u32,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    occlusion_counter: &Arc<AtomicU64>,
+) {
+    if outcome.killed || outcome.failed || x1 <= x0 {
+        return;
+    }
+    let pipeline = &ctx.pipeline;
+    let runs = span_pass_runs(ctx, depth_target, x0, x1, py);
+    if runs.is_empty() {
+        return;
     }
     if let (Some(dt), Some(ds)) = (depth_target, pipeline.depth_stencil.as_ref()) {
         if ds.depth_write_enabled.unwrap_or(false) {

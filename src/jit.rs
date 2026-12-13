@@ -687,6 +687,10 @@ impl CompiledEntry {
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
     }
 
+    pub fn has_batch_capture(&self) -> bool {
+        self.capture_func_ptr != 0
+    }
+
     pub fn run_batch4_capture(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
         let ptr = if self.capture_func_ptr != 0 { self.capture_func_ptr } else { self.batch_func_ptr };
         if ptr == 0 {

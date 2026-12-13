@@ -2349,6 +2349,20 @@ fn solid_samples_targets(ctx: &DrawCtx, targets: &[Option<TargetInfo>], depth_ta
     false
 }
 
+pub(crate) enum SpanFill {
+    Solid { lo: i32, hi: i32, outcome: FragOutcome },
+    Affine { lo: i32, hi: i32, xa: i32, xb: i32, a: FragOutcome, b: FragOutcome },
+}
+
+impl SpanFill {
+    fn range(&self) -> (i32, i32) {
+        match self {
+            SpanFill::Solid { lo, hi, .. } => (*lo, *hi),
+            SpanFill::Affine { lo, hi, .. } => (*lo, *hi),
+        }
+    }
+}
+
 fn probe_row_span(
     ctx: &DrawCtx,
     verts: &[ScreenVert; 3],
@@ -2360,7 +2374,7 @@ fn probe_row_span(
     front_is_front: bool,
     cache: &mut Vec<((i32, i32), FragOutcome)>,
     template: Option<&PacketTemplate>,
-) -> Option<(i32, i32, FragOutcome)> {
+) -> Option<SpanFill> {
     if x1 - x0 < 48 {
         return None;
     }
@@ -2479,15 +2493,53 @@ fn probe_row_span(
         }
     }
     let (bi, bj) = best;
-    if bj <= bi {
+    if bj > bi {
+        let seg_lo = probes[bi];
+        let seg_hi = probes[bj] + 1;
+        if seg_hi - seg_lo >= 8 {
+            return Some(SpanFill::Solid { lo: seg_lo, hi: seg_hi, outcome: outcomes.into_iter().nth(bi).unwrap() });
+        }
+    }
+    static AFFINE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *AFFINE_DISABLED.get_or_init(|| std::env::var("RECWGPU_DISABLE_AFFINE").as_deref() == Ok("1")) {
         return None;
     }
-    let seg_lo = probes[bi];
-    let seg_hi = probes[bj] + 1;
-    if seg_hi - seg_lo < 8 {
-        return None;
+    let eligible = |o: &FragOutcome| !o.killed && !o.failed && o.colors.len() == 1 && o.second.is_empty() && o.frag_depth.is_none();
+    let mut best_affine: Option<(usize, usize)> = None;
+    let mut run_start = 0usize;
+    for i in 1..=probes.len() {
+        if i == probes.len() || !eligible(&outcomes[i]) || !eligible(&outcomes[run_start]) {
+            if eligible(&outcomes[run_start]) && i - run_start >= 3 && probes[i - 1] - probes[run_start] >= 15 {
+                let better = match best_affine {
+                    None => true,
+                    Some((ba, bj)) => probes[i - 1] - probes[run_start] > probes[bj] - probes[ba],
+                };
+                if better {
+                    best_affine = Some((run_start, i - 1));
+                }
+            }
+            run_start = i;
+        }
     }
-    Some((seg_lo, seg_hi, outcomes.into_iter().nth(bi).unwrap()))
+    let (ai, aj) = best_affine?;
+    let xa = probes[ai];
+    let xb = probes[aj];
+    let ca = outcomes[ai].colors[0].1;
+    let cb = outcomes[aj].colors[0].1;
+    for k in ai + 1..aj {
+        let t = (probes[k] - xa) as f32 / (xb - xa) as f32;
+        let oc = outcomes[k].colors[0].1;
+        for ch in 0..4 {
+            let pred = ca[ch] + (cb[ch] - ca[ch]) * t;
+            let err = (pred - oc[ch]).abs();
+            if !(err <= 1e-3) {
+                return None;
+            }
+        }
+    }
+    let a = outcomes[ai].clone();
+    let b = outcomes[aj].clone();
+    Some(SpanFill::Affine { lo: xa, hi: xb + 1, xa, xb, a, b })
 }
 
 fn rasterize_triangle_band(
@@ -2602,11 +2654,16 @@ fn rasterize_triangle_band(
                 }
             };
             match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref()) {
-                Some((fill_lo, fill_hi, outcome)) => {
+                Some(SpanFill::Solid { lo: fill_lo, hi: fill_hi, outcome }) => {
                     legacy_row(x0, fill_lo, py, &verts);
                     if !outcome.killed {
                         shade_solid_span(ctx, &verts, &outcome, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter);
                     }
+                    legacy_row(fill_hi, x1, py, &verts);
+                }
+                Some(SpanFill::Affine { lo: fill_lo, hi: fill_hi, xa, xb, a, b }) => {
+                    legacy_row(x0, fill_lo, py, &verts);
+                    shade_affine_span(ctx, &verts, &a, &b, xa, xb, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter);
                     legacy_row(fill_hi, x1, py, &verts);
                 }
                 None => legacy_row(x0, x1, py, &verts),
@@ -2639,7 +2696,7 @@ fn rasterize_triangle_band(
         let mut ty = min_y;
         while ty < max_y {
             let mut probe_cache: Vec<((i32, i32), FragOutcome)> = Vec::new();
-            let mut fills: [Option<(i32, i32, FragOutcome)>; 2] = std::array::from_fn(|_| None);
+            let mut fills: [Option<SpanFill>; 2] = std::array::from_fn(|_| None);
             if probe_ok {
                 for (ri, py) in [ty, ty + 1].iter().enumerate() {
                     let py = *py;
@@ -2653,7 +2710,7 @@ fn rasterize_triangle_band(
                         None
                     };
                     if let Some(outcome) = interval_fill {
-                        fills[ri] = Some((x0, x1, outcome));
+                        fills[ri] = Some(SpanFill::Solid { lo: x0, hi: x1, outcome });
                     } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref()) {
                         fills[ri] = Some(fill);
                     }
@@ -2668,8 +2725,9 @@ fn rasterize_triangle_band(
                     if px >= max_x || py >= max_y {
                         continue;
                     }
-                    if let Some((flo, fhi, _)) = &fills[dy as usize] {
-                        if px >= *flo && px < *fhi {
+                    if let Some(fill) = &fills[dy as usize] {
+                        let (flo, fhi) = fill.range();
+                        if px >= flo && px < fhi {
                             continue;
                         }
                     }
@@ -2688,11 +2746,17 @@ fn rasterize_triangle_band(
                 tx += 2;
             }
             for (ri, fill) in fills.into_iter().enumerate() {
-                if let Some((flo, fhi, outcome)) = fill {
-                    if outcome.killed {
-                        continue;
+                match fill {
+                    Some(SpanFill::Solid { lo: flo, hi: fhi, outcome }) => {
+                        if outcome.killed {
+                            continue;
+                        }
+                        shade_solid_span(ctx, &verts, &outcome, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter);
                     }
-                    shade_solid_span(ctx, &verts, &outcome, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter);
+                    Some(SpanFill::Affine { lo: flo, hi: fhi, xa, xb, a, b }) => {
+                        shade_affine_span(ctx, &verts, &a, &b, xa, xb, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter);
+                    }
+                    None => {}
                 }
             }
             ty += 2;
@@ -2740,4 +2804,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{build_packet_template, depth_bias_const, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, TilePixel};
+pub(crate) use crate::shade::{build_packet_template, depth_bias_const, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, TilePixel};
