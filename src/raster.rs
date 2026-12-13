@@ -788,6 +788,7 @@ pub(crate) struct FragPlan {
     pub(crate) handle_ptrs: Vec<usize>,
     pub(crate) uniform_snapshot: (usize, Vec<u64>),
     pub(crate) packet_ops: Vec<PacketOp>,
+    pub(crate) builtin_used: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -1630,6 +1631,28 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         }
         None => Vec::new(),
     };
+    let builtin_used: u16 = if packet_ops.is_empty() {
+        u16::MAX
+    } else {
+        let mut mask = 0u16;
+        for op in &packet_ops {
+            if let PacketOp::Builtin(kind) = op {
+                mask |= match kind {
+                    BuiltinSlot::Pos => 1,
+                    BuiltinSlot::Front => 2,
+                    BuiltinSlot::Prim => 4,
+                    BuiltinSlot::Zero => 8,
+                    BuiltinSlot::Mask => 16,
+                    BuiltinSlot::BaryPersp => 32,
+                    BuiltinSlot::BaryPlain => 64,
+                    BuiltinSlot::Point => 128,
+                    BuiltinSlot::LocalId => 256,
+                    BuiltinSlot::LocalIdx => 512,
+                };
+            }
+        }
+        mask
+    };
     FragPlan {
         shared: Some(shared),
         entry: Some((idx, Arc::new(entry.clone()))),
@@ -1645,6 +1668,7 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         handle_ptrs,
         uniform_snapshot,
         packet_ops,
+        builtin_used,
     }
 }
 

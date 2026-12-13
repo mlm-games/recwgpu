@@ -365,25 +365,38 @@ fn build_jit_packet_with(
     degenerate: bool,
 ) {
     let jit = ctx.frag.jit.as_ref().expect("jit present");
-    let pos_slots: [u64; 4] = [(px as f32 + 0.5).to_bits() as u64, (py as f32 + 0.5).to_bits() as u64, centre.depth01.to_bits() as u64, centre.inv_w.to_bits() as u64];
-    let bary_den = bary[0] * verts[0].inv_w + bary[1] * verts[1].inv_w + bary[2] * verts[2].inv_w;
-    let bary_persp: [u64; 3] = if bary_den != 0.0 {
-        [
-            (bary[0] * verts[0].inv_w / bary_den).to_bits() as u64,
-            (bary[1] * verts[1].inv_w / bary_den).to_bits() as u64,
-            (bary[2] * verts[2].inv_w / bary_den).to_bits() as u64,
-        ]
+    let used = ctx.frag.builtin_used;
+    let pos_slots: [u64; 4] = if used & 1 != 0 {
+        [(px as f32 + 0.5).to_bits() as u64, (py as f32 + 0.5).to_bits() as u64, centre.depth01.to_bits() as u64, centre.inv_w.to_bits() as u64]
     } else {
-        [bary[0].to_bits() as u64, bary[1].to_bits() as u64, bary[2].to_bits() as u64]
+        [0; 4]
     };
-    let bary_plain: [u64; 3] = [bary[0].to_bits() as u64, bary[1].to_bits() as u64, bary[2].to_bits() as u64];
-    let front_slot: [u64; 1] = [front_facing as u64];
-    let prim_slot: [u64; 1] = [prim_index as u64];
+    let bary_persp: [u64; 3] = if used & 32 != 0 {
+        let bary_den = bary[0] * verts[0].inv_w + bary[1] * verts[1].inv_w + bary[2] * verts[2].inv_w;
+        if bary_den != 0.0 {
+            [
+                (bary[0] * verts[0].inv_w / bary_den).to_bits() as u64,
+                (bary[1] * verts[1].inv_w / bary_den).to_bits() as u64,
+                (bary[2] * verts[2].inv_w / bary_den).to_bits() as u64,
+            ]
+        } else {
+            [bary[0].to_bits() as u64, bary[1].to_bits() as u64, bary[2].to_bits() as u64]
+        }
+    } else {
+        [0; 3]
+    };
+    let bary_plain: [u64; 3] = if used & 64 != 0 {
+        [bary[0].to_bits() as u64, bary[1].to_bits() as u64, bary[2].to_bits() as u64]
+    } else {
+        [0; 3]
+    };
+    let front_slot: [u64; 1] = [if used & 2 != 0 { front_facing as u64 } else { 0 }];
+    let prim_slot: [u64; 1] = [if used & 4 != 0 { prim_index as u64 } else { 0 }];
     let zero_slot: [u64; 1] = [0];
-    let mask_slot: [u64; 1] = [u32::MAX as u64];
-    let point_slot: [u64; 2] = [0.5f32.to_bits() as u64, 0.5f32.to_bits() as u64];
-    let local_id_slot: [u64; 3] = [(px % 2) as u64, (py % 2) as u64, 0];
-    let local_idx_slot: [u64; 1] = [((py % 2) * 2 + (px % 2)) as u64];
+    let mask_slot: [u64; 1] = [if used & 16 != 0 { u32::MAX as u64 } else { 0 }];
+    let point_slot: [u64; 2] = if used & 128 != 0 { [0.5f32.to_bits() as u64, 0.5f32.to_bits() as u64] } else { [0; 2] };
+    let local_id_slot: [u64; 3] = if used & 256 != 0 { [(px % 2) as u64, (py % 2) as u64, 0] } else { [0; 3] };
+    let local_idx_slot: [u64; 1] = [if used & 512 != 0 { ((py % 2) * 2 + (px % 2)) as u64 } else { 0 }];
     let actx = JitArgCtx {
         verts,
         bary,
