@@ -299,6 +299,7 @@ pub struct FragmentStateOwned {
     pub tile_ok: bool,
     pub has_deriv: bool,
     pub jit: Option<Arc<crate::jit::CompiledEntry>>,
+    pub batch_jit: Option<Arc<crate::jit::CompiledEntry>>,
 }
 
 #[derive(Debug)]

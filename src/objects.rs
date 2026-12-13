@@ -655,6 +655,19 @@ pub fn render_pipeline_body(
             let keys = capture_keys.as_deref().unwrap_or(&empty_keys);
             crate::jit::compile_entry(m, idx, keys)
         });
+        let batch_jit = if std::env::var("RECWGPU_DISABLE_BATCH").as_deref() == Ok("1") {
+            None
+        } else {
+            module_body.module.as_ref().and_then(|m| {
+            let idx = m
+                .entry_points
+                .iter()
+                .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == entry_point)?;
+            let empty_keys = std::collections::HashSet::new();
+            let keys = capture_keys.as_deref().unwrap_or(&empty_keys);
+            crate::jit::compile_entry_batch(m, idx, keys)
+            })
+        };
         FragmentStateOwned {
             module: module_body,
             entry_point,
@@ -667,6 +680,7 @@ pub fn render_pipeline_body(
             tile_ok,
             has_deriv,
             jit,
+            batch_jit,
         }
     });
     let vertex_jit = vertex_module.module.as_ref().and_then(|m| {
