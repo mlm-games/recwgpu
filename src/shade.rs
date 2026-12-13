@@ -1269,13 +1269,22 @@ pub(crate) fn shade_kernel_row(
     }
     let len = (x1 - x0) as usize;
     let mut outcomes: Vec<Option<(bool, bool, [f32; 4])>> = Vec::with_capacity(len);
-    for px in x0..x1 {
+    let mut idx = 0usize;
+    while idx < len {
+        if params.kind == SHAPE_BORDER && idx + 4 <= len {
+            let block = shape_border_block(params, verts, inv_area, py, x0 + idx as u32);
+            outcomes.extend(block);
+            idx += 4;
+            continue;
+        }
+        let px = x0 + idx as u32;
         let bary = crate::raster::bary_at_pixel(verts, inv_area, px as i32, py as i32);
         if bary.iter().any(|l| *l < 0.0) {
             outcomes.push(None);
-            continue;
+        } else {
+            outcomes.push(Some(shape_compute(params, verts, bary, px, py)));
         }
-        outcomes.push(Some(shape_compute(params, verts, bary, px, py)));
+        idx += 1;
     }
     let mut mask = vec![false; len];
     let ds = ctx.pipeline.depth_stencil.as_ref();
@@ -1953,6 +1962,94 @@ fn shape_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2
         dash_factor = 1.0 - ssmooth(p.dash[0] - aa, p.dash[0] + aa, d);
     }
     shape_premult(base, base[3] * ring * dash_factor)
+}
+
+fn shape_border_block(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, py: u32, px0: u32) -> [Option<(bool, bool, [f32; 4])>; 4] {
+    let mut outside = [false; 4];
+    let mut pos = [[0.0f32; 2]; 4];
+    let mut posx = [[0.0f32; 2]; 4];
+    let mut posy = [[0.0f32; 2]; 4];
+    for l in 0..4 {
+        let px = px0 + l as u32;
+        let bary = crate::raster::bary_at_pixel(verts, inv_area, px as i32, py as i32);
+        if bary.iter().any(|b| *b < 0.0) {
+            outside[l] = true;
+            continue;
+        }
+        pos[l] = shape_pos_at(p, bary);
+        let bx = bary_at_area(verts, p.bary_area, px as f32 + 1.5, py as f32 + 0.5);
+        let by = bary_at_area(verts, p.bary_area, px as f32 + 0.5, py as f32 + 1.5);
+        posx[l] = shape_pos_at(p, bx);
+        posy[l] = shape_pos_at(p, by);
+    }
+    let half = p.half_px;
+    let radii_c = &p.radii_c;
+    let half_inner = p.half_inner;
+    let r_inner = &p.r_inner;
+    let mut un = [[0.0f32; 2]; 4];
+    let mut unx = [[0.0f32; 2]; 4];
+    let mut uny = [[0.0f32; 2]; 4];
+    let mut d_o_c = [0.0f32; 4];
+    let mut d_i_c = [0.0f32; 4];
+    let mut d_o_x = [0.0f32; 4];
+    let mut d_o_y = [0.0f32; 4];
+    let mut d_i_x = [0.0f32; 4];
+    let mut d_i_y = [0.0f32; 4];
+    for l in 0..4 {
+        if outside[l] {
+            continue;
+        }
+        un[l] = shape_unrot_half(p, pos[l]).0;
+        unx[l] = shape_unrot_half(p, posx[l]).0;
+        uny[l] = shape_unrot_half(p, posy[l]).0;
+        d_o_c[l] = shape_sdf_round_box(un[l], half, radii_c);
+        d_i_c[l] = shape_sdf_round_box(un[l], half_inner, r_inner);
+        d_o_x[l] = shape_sdf_round_box(unx[l], half, radii_c);
+        d_o_y[l] = shape_sdf_round_box(uny[l], half, radii_c);
+        d_i_x[l] = shape_sdf_round_box(unx[l], half_inner, r_inner);
+        d_i_y[l] = shape_sdf_round_box(uny[l], half_inner, r_inner);
+    }
+    let mut w0 = [0.0f32; 4];
+    let mut w1 = [0.0f32; 4];
+    for l in 0..4 {
+        w0[l] = smx(sfwidth(d_o_c[l], d_o_x[l], d_o_y[l]), 1e-4);
+        w1[l] = smx(sfwidth(d_i_c[l], d_i_x[l], d_i_y[l]), 1e-4);
+    }
+    let taps = [[-0.25f32, -0.25f32], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]];
+    let mut ring_sum = [0.0f32; 4];
+    for tap in taps {
+        for l in 0..4 {
+            if outside[l] {
+                continue;
+            }
+            let pt = [un[l][0] + tap[0] * w0[l], un[l][1] + tap[1] * w1[l]];
+            let d_o = shape_sdf_round_box(pt, half, radii_c);
+            let d_i = shape_sdf_round_box(pt, half_inner, r_inner);
+            let c_o = 1.0 - ssmooth(-w0[l], w0[l], d_o);
+            let c_i = 1.0 - ssmooth(-w1[l], w1[l], d_i);
+            ring_sum[l] += smx(c_o - c_i, 0.0);
+        }
+    }
+    let period = p.dash[0] + p.dash[1];
+    let dash_on = period > 0.0 && p.dash[0] > 0.0;
+    let mut out = [None; 4];
+    for l in 0..4 {
+        if outside[l] {
+            continue;
+        }
+        let base = shape_eval_brush(p, shape_local(p, un[l], half));
+        let mut dash_factor = 1.0f32;
+        if dash_on {
+            let s_of = |u: [f32; 2]| shape_dash_s(p, u, half);
+            let s = s_of(un[l]);
+            let d = s - period * sfloor(s / period);
+            let aa = sclamp(sfwidth(s, s_of(unx[l]), s_of(uny[l])), 0.5, 2.0);
+            dash_factor = 1.0 - ssmooth(p.dash[0] - aa, p.dash[0] + aa, d);
+        }
+        let ring = ring_sum[l] * 0.25;
+        out[l] = Some((false, false, shape_premult(base, base[3] * ring * dash_factor)));
+    }
+    out
 }
 
 fn shape_ellipse_unrot(p: &ShapeParams, pos: [f32; 2]) -> [f32; 2] {
