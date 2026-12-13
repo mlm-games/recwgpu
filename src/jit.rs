@@ -661,7 +661,7 @@ impl CompiledEntry {
 
     pub fn outcome_from_packet_batch(&self, out_packet: &[u64]) -> [JitOutcome; 4] {
         fn batch_word(out: &[u64], scalar_slot: usize, px: usize) -> u64 {
-            let w = out.get(scalar_slot * 2 + px / 2).copied().unwrap_or(0);
+            let w = out.get(scalar_slot * 4 + px / 2).copied().unwrap_or(0);
             (w >> ((px % 2) * 32)) & 0xffff_ffff
         }
         let mut outcomes: Vec<JitOutcome> = (0..4)
@@ -1555,7 +1555,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     fn ld(&mut self, addr: Value, off: u32, lane: Lane) -> Value {
         if self.batch {
             let vt = lane.batch_type().expect("batch lane");
-            self.builder.ins().load(vt, MemFlags::new(), addr, (off * 2) as i32)
+            self.builder.ins().load(vt, MemFlags::new(), addr, (off * 4) as i32)
         } else {
             load_lane(&mut self.builder, addr, off, lane)
         }
@@ -1563,7 +1563,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
 
     fn st(&mut self, addr: Value, off: u32, lane: Lane, val: Value) {
         if self.batch {
-            self.builder.ins().store(MemFlags::new(), val, addr, (off * 2) as i32);
+            self.builder.ins().store(MemFlags::new(), val, addr, (off * 4) as i32);
         } else {
             store_lane(&mut self.builder, addr, off, lane, val);
         }
@@ -1615,14 +1615,14 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         let ty = cs.ty.clone();
         let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
         if self.batch {
-            let flag_base = (ty.lane_count() * 16) as u32;
+            let flag_base = (ty.lane_count() * 32) as u32;
             for px in 0..4u32 {
                 let vp = self.extract_jval(v, px as u8);
                 let flag = load_lane(&mut self.builder, addr, flag_base + px * 4, Lane::S32);
                 let zero = self.builder.ins().iconst(types::I32, 0);
                 let cond = self.builder.ins().icmp(IntCC::Equal, flag, zero);
                 for (i, lane) in ty.lane_kinds().iter().enumerate() {
-                    let off = (i * 16) as u32 + px * 4;
+                    let off = (i * 32) as u32 + px * 4;
                     let old = load_lane(&mut self.builder, addr, off, *lane);
                     let nv = self.builder.ins().select(cond, vp.lanes[i], old);
                     store_lane(&mut self.builder, addr, off, *lane, nv);
@@ -1715,13 +1715,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     (_, Some(i)) => self.const_offset(stride * i as i64),
                     _ => return None,
                 };
-                let off = if self.batch {
-                    let two = self.builder.ins().iconst(types::I64, 2);
-                    self.builder.ins().imul(off, two)
+                let a = if self.batch {
+                    let four = self.builder.ins().iconst(types::I64, 4);
+                    let off = self.builder.ins().imul(off, four);
+                    self.builder.ins().iadd(addr, off)
                 } else {
-                    off
+                    self.builder.ins().iadd(addr, off)
                 };
-                let a = self.builder.ins().iadd(addr, off);
                 Some(JVal { ty: JType::Pointer(Box::new((**elem).clone())), lanes: vec![a] })
             }
             JType::Vector(_, lane) => {
@@ -1733,13 +1733,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     (_, Some(i)) => self.const_offset(8 * i as i64),
                     _ => return None,
                 };
-                let off = if self.batch {
-                    let two = self.builder.ins().iconst(types::I64, 2);
-                    self.builder.ins().imul(off, two)
+                let a = if self.batch {
+                    let four = self.builder.ins().iconst(types::I64, 4);
+                    let off = self.builder.ins().imul(off, four);
+                    self.builder.ins().iadd(addr, off)
                 } else {
-                    off
+                    self.builder.ins().iadd(addr, off)
                 };
-                let a = self.builder.ins().iadd(addr, off);
                 Some(JVal { ty: JType::Pointer(Box::new(JType::Scalar(*lane))), lanes: vec![a] })
             }
             JType::Matrix { rows, lane, .. } => {
@@ -1752,13 +1752,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     (_, Some(i)) => self.const_offset(stride * i as i64),
                     _ => return None,
                 };
-                let off = if self.batch {
-                    let two = self.builder.ins().iconst(types::I64, 2);
-                    self.builder.ins().imul(off, two)
+                let a = if self.batch {
+                    let four = self.builder.ins().iconst(types::I64, 4);
+                    let off = self.builder.ins().imul(off, four);
+                    self.builder.ins().iadd(addr, off)
                 } else {
-                    off
+                    self.builder.ins().iadd(addr, off)
                 };
-                let a = self.builder.ins().iadd(addr, off);
                 Some(JVal { ty: JType::Pointer(Box::new(JType::Vector(*rows, *lane))), lanes: vec![a] })
             }
             JType::Struct(members) => {
@@ -1766,8 +1766,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let mut off: i64 = 0;
                 for (mi, m) in members.iter().enumerate() {
                     if mi == i {
-                        let off_v = self.const_offset(off);
-                        let a = self.builder.ins().iadd(addr, off_v);
+                        let a = if self.batch {
+                            let four = self.builder.ins().iconst(types::I64, 4);
+                            let off_v = self.const_offset(off);
+                            let scaled = self.builder.ins().imul(off_v, four);
+                            self.builder.ins().iadd(addr, scaled)
+                        } else {
+                            let off_v = self.const_offset(off);
+                            self.builder.ins().iadd(addr, off_v)
+                        };
                         return Some(JVal { ty: JType::Pointer(Box::new(m.clone())), lanes: vec![a] });
                     }
                     off += m.packed_size() as i64;
@@ -1783,13 +1790,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     (_, Some(i)) => self.const_offset(8 * i as i64),
                     _ => return None,
                 };
-                let off = if self.batch {
-                    let two = self.builder.ins().iconst(types::I64, 2);
-                    self.builder.ins().imul(off, two)
+                let a = if self.batch {
+                    let four = self.builder.ins().iconst(types::I64, 4);
+                    let off = self.builder.ins().imul(off, four);
+                    self.builder.ins().iadd(addr, off)
                 } else {
-                    off
+                    self.builder.ins().iadd(addr, off)
                 };
-                let a = self.builder.ins().iadd(addr, off);
                 Some(JVal { ty: JType::Pointer(Box::new(JType::Scalar(*lane))), lanes: vec![a] })
             }
             _ => None,
@@ -1875,6 +1882,71 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         Some(JVal { ty: result_ty, lanes })
     }
 
+    fn batch_uniform_load(&mut self, arena: &Arena<Expression>, expr_h: Handle<Expression>) -> Option<JVal> {
+        let mut steps: Vec<usize> = Vec::new();
+        let mut cur = expr_h;
+        let region_idx = loop {
+            match &arena[cur] {
+                Expression::GlobalVariable(g) => break *self.comp.uniform_by_handle.get(&g.index())?,
+                Expression::AccessIndex { base, index } => {
+                    steps.push(*index as usize);
+                    cur = *base;
+                }
+                Expression::Access { base, index } => {
+                    let idx = match &arena[*index] {
+                        Expression::Literal(lit) => literal_usize(lit)?,
+                        _ => return None,
+                    };
+                    steps.push(idx);
+                    cur = *base;
+                }
+                _ => return None,
+            }
+        };
+        steps.reverse();
+        let region = self.comp.uniform_regions.get(region_idx)?.clone();
+        let mut ty = region.pointee.clone();
+        let mut off: i64 = 0;
+        for step in steps {
+            match &ty {
+                JType::Struct(members) => {
+                    if step >= members.len() {
+                        return None;
+                    }
+                    for (mi, m) in members.iter().enumerate() {
+                        if mi == step {
+                            ty = m.clone();
+                            break;
+                        }
+                        off += m.packed_size() as i64;
+                    }
+                }
+                JType::Array(elem, _) => {
+                    off += step as i64 * elem.packed_size() as i64;
+                    ty = (**elem).clone();
+                }
+                JType::Vector(_, lane) => {
+                    off += step as i64 * 8;
+                    ty = JType::Scalar(*lane);
+                }
+                JType::Matrix { rows, lane, .. } => {
+                    off += step as i64 * (*rows as i64) * 8;
+                    ty = JType::Vector(*rows, *lane);
+                }
+                _ => return None,
+            }
+        }
+        let mut parts = Vec::with_capacity(4);
+        for px in 0..4u8 {
+            let base_off = self.uniform_base_bytes * 4 + region.byte_offset as i64 + off + px as i64 * self.comp.uniform_total_bytes as i64;
+            let base = self.builder.ins().iconst(types::I64, base_off);
+            let addr = self.builder.ins().iadd(self.in_ptr, base);
+            let lanes = ty.lane_kinds().iter().enumerate().map(|(i, l)| load_lane(&mut self.builder, addr, (i * 8) as u32, *l)).collect();
+            parts.push(JVal { ty: ty.clone(), lanes });
+        }
+        Some(self.insert_jval(&ty, &parts))
+    }
+
     fn eval_inner_batch(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<JVal> {
         use naga::ir::{BinaryOperator, Literal, RelationalFunction, UnaryOperator};
         let expr = &arena[h];
@@ -1912,6 +1984,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 Some(JVal { ty, lanes })
             }
             Expression::Access { base, index } => {
+                if let Some(v) = self.batch_uniform_load(arena, h) {
+                    return Some(v);
+                }
                 let idx = match &arena[*index] {
                     Expression::Literal(lit) => literal_usize(lit)?,
                     _ => return None,
@@ -1934,6 +2009,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 Some(JVal { ty: elem, lanes: bv.lanes[offset..end].to_vec() })
             }
             Expression::AccessIndex { base, index } => {
+                if let Some(v) = self.batch_uniform_load(arena, h) {
+                    return Some(v);
+                }
                 let bv = self.eval(arena, *base)?;
                 if matches!(bv.ty, JType::Pointer(_)) {
                     return self.eval_access_pointer(bv, None, Some(*index as usize));
@@ -2203,12 +2281,81 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 Some(JVal { ty: JType::Pointer(Box::new(pointee)), lanes: vec![addr] })
             }
             Expression::Load { pointer } => {
+                if let Some(v) = self.batch_uniform_load(arena, *pointer) {
+                    return Some(v);
+                }
                 let pv = self.eval(arena, *pointer)?;
                 let inner = match &pv.ty {
                     JType::Pointer(inner) => (**inner).clone(),
                     _ => return None,
                 };
-                Some(self.load_from(pv.lanes[0], &inner))
+                if self.builder.func.dfg.value_type(pv.lanes[0]).is_vector() {
+                    let mut parts = Vec::with_capacity(4);
+                    for px in 0..4u8 {
+                        let addr = self.builder.ins().extractlane(pv.lanes[0], px);
+                        let lanes = inner
+                            .lane_kinds()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| load_lane(&mut self.builder, addr, (i * 8) as u32, *l))
+                            .collect();
+                        parts.push(JVal { ty: inner.clone(), lanes });
+                    }
+                    Some(self.insert_jval(&inner, &parts))
+                } else {
+                    Some(self.load_from(pv.lanes[0], &inner))
+                }
+            }
+            Expression::GlobalVariable(g) => {
+                if let Some(region_idx) = self.comp.handle_by_handle.get(&g.index()).copied() {
+                    let region = self.comp.handle_regions.get(region_idx)?.clone();
+                    let off = (self.handle_base_bytes + region.byte_offset as i64) * 4;
+                    let base = self.builder.ins().iconst(types::I64, off);
+                    let a = self.builder.ins().iadd(self.in_ptr, base);
+                    let ptr = load_lane(&mut self.builder, a, 0, Lane::U64);
+                    Some(JVal { ty: JType::Scalar(Lane::U64), lanes: vec![ptr] })
+                } else {
+                    None
+                }
+            }
+            Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                if sample.is_some() {
+                    return None;
+                }
+                let result_ty = self.ty_of(arena, h)?;
+                let img = self.eval(arena, *image)?;
+                let coord = self.eval(arena, *coordinate)?;
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let cp = self.extract_jval(&coord, px);
+                    let zero_i = self.builder.ins().iconst(types::I32, 0);
+                    let x = self.lane_i32(&cp, 0)?;
+                    let y = self.lane_i32(&cp, 1).unwrap_or(zero_i);
+                    let z = self.lane_i32(&cp, 2).unwrap_or(zero_i);
+                    let layer = match array_index {
+                        Some(hh) => {
+                            let lv = self.eval(arena, *hh)?;
+                            let lp = self.extract_jval(&lv, px);
+                            self.lane_i32(&lp, 0)?
+                        }
+                        None => zero_i,
+                    };
+                    let mip = match level {
+                        Some(hh) => {
+                            let lv = self.eval(arena, *hh)?;
+                            let lp = self.extract_jval(&lv, px);
+                            self.lane_i32(&lp, 0)?
+                        }
+                        None => zero_i,
+                    };
+                    let ptr = if self.builder.func.dfg.value_type(img.lanes[0]).is_vector() {
+                        self.builder.ins().extractlane(img.lanes[0], px)
+                    } else {
+                        img.lanes[0]
+                    };
+                    parts.push(self.call_tex_load(ptr, x, y, z, layer, mip, &result_ty)?);
+                }
+                Some(self.insert_jval(&result_ty, &parts))
             }
             Expression::CallResult(f) => self
                 .call_results
@@ -4361,16 +4508,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     .collect::<Option<Vec<_>>>()?;
                 let in_lanes: usize = info.arg_tys.iter().map(|t| t.lane_count()).sum();
                 let out_lanes: usize = info.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
-                let scaled_in = if self.batch { in_lanes * 2 } else { in_lanes };
                 let in_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
                     cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    ((scaled_in.max(1) + 1) * 8 + self.comp.uniform_total_bytes + self.comp.handle_total_slots * 8) as u32,
+                    (((in_lanes.max(1) + 1) * 8 + self.comp.uniform_total_bytes + self.comp.handle_total_slots * 8)
+                        * if self.batch { 4 } else { 1 }) as u32,
                     3,
                 ));
-                let scaled_out = if self.batch { out_lanes * 2 } else { out_lanes };
                 let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
                     cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    (scaled_out.max(1) * 8) as u32,
+                    ((out_lanes.max(1) * 8) * if self.batch { 4 } else { 1 }) as u32,
                     3,
                 ));
                 let in_addr = self.builder.ins().stack_addr(types::I64, in_slot, 0);
@@ -4385,7 +4531,45 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 // Copy uniform regions into the callee packet (after its
                 // single use_neighbour slot at `off`).
-                {
+                if self.batch {
+                    let callee_base = off as i64 + 8;
+                    let regions: Vec<(usize, usize)> = self
+                        .comp
+                        .uniform_regions
+                        .iter()
+                        .map(|r| (r.byte_offset, r.byte_len))
+                        .collect();
+                    let my_base = self.uniform_base_bytes;
+                    let my_in = self.in_ptr;
+                    let total = self.comp.uniform_total_bytes as i64;
+                    for px in 0..4i64 {
+                        for (byte_offset, byte_len) in &regions {
+                            let words = byte_len / 8;
+                            for w in 0..words {
+                                let src_off = my_base * 4 + px * total + *byte_offset as i64 + w as i64 * 8;
+                                let src_base = self.builder.ins().iconst(types::I64, src_off);
+                                let src_addr = self.builder.ins().iadd(my_in, src_base);
+                                let v = load_lane(&mut self.builder, src_addr, 0, Lane::U64);
+                                let dst_off = callee_base * 4 + px * total + *byte_offset as i64 + w as i64 * 8;
+                                let dst_base = self.builder.ins().iconst(types::I64, dst_off);
+                                let dst_addr = self.builder.ins().iadd(in_addr, dst_base);
+                                store_lane(&mut self.builder, dst_addr, 0, Lane::U64, v);
+                            }
+                        }
+                        let my_handle_base = self.handle_base_bytes;
+                        let callee_handle_base = callee_base + self.comp.uniform_total_bytes as i64;
+                        for i in 0..self.comp.handle_total_slots {
+                            let src_off = my_handle_base * 4 + i as i64 * 32 + px * 8;
+                            let src_base = self.builder.ins().iconst(types::I64, src_off);
+                            let src_addr = self.builder.ins().iadd(my_in, src_base);
+                            let v = load_lane(&mut self.builder, src_addr, 0, Lane::U64);
+                            let dst_off = callee_handle_base * 4 + i as i64 * 32 + px * 8;
+                            let dst_base = self.builder.ins().iconst(types::I64, dst_off);
+                            let dst_addr = self.builder.ins().iadd(in_addr, dst_base);
+                            store_lane(&mut self.builder, dst_addr, 0, Lane::U64, v);
+                        }
+                    }
+                } else {
                     let callee_base = off as i64 + 8;
                     let regions: Vec<(usize, usize)> = self
                         .comp
@@ -4839,9 +5023,14 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
                 | Expression::Math { .. }
                 | Expression::As { .. }
                 | Expression::CallResult(_)
+                | Expression::ImageLoad { .. }
                 | Expression::Bitcast { .. } => true,
                 Expression::ZeroValue(ty) => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
                 Expression::Access { index, .. } => matches!(&arena[*index], Expression::Literal(_)),
+                Expression::GlobalVariable(g) => matches!(
+                    module.global_variables[*g].space,
+                    naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle
+                ),
                 _ => false,
             };
             if !ok {
@@ -4931,9 +5120,7 @@ fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture_keys: &Has
         });
     }
     let handle_total_slots = handle_regions.len();
-    if batch && (!uniform_regions.is_empty() || !handle_regions.is_empty()) {
-        return None;
-    }
+    let _ = batch;
     if capture_keys.iter().any(|(kind, idx, _)| *kind != 0 || *idx != entry_idx) {
         return None;
     }
@@ -5154,8 +5341,8 @@ fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture_keys: &Has
         capture_lanes,
         capture_func_ptr,
         batch_func_ptr,
-        batch_in_slots: if batch { in_slots * 2 } else { 0 },
-        batch_out_slots: if batch { out_slots * 2 } else { 0 },
+        batch_in_slots: if batch { in_slots * 4 } else { 0 },
+        batch_out_slots: if batch { out_slots * 4 } else { 0 },
     }))
 }
 
@@ -5400,7 +5587,7 @@ fn compile_function<'m>(
             let pointee = local_pointee(tr.module, local.ty)?;
             let slot = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
                 cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                (pointee.packed_size().max(8) * if batch { 2 } else { 1 }) as u32,
+                (pointee.packed_size().max(8) * if batch { 4 } else { 1 }) as u32,
                 3,
             ));
             tr.local_map.insert(lh.index(), (slot, pointee.clone()));
@@ -5475,7 +5662,7 @@ fn compile_function<'m>(
                 by_expr.insert(spec.key.2, si);
                 let slot = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
                     cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    (((spec.ty.lane_count() + 1) * 8).max(8) * if batch { 2 } else { 1 }) as u32,
+                    (((spec.ty.lane_count() + 1) * 8).max(8) * if batch { 4 } else { 1 }) as u32,
                     3,
                 ));
                 let addr = tr.builder.ins().stack_addr(types::I64, slot, 0);
@@ -5525,8 +5712,8 @@ fn compile_function<'m>(
                 if batch {
                     for (i, lane) in cs.ty.lane_kinds().iter().enumerate() {
                         for px in 0..4u32 {
-                            let v = load_lane(&mut tr.builder, addr, (i * 16) as u32 + px * 4, *lane);
-                            store_lane(&mut tr.builder, out_ptr, ((coff + i) * 16) as u32 + px * 4, *lane, v);
+                            let v = load_lane(&mut tr.builder, addr, (i * 32) as u32 + px * 4, *lane);
+                            store_lane(&mut tr.builder, out_ptr, ((coff + i) * 32) as u32 + px * 4, *lane, v);
                         }
                     }
                 } else {
@@ -5604,6 +5791,8 @@ mod vector_spike_tests {
     fn batch4_smoke_shader_matches_scalar() {
         const SRC: &str = r#"
             struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
+            struct Globals { tint: vec4<f32> };
+            @group(0) @binding(0) var<uniform> G: Globals;
             @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
                 var o: VSOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.p = pos; return o;
             }
@@ -5611,7 +5800,7 @@ mod vector_spike_tests {
                 let d = length(in.p * vec2<f32>(32.0, 24.0)) - 8.0;
                 let w = fwidth(d);
                 let a = 1.0 - smoothstep(-w, w, d);
-                return vec4<f32>(1.0 * a, 0.0, 0.0, a);
+                return vec4<f32>(G.tint.x * a, 0.0, 0.0, a);
             }
         "#;
         let module = naga::front::wgsl::parse_str(SRC).expect("parse wgsl");
@@ -5641,15 +5830,18 @@ mod vector_spike_tests {
         };
         let mut scalar_out = Vec::new();
         for &p in &ps {
-            let arg = Val::Struct(vec![
-                Val::Vec(vec![Val::F32(p.0), Val::F32(p.1), Val::F32(0.0), Val::F32(1.0)]),
-                Val::Vec(vec![Val::F32(p.0), Val::F32(p.1)]),
-            ]);
+            let mut packet = vec![0u64; scalar.total_in_slots()];
+            let arg_vals = [p.0, p.1, 0.0, 1.0, p.0, p.1];
+            for (i, v) in arg_vals.iter().enumerate() {
+                packet[i] = v.to_bits() as u64;
+            }
+            packet[10] = 0.5f32.to_bits() as u64;
             let dx = d_of((p.0 + 0.03125, p.1));
             let dy = d_of((p.0, p.1 + 0.0416667));
             let xm = vec![((0u8, entry_idx, deriv_operand), Val::F32(dx))];
             let ym = vec![((0u8, entry_idx, deriv_operand), Val::F32(dy))];
-            let (result, killed, _) = scalar.invoke(&[arg], Some((&xm, &ym)));
+            let mut out = vec![0u64; scalar.out_slots()];
+            let (result, killed, _) = scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
             assert!(!killed);
             let elems = result.expect("scalar result").flat_scalars();
             scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
@@ -5658,27 +5850,30 @@ mod vector_spike_tests {
         let mut in_packet = vec![0u64; batch.batch_in_slots()];
         let mut pack_lane = |in_packet: &mut [u64], lane: usize, values: [f32; 4]| {
             for (px, v) in values.iter().enumerate() {
-                in_packet[lane * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+                in_packet[lane * 4 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
             }
         };
         for (px, &p) in ps.iter().enumerate() {
             let vals = [p.0, p.1, 0.0, 1.0, p.0, p.1];
             for (lane, v) in vals.iter().enumerate() {
-                in_packet[lane * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+                in_packet[lane * 4 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
             }
             let _ = pack_lane;
         }
         let dxs: [f32; 4] = std::array::from_fn(|i| d_of((ps[i].0 + 0.03125, ps[i].1)));
         let dys: [f32; 4] = std::array::from_fn(|i| d_of((ps[i].0, ps[i].1 + 0.0416667)));
         for (px, v) in dxs.iter().enumerate() {
-            in_packet[6 * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+            in_packet[6 * 4 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
         }
         for (px, v) in dys.iter().enumerate() {
-            in_packet[7 * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+            in_packet[7 * 4 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
         }
         for slot in [8usize, 9] {
-            in_packet[slot * 2] = 0x0000_0001_0000_0001;
-            in_packet[slot * 2 + 1] = 0x0000_0001_0000_0001;
+            in_packet[slot * 4] = 0x0000_0001_0000_0001;
+            in_packet[slot * 4 + 1] = 0x0000_0001_0000_0001;
+        }
+        for px in 0..4usize {
+            in_packet[40 + px * 4] = 0.5f32.to_bits() as u64;
         }
         let mut out_packet = vec![0u64; batch.batch_out_slots()];
         let killed = batch.run_batch4(&in_packet, &mut out_packet);
@@ -5757,7 +5952,7 @@ mod vector_spike_tests {
         for lane in 0..8usize {
             for (px, (pos, col)) in pixels.iter().enumerate() {
                 let value = if lane < 4 { pos[lane] } else { col[lane - 4] };
-                let word = &mut in_packet[lane * 2 + px / 2];
+                let word = &mut in_packet[lane * 4 + px / 2];
                 *word |= (value.to_bits() as u64) << ((px % 2) * 32);
             }
         }

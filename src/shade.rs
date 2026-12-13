@@ -900,7 +900,7 @@ fn execute_tile_batch(
     let batch_jit = ctx.frag.batch_jit.as_ref()?;
     let scalar_jit = ctx.frag.jit.as_ref()?;
     let in_slots = scalar_jit.total_in_slots();
-    if batch_jit.batch_in_slots() != in_slots * 2 {
+    if batch_jit.batch_in_slots() != in_slots * 4 {
         return None;
     }
     let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
@@ -935,7 +935,7 @@ fn execute_tile_batch(
         for slot in 0..in_slots {
             for px in 0..4usize {
                 let w = scalar_packets[px * in_slots + slot] & 0xffff_ffff;
-                batch_in[slot * 2 + px / 2] |= w << ((px % 2) * 32);
+                batch_in[slot * 4 + px / 2] |= w << ((px % 2) * 32);
             }
         }
         batch_out.clear();
