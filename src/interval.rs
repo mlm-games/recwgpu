@@ -192,7 +192,7 @@ pub struct CertifyCtx<'a> {
     pub verts_varyings: &'a [&'a [(u32, Val)]],
     pub verts_depth01: [f32; 3],
     pub verts_inv_w: [f32; 3],
-    pub interp_map: &'a HashMap<u32, Option<Interpolation>>,
+    pub interp_map: &'a [(u32, Option<Interpolation>)],
 }
 
 struct Evaluator<'a> {
@@ -297,7 +297,7 @@ impl<'a> Evaluator<'a> {
                 Binding::Location { location, .. } => {
                     let jt = crate::jit::jtype_of(module, ty)?;
                     let kinds = jt.lane_kinds();
-                    let flat = self.ctx.interp_map.get(location).copied().flatten();
+                    let flat = crate::raster::interp_at(self.ctx.interp_map, *location);
                     let is_flat = matches!(flat, Some(Interpolation::Flat));
                     let first = find_varying(self.ctx.verts_varyings.first()?, *location)?;
                     let mut out = Vec::with_capacity(kinds.len());

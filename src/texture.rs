@@ -25,11 +25,45 @@ pub fn texture_format_features(format: wgpu::TextureFormat) -> wgpu::TextureForm
     }
 }
 
+fn srgb_decode_table() -> &'static [f32; 4097] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 4097]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([0.0f32; 4097]);
+        for (i, slot) in t.iter_mut().enumerate() {
+            let y = i as f32 / 4096.0;
+            *slot = if y <= 0.04045 { y / 12.92 } else { ((y + 0.055) / 1.055).powf(2.4) };
+        }
+        t
+    })
+}
+
+fn srgb_encode_table() -> &'static [f32; 4097] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 4097]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([0.0f32; 4097]);
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = i as f32 / 4096.0;
+            *slot = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+        }
+        t
+    })
+}
+
+fn table_lerp(table: &[f32; 4097], c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0) * 4096.0;
+    let i = x as usize;
+    if i >= 4096 {
+        return table[4096];
+    }
+    let f = x - i as f32;
+    table[i] + (table[i + 1] - table[i]) * f
+}
+
 pub fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
     } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+        table_lerp(srgb_decode_table(), c)
     }
 }
 
@@ -38,7 +72,7 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     if c <= 0.0031308 {
         c * 12.92
     } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
+        table_lerp(srgb_encode_table(), c)
     }
 }
 
@@ -280,8 +314,24 @@ fn write_stencil_bytes(format: wgpu::TextureFormat, data: &mut [u8], off: usize,
 }
 
 pub fn is_bc(format: wgpu::TextureFormat) -> bool {
-    let name = format_name(format);
-    name.starts_with("Bc")
+    use wgpu::TextureFormat::*;
+    matches!(
+        format,
+        Bc1RgbaUnorm
+            | Bc1RgbaUnormSrgb
+            | Bc2RgbaUnorm
+            | Bc2RgbaUnormSrgb
+            | Bc3RgbaUnorm
+            | Bc3RgbaUnormSrgb
+            | Bc4RUnorm
+            | Bc4RSnorm
+            | Bc5RgUnorm
+            | Bc5RgSnorm
+            | Bc6hRgbUfloat
+            | Bc6hRgbFloat
+            | Bc7RgbaUnorm
+            | Bc7RgbaUnormSrgb
+    )
 }
 
 pub fn format_name(format: wgpu::TextureFormat) -> String {
@@ -767,7 +817,7 @@ pub fn fetch_texel_linear(view: &TextureViewInner, mip: u32, x: i32, y: i32, lay
     }
 }
 
-fn sample_level(
+pub(crate) fn sample_texture_level(
     view: &TextureViewInner,
     sampler: &SamplerInner,
     lod: f32,
@@ -907,19 +957,19 @@ pub fn image_sample(
         return Val::Vec(vals.iter().map(|v| Val::F32(*v)).collect());
     }
     if let (Some(cmp), Some(reference)) = (sampler.compare, depth_ref) {
-        let sampled = sample_level(&view, &sampler, lod, uv, layer_val, clamp_to_edge);
+        let sampled = sample_texture_level(&view, &sampler, lod, uv, layer_val, clamp_to_edge);
         let pass = compare_fn(cmp, sampled[0], reference);
         return Val::F32(if pass { 1.0 } else { 0.0 });
     }
     let _ = tex;
-    let sampled = sample_level(&view, &sampler, lod, uv, layer_val, clamp_to_edge);
+    let sampled = sample_texture_level(&view, &sampler, lod, uv, layer_val, clamp_to_edge);
     if is_depth(view.format) {
         return Val::F32(sampled[0]);
     }
     Val::Vec(sampled.iter().map(|v| Val::F32(*v)).collect())
 }
 
-fn compare_fn(cmp: wgpu::CompareFunction, a: f32, b: f32) -> bool {
+pub(crate) fn compare_fn(cmp: wgpu::CompareFunction, a: f32, b: f32) -> bool {
     use wgpu::CompareFunction::*;
     match cmp {
         Always => true,
@@ -953,7 +1003,7 @@ fn auto_lod(
     }
 }
 
-fn lod_from_grads(view: &TextureViewInner, dx: &Val, dy: &Val) -> f32 {
+pub(crate) fn lod_from_grads(view: &TextureViewInner, dx: &Val, dy: &Val) -> f32 {
     let (w, h, _) = view.texture.level_dims(view.base_mip_level);
     let d = dx.flat_scalars();
     let e = dy.flat_scalars();

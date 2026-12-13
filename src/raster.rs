@@ -777,7 +777,7 @@ pub(crate) struct FragPlan {
     pub(crate) shared: Option<Arc<ExecShared>>,
     pub(crate) entry: Option<(usize, Arc<naga::ir::EntryPoint>)>,
     pub(crate) failed: bool,
-    pub(crate) interp: HashMap<u32, Option<Interpolation>>,
+    pub(crate) interp: Vec<(u32, Option<Interpolation>)>,
     pub(crate) capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
     pub(crate) tile_ok: bool,
     pub(crate) has_deriv: bool,
@@ -785,6 +785,8 @@ pub(crate) struct FragPlan {
     pub(crate) probe_span: bool,
     pub(crate) interval_ok: bool,
     pub(crate) jit: Option<Arc<crate::jit::CompiledEntry>>,
+    pub(crate) handle_ptrs: Vec<usize>,
+    pub(crate) uniform_snapshot: (usize, Vec<u64>),
 }
 
 pub(crate) enum PrimKind {
@@ -1199,14 +1201,15 @@ fn compute_probe_span(module: &Module) -> bool {
     if has_atomic {
         return false;
     }
-    let mut has_image_op = false;
+    // Image ops are allowed: probes execute the real shader, so sampling
+    // is side-effect-free here (storage writes/atomics excluded above).
     let mut has_saturate = false;
     let mut scan = |arena: &Arena<Expression>| {
         for (_, e) in arena.iter() {
-            match e {
-                Expression::ImageSample { .. } | Expression::ImageLoad { .. } => has_image_op = true,
-                Expression::Math { fun, .. } if matches!(fun, naga::ir::MathFunction::SmoothStep | naga::ir::MathFunction::Clamp) => has_saturate = true,
-                _ => {}
+            if let Expression::Math { fun, .. } = e {
+                if matches!(fun, naga::ir::MathFunction::SmoothStep | naga::ir::MathFunction::Clamp) {
+                    has_saturate = true;
+                }
             }
         }
     };
@@ -1216,7 +1219,7 @@ fn compute_probe_span(module: &Module) -> bool {
     for (_, f) in module.functions.iter() {
         scan(&f.expressions);
     }
-    has_saturate && !has_image_op
+    has_saturate
 }
 
 pub(crate) fn analyze_fragment(
@@ -1525,11 +1528,22 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
     let Some((idx, entry)) = find_entry(&fmodule, naga::ShaderStage::Fragment, &frag.entry_point) else {
         return FragPlan { failed: true, ..Default::default() };
     };
-    let mut interp_map: HashMap<u32, Option<Interpolation>> = HashMap::new();
+    let mut interp_map: Vec<(u32, Option<Interpolation>)> = Vec::new();
     for arg in &entry.function.arguments {
         collect_interp_map(&fmodule, arg.ty, arg.binding.as_ref(), &mut interp_map);
     }
+    interp_map.sort_by_key(|(loc, _)| *loc);
     let shared = make_shared(fmodule.clone(), &snap.bind_groups, Some(&pipeline.layout), &frag.constants, &snap.immediates);
+    let handle_ptrs: Vec<usize> = frag
+        .jit
+        .as_ref()
+        .map(|jit| jit.snapshot_handles(&shared.bindings))
+        .unwrap_or_default();
+    let uniform_snapshot: (usize, Vec<u64>) = frag
+        .jit
+        .as_ref()
+        .map(|jit| jit.snapshot_uniforms(&fmodule, &shared.bindings))
+        .unwrap_or_default();
     FragPlan {
         shared: Some(shared),
         entry: Some((idx, Arc::new(entry.clone()))),
@@ -1542,6 +1556,8 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         probe_span: frag.probe_span && !span_off,
         interval_ok: frag.interval_ok && !span_off,
         jit: frag.jit.clone(),
+        handle_ptrs,
+        uniform_snapshot,
     }
 }
 
@@ -1615,7 +1631,8 @@ fn expr_children(expr: &Expression, in_entry: bool) -> (Vec<usize>, bool) {
             }
         }
         Derivative { .. } => dirty = true,
-        CallResult(_) | AtomicResult { .. } | WorkGroupUniformLoadResult { .. } => dirty = true,
+        CallResult(_) => {}
+        AtomicResult { .. } | WorkGroupUniformLoadResult { .. } => dirty = true,
         FunctionArgument(_) => { if !in_entry { dirty = true; } }
         Literal(_) | Constant(_) | Override(_) | ZeroValue(_) | GlobalVariable(_) | LocalVariable(_) => {}
         _ => dirty = true,
@@ -1693,14 +1710,23 @@ fn module_has_side_effects(module: &Module) -> bool {
         || module.functions.iter().any(|(_, f)| block_has_side_effects(&f.body, &f.expressions, module))
 }
 
+pub(crate) fn interp_at(map: &[(u32, Option<Interpolation>)], location: u32) -> Option<Interpolation> {
+    match map.binary_search_by_key(&location, |(loc, _)| *loc) {
+        Ok(i) => map[i].1,
+        Err(_) => None,
+    }
+}
+
 fn collect_interp_map(
     module: &Module,
     ty: naga::Handle<naga::ir::Type>,
     binding: Option<&Binding>,
-    out: &mut HashMap<u32, Option<Interpolation>>,
+    out: &mut Vec<(u32, Option<Interpolation>)>,
 ) {
     if let Some(Binding::Location { location, interpolation, .. }) = binding {
-        out.entry(*location).or_insert(*interpolation);
+        if !out.iter().any(|(loc, _)| loc == location) {
+            out.push((*location, *interpolation));
+        }
     }
     if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
         for m in members {
@@ -1759,6 +1785,16 @@ fn collect_draw(
     };
 
     let shared = make_shared(module.clone(), &snap.bind_groups, Some(&pipeline.layout), &pipeline.constants, &snap.immediates);
+    let vertex_handle_ptrs: Vec<usize> = pipeline
+        .vertex_jit
+        .as_ref()
+        .map(|jit| jit.snapshot_handles(&shared.bindings))
+        .unwrap_or_default();
+    let vertex_uniform_snapshot: (usize, Vec<u64>) = pipeline
+        .vertex_jit
+        .as_ref()
+        .map(|jit| jit.snapshot_uniforms(&module, &shared.bindings))
+        .unwrap_or_default();
     let runner = Runner::new(shared.clone());
 
     let mut seq: Vec<ClipVert> = Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
@@ -1821,6 +1857,8 @@ fn collect_draw(
                             pos += n;
                         }
                         jit.fills_deriv_packets(inp, None);
+                        jit.write_uniform_snapshot(inp, vertex_uniform_snapshot.0, &vertex_uniform_snapshot.1);
+                        jit.write_handles(inp, &vertex_handle_ptrs);
                         outp.clear();
                         outp.resize(jit.out_slots(), 0);
                         let killed = jit.run_jit(inp, outp);

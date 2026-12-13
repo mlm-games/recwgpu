@@ -61,7 +61,7 @@ fn bary_at(verts: &[ScreenVert; 3], px: f32, py: f32) -> ([f32; 3], f32) {
 }
 
 fn interp_varyings(
-    interp_map: &HashMap<u32, Option<Interpolation>>,
+    interp_map: &[(u32, Option<Interpolation>)],
     verts: &[ScreenVert; 3],
     bary: [f32; 3],
 ) -> Vec<(u32, Val)> {
@@ -70,7 +70,7 @@ fn interp_varyings(
     for (loc, va) in verts[0].clip.varyings.iter() {
         let vb = verts[1].clip.varying_get(*loc).unwrap_or(va);
         let vc = verts[2].clip.varying_get(*loc).unwrap_or(va);
-        let interpolation = interp_map.get(loc).copied().flatten();
+        let interpolation = crate::raster::interp_at(interp_map, *loc);
         let is_flat = matches!(interpolation, Some(Interpolation::Flat))
             || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
         out.push((
@@ -88,6 +88,14 @@ fn interp_varyings(
 
 fn varying_get<'a>(varyings: &'a [(u32, Val)], location: u32) -> Option<&'a Val> {
     varyings.iter().find(|(l, _)| *l == location).map(|(_, v)| v)
+}
+
+fn varying_at<'a>(v: &'a ScreenVert, idx: Option<usize>, location: u32) -> Option<&'a Val> {
+    let i = idx?;
+    match v.clip.varyings.get(i) {
+        Some((l, val)) if *l == location => Some(val),
+        _ => None,
+    }
 }
 
 fn centre_at(verts: &[ScreenVert; 3], bary: [f32; 3]) -> (f32, f32, f32, f32) {
@@ -151,6 +159,49 @@ fn val_slot(v: &Val) -> u64 {
     }
 }
 
+fn val_eq(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::F32(x), Val::F32(y)) => x == y,
+        (Val::F64(x), Val::F64(y)) => x == y,
+        (Val::I32(x), Val::I32(y)) => x == y,
+        (Val::U32(x), Val::U32(y)) => x == y,
+        (Val::I64(x), Val::I64(y)) => x == y,
+        (Val::U64(x), Val::U64(y)) => x == y,
+        (Val::Bool(x), Val::Bool(y)) => x == y,
+        (Val::Vec(x), Val::Vec(y)) | (Val::Arr(x), Val::Arr(y)) | (Val::Struct(x), Val::Struct(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| val_eq(p, q))
+        }
+        (Val::Mat { elems: x, .. }, Val::Mat { elems: y, .. }) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| val_eq(p, q)),
+        (Val::Ptr(_), Val::Ptr(_)) => false,
+        _ => false,
+    }
+}
+
+fn write_flat_slots(dst: &mut [u64], va: &Val) -> usize {
+    match va {
+        Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
+            let mut pos = 0usize;
+            for x in elems {
+                pos += write_flat_slots(&mut dst[pos..], x);
+            }
+            pos
+        }
+        Val::Mat { elems, .. } => {
+            let mut pos = 0usize;
+            for x in elems {
+                pos += write_flat_slots(&mut dst[pos..], x);
+            }
+            pos
+        }
+        _ => {
+            if !dst.is_empty() {
+                dst[0] = val_slot(va);
+            }
+            1
+        }
+    }
+}
+
 fn write_interp_slots(
     dst: &mut [u64],
     va: &Val,
@@ -160,6 +211,24 @@ fn write_interp_slots(
     inv_ws: [f32; 3],
     perspective: bool,
     is_flat: bool,
+) -> usize {
+    if !is_flat && val_eq(va, vb) && val_eq(va, vc) {
+        return write_flat_slots(dst, va);
+    }
+    let den = bary[0] * inv_ws[0] + bary[1] * inv_ws[1] + bary[2] * inv_ws[2];
+    write_interp_slots_inner(dst, va, vb, vc, bary, inv_ws, perspective, is_flat, den)
+}
+
+fn write_interp_slots_inner(
+    dst: &mut [u64],
+    va: &Val,
+    vb: &Val,
+    vc: &Val,
+    bary: [f32; 3],
+    inv_ws: [f32; 3],
+    perspective: bool,
+    is_flat: bool,
+    den: f32,
 ) -> usize {
     match va {
         Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
@@ -171,7 +240,7 @@ fn write_interp_slots(
             for (i, x) in elems.iter().enumerate() {
                 let y = eb.get(i).unwrap_or(x);
                 let z = ec.get(i).unwrap_or(x);
-                pos += write_interp_slots(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat);
+                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den);
             }
             pos
         }
@@ -188,7 +257,7 @@ fn write_interp_slots(
             for (i, x) in elems.iter().enumerate() {
                 let y = eb.get(i).unwrap_or(x);
                 let z = ec.get(i).unwrap_or(x);
-                pos += write_interp_slots(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat);
+                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den);
             }
             pos
         }
@@ -196,7 +265,23 @@ fn write_interp_slots(
             let slot = if is_flat {
                 val_slot(va)
             } else {
-                val_slot(&crate::raster::interp3(va, vb, vc, bary, inv_ws, perspective))
+                match (va, vb, vc) {
+                    (Val::F32(x), Val::F32(y), Val::F32(z)) => {
+                        let v = if perspective {
+                            let num = bary[0] * x * inv_ws[0] + bary[1] * y * inv_ws[1] + bary[2] * z * inv_ws[2];
+                            if den != 0.0 { num / den } else { 0.0 }
+                        } else {
+                            bary[0] * x + bary[1] * y + bary[2] * z
+                        };
+                        v.to_bits() as u64
+                    }
+                    (Val::F64(x), Val::F64(y), Val::F64(z)) => {
+                        let v = crate::raster::interp3(va, vb, vc, bary, inv_ws, perspective);
+                        let _ = (x, y, z);
+                        val_slot(&v)
+                    }
+                    _ => val_slot(&crate::raster::interp3(va, vb, vc, bary, inv_ws, perspective)),
+                }
             };
             if !dst.is_empty() {
                 dst[0] = slot;
@@ -211,7 +296,7 @@ struct JitArgCtx<'a> {
     bary: [f32; 3],
     inv_ws: [f32; 3],
     degenerate: bool,
-    interp_map: &'a std::collections::HashMap<u32, Option<Interpolation>>,
+    interp_map: &'a [(u32, Option<Interpolation>)],
     pos_slots: &'a [u64; 4],
     bary_persp: &'a [u64; 3],
     bary_plain: &'a [u64; 3],
@@ -258,7 +343,11 @@ fn build_jit_packet(
     packet: &mut [u64],
 ) {
     let _jit = ctx.frag.jit.as_ref().expect("jit present");
-    build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate)
+    build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate);
+    if let Some(jit) = &ctx.frag.jit {
+        jit.write_uniform_snapshot(packet, ctx.frag.uniform_snapshot.0, &ctx.frag.uniform_snapshot.1);
+        jit.write_handles(packet, &ctx.frag.handle_ptrs);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -323,10 +412,11 @@ fn build_jit_packet_with(
     ) {
         if let Some(b) = binding {
             if let Binding::Location { location, .. } = b {
-                if let Some(va) = actx.verts[0].clip.varying_get(*location) {
-                    let vb = actx.verts[1].clip.varying_get(*location).unwrap_or(va);
-                    let vc = actx.verts[2].clip.varying_get(*location).unwrap_or(va);
-                    let interpolation = actx.interp_map.get(location).copied().flatten();
+                let idx = actx.verts[0].clip.varyings.iter().position(|(l, _)| l == location);
+                if let Some(va) = idx.map(|i| &actx.verts[0].clip.varyings[i].1) {
+                    let vb = varying_at(&actx.verts[1], idx, *location).unwrap_or_else(|| actx.verts[1].clip.varying_get(*location).unwrap_or(va));
+                    let vc = varying_at(&actx.verts[2], idx, *location).unwrap_or_else(|| actx.verts[2].clip.varying_get(*location).unwrap_or(va));
+                    let interpolation = crate::raster::interp_at(actx.interp_map, *location);
                     let is_flat = actx.degenerate
                         || matches!(interpolation, Some(Interpolation::Flat))
                         || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
@@ -471,6 +561,13 @@ fn execute_fragment(
             frag_depth: jo.frag_depth,
             captures: jo.captures,
         };
+    }
+    if matches!(mode, ExecMode::Legacy) && ctx.frag.jit.is_some() && ctx.frag.has_deriv && area_for_interp >= 1e-12 && ctx.frag.tile_ok {
+        let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+        let x_map = capture_only_map(ctx, setup, verts, px as i64 + 1, py as i64, prim_index, front_facing, &mut outside);
+        let y_map = capture_only_map(ctx, setup, verts, px as i64, py as i64 + 1, prim_index, front_facing, &mut outside);
+        let values = std::rc::Rc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
+        return execute_fragment(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Tile(values));
     }
     let jit_attempt: Option<(Option<Val>, bool, Vec<(CaptureKey, Val)>)> = None;
     let legacy_neighbour = if jit_attempt.is_none() && matches!(mode, ExecMode::Legacy) && ctx.frag.has_deriv && area_for_interp >= 1e-12 {

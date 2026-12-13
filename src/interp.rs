@@ -952,44 +952,56 @@ impl Runner {
         result
     }
 
+    fn record_captures(&self, fid: u32, h: Handle<Expression>, v: &Val) {
+        let fk = {
+            let frames = self.frames.borrow();
+            match frames.get(&fid) {
+                Some(frame) => frame.func_key,
+                None => return,
+            }
+        };
+        let capture_hit = self
+            .capture
+            .as_ref()
+            .map(|c| c.func_key == fk && c.expr_idx == h.index())
+            .unwrap_or(false);
+        if capture_hit {
+            let cell = self.capture.as_ref().unwrap().cell.clone();
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(v.clone());
+            }
+        }
+        let record_all = self
+            .capture_keys
+            .as_ref()
+            .map(|keys| keys.contains(&capture_key(fk, h.index())))
+            .unwrap_or(false);
+        if record_all {
+            let key = capture_key(fk, h.index());
+            let mut captured = self.captured.borrow_mut();
+            if !captured.iter().any(|(k, _)| *k == key) {
+                captured.push((key, v.clone()));
+            }
+        }
+    }
+
     pub fn eval(&self, frame_id: Option<u32>, arena: &Arena<Expression>, h: Handle<Expression>) -> Val {
         if let Some(fid) = frame_id {
-            let frames = self.frames.borrow();
-            if let Some(frame) = frames.get(&fid) {
-                if let Some(Some(v)) = frame.cache.get(h.index()) {
-                    return v.clone();
-                }
+            let hit = {
+                let frames = self.frames.borrow();
+                frames.get(&fid).and_then(|frame| frame.cache.get(h.index())).cloned().flatten()
+            };
+            if let Some(v) = hit {
+                self.record_captures(fid, h, &v);
+                return v;
             }
         }
         let v = self.eval_inner(frame_id, arena, h);
         if let Some(fid) = frame_id {
+            self.record_captures(fid, h, &v);
             let mut frames = self.frames.borrow_mut();
             if let Some(frame) = frames.get_mut(&fid) {
-                let fk = frame.func_key;
-                let capture_hit = self
-                    .capture
-                    .as_ref()
-                    .map(|c| c.func_key == fk && c.expr_idx == h.index())
-                    .unwrap_or(false);
-                if capture_hit {
-                    let cell = self.capture.as_ref().unwrap().cell.clone();
-                    let mut slot = cell.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(v.clone());
-                    }
-                }
-                let record_all = self
-                    .capture_keys
-                    .as_ref()
-                    .map(|keys| keys.contains(&capture_key(fk, h.index())))
-                    .unwrap_or(false);
-                if record_all {
-                    let key = capture_key(fk, h.index());
-                    let mut captured = self.captured.borrow_mut();
-                    if !captured.iter().any(|(k, _)| *k == key) {
-                        captured.push((key, v.clone()));
-                    }
-                }
                 if h.index() < frame.cache.len() {
                     frame.cache[h.index()] = Some(v.clone());
                 }
@@ -2074,6 +2086,7 @@ pub fn relational_op(fun: RelationalFunction, v: &Val) -> Val {
 pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: Option<&Val>, module: &Module) -> Val {
     use MathFunction::*;
     let zero = || Val::F32(0.0);
+    let b_missing = b.is_none();
     let b_owned = b.cloned().unwrap_or_else(|| Val::U32(0));
     let b = Some(&b_owned);
     let pad3 = |mut v: Vec<Val>| -> Vec<Val> {
@@ -2271,6 +2284,7 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
         _ => {
             let f1 = |x: &Val| scalar_unary(fun, x);
             match (b, c) {
+                (_, _) if b_missing => map1(a, &f1),
                 (Some(bv), Some(cv)) => map3(a, bv, cv, &|x, y, z| scalar_ternary(fun, x, y, z)),
                 (Some(bv), None) => {
                     if fun == Ldexp {

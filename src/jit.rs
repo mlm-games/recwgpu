@@ -486,6 +486,25 @@ fn slot_as_f32(slot: u64, lane: Lane) -> f32 {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct HandleRegion {
+    pub group: u32,
+    pub binding: u32,
+    pub byte_offset: usize,
+    pub slot_offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct UniformRegion {
+    pub group: u32,
+    pub binding: u32,
+    pub byte_len: usize,
+    pub byte_offset: usize,
+    pub slot_offset: usize,
+    pub pointee: JType,
+    pub pointee_handle: Handle<naga::ir::Type>,
+}
+
 pub struct CompiledEntry {
     func_ptr: usize,
     arg_tys: Vec<JType>,
@@ -496,6 +515,13 @@ pub struct CompiledEntry {
     out_slots: usize,
     entry_idx: usize,
     outputs: Vec<OutputSlot>,
+    uniform_regions: Vec<UniformRegion>,
+    handle_regions: Vec<HandleRegion>,
+    arg_slots: usize,
+    deriv_presence_base: usize,
+    deriv_site_lanes: Vec<usize>,
+    result_lanes: usize,
+    capture_lanes: Vec<usize>,
 }
 
 type JitFn = unsafe extern "C" fn(*const u64, *mut u64) -> i32;
@@ -524,7 +550,7 @@ impl CompiledEntry {
     }
 
     pub fn arg_slots_total(&self) -> usize {
-        self.arg_tys.iter().map(|t| t.lane_count()).sum()
+        self.arg_slots
     }
 
     pub fn result_ty(&self) -> Option<&JType> {
@@ -554,10 +580,10 @@ impl CompiledEntry {
         out_packet: &mut [u64],
         deriv: Option<(&[(CaptureKey, Val)], &[(CaptureKey, Val)])>,
     ) -> (Option<Val>, bool, Vec<(CaptureKey, Val)>) {
-        let mut pos = self.arg_slots_total();
-        let presence_base = pos + self.deriv_sites.iter().map(|s| s.ty.lane_count() * 2).sum::<usize>();
+        let mut pos = self.arg_slots;
+        let presence_base = self.deriv_presence_base;
         for (site_idx, site) in self.deriv_sites.iter().enumerate() {
-            let n = site.ty.lane_count();
+            let n = self.deriv_site_lanes[site_idx];
             let key_x = (0u8, self.entry_idx, site.operand_expr);
             let key_y = (0u8, self.entry_idx, site.operand_expr);
             let mut present = false;
@@ -583,11 +609,11 @@ impl CompiledEntry {
         let killed = self.run_jit(in_packet, out_packet);
         let result = self.result_ty.as_ref().map(|ty| slots_to_val(&out_packet, ty));
         let mut captures: Vec<(CaptureKey, Val)> = Vec::with_capacity(self.captures.len());
-        let mut cpos = self.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
-        for spec in &self.captures {
+        let mut cpos = self.result_lanes;
+        for (i, spec) in self.captures.iter().enumerate() {
             let v = slots_to_val(&out_packet[cpos..], &spec.ty);
             captures.push((spec.key, v));
-            cpos += spec.ty.lane_count();
+            cpos += self.capture_lanes[i];
         }
         (result, killed, captures)
     }
@@ -597,15 +623,74 @@ impl CompiledEntry {
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
     }
 
+    pub fn snapshot_uniforms(&self, module: &NagaModule, bindings: &crate::interp::Bindings) -> (usize, Vec<u64>) {
+        if self.uniform_regions.is_empty() {
+            return (0, Vec::new());
+        }
+        let base = self.uniform_regions.iter().map(|r| r.slot_offset).min().unwrap_or(0);
+        let end = self
+            .uniform_regions
+            .iter()
+            .map(|r| r.slot_offset + (r.byte_len + 7) / 8)
+            .max()
+            .unwrap_or(base);
+        let mut words = vec![0u64; end - base];
+        for region in &self.uniform_regions {
+            let Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) = bindings.get(region.group, region.binding) else {
+                continue;
+            };
+            let backing = crate::interp::Backing::Buffer(buffer.clone(), *offset);
+            let val = crate::interp::decode_value(
+                module,
+                crate::interp::Declar::Handle(region.pointee_handle),
+                &backing,
+                0,
+                crate::interp::Space::Uniform,
+            );
+            let rel = region.slot_offset - base;
+            let n = region.pointee.lane_count();
+            val_to_slots_into(&val, &region.pointee, &mut words[rel..rel + n]);
+        }
+        (base, words)
+    }
+
+    pub fn write_uniform_snapshot(&self, packet: &mut [u64], base: usize, words: &[u64]) {
+        for (i, w) in words.iter().enumerate() {
+            let slot = base + i;
+            if slot < packet.len() {
+                packet[slot] = *w;
+            }
+        }
+    }
+
+    pub fn snapshot_handles(&self, bindings: &crate::interp::Bindings) -> Vec<usize> {
+        self.handle_regions
+            .iter()
+            .map(|r| match bindings.get(r.group, r.binding) {
+                Some(crate::types::BoundResource::TextureView(v)) => Arc::as_ptr(v) as usize,
+                Some(crate::types::BoundResource::Sampler(s)) => Arc::as_ptr(s) as usize,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    pub fn write_handles(&self, packet: &mut [u64], ptrs: &[usize]) {
+        for (i, region) in self.handle_regions.iter().enumerate() {
+            if region.slot_offset < packet.len() {
+                packet[region.slot_offset] = ptrs.get(i).copied().unwrap_or(0) as u64;
+            }
+        }
+    }
+
     pub fn fills_deriv_packets(
         &self,
         in_packet: &mut [u64],
         deriv: Option<(&[(CaptureKey, Val)], &[(CaptureKey, Val)])>,
     ) {
-        let mut pos = self.arg_slots_total();
-        let presence_base = pos + self.deriv_sites.iter().map(|s| s.ty.lane_count() * 2).sum::<usize>();
+        let mut pos = self.arg_slots;
+        let presence_base = self.deriv_presence_base;
         for (site_idx, site) in self.deriv_sites.iter().enumerate() {
-            let n = site.ty.lane_count();
+            let n = self.deriv_site_lanes[site_idx];
             let key_x = (0u8, self.entry_idx, site.operand_expr);
             let key_y = (0u8, self.entry_idx, site.operand_expr);
             let mut present = false;
@@ -653,11 +738,11 @@ impl CompiledEntry {
             }
         }
         let mut captures: Vec<(CaptureKey, Val)> = Vec::with_capacity(self.captures.len());
-        let mut cpos = self.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
-        for spec in &self.captures {
+        let mut cpos = self.result_lanes;
+        for (i, spec) in self.captures.iter().enumerate() {
             let v = slots_to_val(&out_packet[cpos..], &spec.ty);
             captures.push((spec.key, v));
-            cpos += spec.ty.lane_count();
+            cpos += self.capture_lanes[i];
         }
         JitOutcome { colors, second, frag_depth, captures }
     }
@@ -840,6 +925,12 @@ struct Compiler<'m> {
     captures: Vec<CaptureSpec>,
     deriv_sites: Vec<DerivSpec>,
     capture_keys: HashSet<CaptureKey>,
+    uniform_regions: Vec<UniformRegion>,
+    uniform_by_handle: HashMap<usize, usize>,
+    uniform_total_bytes: usize,
+    handle_regions: Vec<HandleRegion>,
+    handle_by_handle: HashMap<usize, usize>,
+    handle_total_slots: usize,
 }
 
 impl<'m> Compiler<'m> {
@@ -925,8 +1016,13 @@ fn convert_lane(b: &mut FunctionBuilder, v: Value, from: Lane, to: Lane) -> Valu
         return from_f64(b, f, to);
     }
     if to.is_float() {
-        let f = to_f64(b, v, from);
-        return f;
+        return match to {
+            Lane::F32 => match from {
+                Lane::S8 | Lane::S16 | Lane::S32 | Lane::S64 | Lane::Bool => b.ins().fcvt_from_sint(types::F32, v),
+                _ => b.ins().fcvt_from_uint(types::F32, v),
+            },
+            _ => to_f64(b, v, from),
+        };
     }
     if to == Lane::Bool {
         if from == Lane::Bool {
@@ -938,6 +1034,9 @@ fn convert_lane(b: &mut FunctionBuilder, v: Value, from: Lane, to: Lane) -> Valu
     }
     let from_bits = from.width_bits();
     let to_bits = to.width_bits();
+    if to_bits == from_bits {
+        return v;
+    }
     if to_bits > from_bits {
         if from.is_signed_int() || from == Lane::Bool {
             b.ins().sextend(to.crtype(), v)
@@ -988,6 +1087,7 @@ struct FnTranslator<'a, 'm> {
     cache: HashMap<usize, JVal>,
     type_cache: HashMap<usize, JType>,
     call_result_tys: HashMap<usize, JType>,
+    call_results: HashMap<usize, JVal>,
     exit_block: Block,
     exit_result_lanes: Vec<Lane>,
     capture_slots: Vec<CaptureSlot>,
@@ -998,6 +1098,9 @@ struct FnTranslator<'a, 'm> {
     loop_stack: Vec<LoopCtx>,
     temp_in: Option<StackSlot>,
     temp_out: Option<StackSlot>,
+    in_ptr: Value,
+    uniform_base_bytes: i64,
+    handle_base_bytes: i64,
 }
 
 impl<'a, 'm> FnTranslator<'a, 'm> {
@@ -1061,6 +1164,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let bt = self.ty_of(arena, *base)?;
                 match &bt {
                     JType::Struct(members) => members.get(*index as usize)?.clone(),
+                    JType::Pointer(inner) => match &**inner {
+                        JType::Struct(members) => JType::Pointer(Box::new(members.get(*index as usize)?.clone())),
+                        _ => elem_type(&bt)?,
+                    },
                     _ => elem_type(&bt)?,
                 }
             }
@@ -1195,8 +1302,29 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 shape_with_lane(&ot, lane)
             }
             Expression::Bitcast { ty, .. } => jtype_of(module, *ty)?,
+            Expression::ImageSample { image, .. } => texture_result_ty(module, arena, *image)?,
+            Expression::ImageLoad { image, .. } => texture_result_ty(module, arena, *image)?,
+            Expression::ImageQuery { image, query } => match query {
+                naga::ir::ImageQuery::Size { .. } => {
+                    let dim = image_dim_of(module, arena, *image)?;
+                    match dim {
+                        naga::ir::ImageDimension::D1 => JType::Scalar(Lane::U32),
+                        naga::ir::ImageDimension::D3 => JType::Vector(3, Lane::U32),
+                        _ => JType::Vector(2, Lane::U32),
+                    }
+                }
+                _ => JType::Scalar(Lane::U32),
+            },
             Expression::CallResult(f) => self.call_result_tys.get(&f.index())?.clone(),
-            Expression::GlobalVariable(_) => return None,
+            Expression::GlobalVariable(g) => {
+                if let Some(region) = self.comp.uniform_by_handle.get(&g.index()).and_then(|i| self.comp.uniform_regions.get(*i)) {
+                    JType::Pointer(Box::new(region.pointee.clone()))
+                } else if self.comp.handle_by_handle.contains_key(&g.index()) {
+                    JType::Scalar(Lane::U64)
+                } else {
+                    return None;
+                }
+            }
             Expression::ArrayLength(ptr) => {
                 let pt = self.ty_of(arena, *ptr)?;
                 match pt {
@@ -1213,22 +1341,58 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 }
 
+fn image_dim_of(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<naga::ir::ImageDimension> {
+    let g = match &arena[image_h] {
+        Expression::GlobalVariable(g) => *g,
+        _ => return None,
+    };
+    let global = &module.global_variables[g];
+    let pointee = crate::interp::pointee_handle(module, global.ty);
+    match &module.types[pointee].inner {
+        TypeInner::Image { dim, .. } => Some(*dim),
+        _ => None,
+    }
+}
+
+fn texture_result_ty(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<JType> {
+    let g = match &arena[image_h] {
+        Expression::GlobalVariable(g) => *g,
+        _ => return None,
+    };
+    let global = &module.global_variables[g];
+    let pointee = crate::interp::pointee_handle(module, global.ty);
+    match &module.types[pointee].inner {
+        TypeInner::Image { class, .. } => match class {
+            naga::ir::ImageClass::Depth { .. } => Some(JType::Scalar(Lane::F32)),
+            naga::ir::ImageClass::Sampled { kind, .. } => {
+                let lane = match kind {
+                    ScalarKind::Float => Lane::F32,
+                    ScalarKind::Sint => Lane::S32,
+                    ScalarKind::Uint => Lane::U32,
+                    _ => return None,
+                };
+                Some(JType::Vector(4, lane))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn elem_type(bt: &JType) -> Option<JType> {
     match bt {
         JType::Pointer(inner) => match &**inner {
-            JType::Array(elem, _) => Some((**elem).clone()),
-            JType::Vector(_, lane) => Some(JType::Scalar(*lane)),
-            JType::Matrix { rows, lane, .. } => Some(JType::Vector(*rows, *lane)),
-            JType::Scalar(lane) => Some(JType::Scalar(*lane)),
-            other => Some(other.clone()),
+            JType::Array(elem, _) => Some(JType::Pointer(elem.clone())),
+            JType::Vector(_, lane) => Some(JType::Pointer(Box::new(JType::Scalar(*lane)))),
+            JType::Matrix { rows, lane, .. } => Some(JType::Pointer(Box::new(JType::Vector(*rows, *lane)))),
+            JType::Scalar(_) => Some(bt.clone()),
+            JType::Struct(_) => None,
+            other => Some(JType::Pointer(Box::new(other.clone()))),
         },
         JType::Array(elem, _) => Some((**elem).clone()),
         JType::Vector(_, lane) => Some(JType::Scalar(*lane)),
         JType::Matrix { rows, lane, .. } => Some(JType::Vector(*rows, *lane)),
-        JType::Struct(members) => {
-            let _ = members;
-            None
-        }
+        JType::Struct(_) => None,
         JType::Scalar(lane) => Some(JType::Scalar(*lane)),
     }
 }
@@ -1523,7 +1687,20 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 Some(JVal { ty: JType::Vector(n, lane), lanes })
             }
             Expression::FunctionArgument(i) => self.arg_vals.get(*i as usize).cloned(),
-            Expression::GlobalVariable(_) => None,
+            Expression::GlobalVariable(g) => {
+                if let Some(region_idx) = self.comp.uniform_by_handle.get(&g.index()).copied() {
+                    let region = self.comp.uniform_regions.get(region_idx)?.clone();
+                    let off = self.uniform_base_bytes + region.byte_offset as i64;
+                    let base = self.builder.ins().iconst(types::I64, off);
+                    let addr = self.builder.ins().iadd(self.in_ptr, base);
+                    return Some(JVal { ty: JType::Pointer(Box::new(region.pointee.clone())), lanes: vec![addr] });
+                }
+                let region_idx = *self.comp.handle_by_handle.get(&g.index())?;
+                let region = self.comp.handle_regions.get(region_idx)?.clone();
+                let off = (self.handle_base_bytes + region.byte_offset as i64) as u32;
+                let ptr = load_lane(&mut self.builder, self.in_ptr, off, Lane::U64);
+                Some(JVal { ty: JType::Scalar(Lane::U64), lanes: vec![ptr] })
+            }
             Expression::LocalVariable(l) => {
                 let (slot, pointee) = self.local_slots_map().get(&l.index())?.clone();
                 let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
@@ -1688,7 +1865,143 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let target_ty = jtype_of(self.module, *ty)?;
                 self.eval_bitcast(v, target_ty)
             }
-            Expression::CallResult(f) => self.cache.get(&f.index()).cloned(),
+            Expression::CallResult(f) => self
+                .call_results
+                .get(&f.index())
+                .cloned()
+                .or_else(|| self.cache.get(&f.index()).cloned()),
+            Expression::ImageQuery { image, query } => {
+                let result_ty = self.ty_of(arena, h)?;
+                let img = self.eval(arena, *image)?;
+                let (kind, level_v) = match query {
+                    naga::ir::ImageQuery::Size { level } => {
+                        let lv = match level {
+                            Some(hh) => {
+                                let v = self.eval(arena, *hh)?;
+                                self.lane_i32(&v, 0)?
+                            }
+                            None => self.builder.ins().iconst(types::I32, 0),
+                        };
+                        (0, lv)
+                    }
+                    naga::ir::ImageQuery::NumLevels => (1, self.builder.ins().iconst(types::I32, 0)),
+                    naga::ir::ImageQuery::NumLayers => (2, self.builder.ins().iconst(types::I32, 0)),
+                    naga::ir::ImageQuery::NumSamples => (3, self.builder.ins().iconst(types::I32, 0)),
+                };
+                let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                    32,
+                    3,
+                ));
+                let out_addr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
+                let kind_v = self.builder.ins().iconst(types::I32, kind as i64);
+                let id = self.comp.libcalls["recwgpu_image_query"];
+                let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
+                let _ = self.builder.ins().call(f, &[img.lanes[0], kind_v, level_v, out_addr]);
+                let lanes = self.load_out_lanes(out_addr, &result_ty);
+                Some(JVal { ty: result_ty, lanes })
+            }
+            Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                if sample.is_some() {
+                    return None;
+                }
+                let result_ty = self.ty_of(arena, h)?;
+                let img = self.eval(arena, *image)?;
+                let coord = self.eval(arena, *coordinate)?;
+                let x = self.lane_i32(&coord, 0)?;
+                let zero_i = self.builder.ins().iconst(types::I32, 0);
+                let y = self.lane_i32(&coord, 1).unwrap_or(zero_i);
+                let z = self.lane_i32(&coord, 2).unwrap_or(zero_i);
+                let layer = match array_index {
+                    Some(hh) => {
+                        let lv = self.eval(arena, *hh)?;
+                        self.lane_i32(&lv, 0)?
+                    }
+                    None => zero_i,
+                };
+                let mip = match level {
+                    Some(hh) => {
+                        let lv = self.eval(arena, *hh)?;
+                        self.lane_i32(&lv, 0)?
+                    }
+                    None => zero_i,
+                };
+                self.call_tex_load(img.lanes[0], x, y, z, layer, mip, &result_ty)
+            }
+            Expression::ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+                if gather.is_some() || offset.is_some() {
+                    return None;
+                }
+                let result_ty = self.ty_of(arena, h)?;
+                let img = self.eval(arena, *image)?;
+                let samp = self.eval(arena, *sampler)?;
+                let coord = self.eval(arena, *coordinate)?;
+                let zero_f = self.builder.ins().f32const(0.0);
+                let zero_i = self.builder.ins().iconst(types::I32, 0);
+                let u = self.lane_f32(&coord, 0)?;
+                let v = self.lane_f32(&coord, 1).unwrap_or(zero_f);
+                let w = self.lane_f32(&coord, 2).unwrap_or(zero_f);
+                let layer = match array_index {
+                    Some(hh) => {
+                        let lv = self.eval(arena, *hh)?;
+                        self.lane_i32(&lv, 0)?
+                    }
+                    None => zero_i,
+                };
+                let (mode, lod_v, grads, bias_v) = match level {
+                    naga::ir::SampleLevel::Zero => (0, zero_f, [zero_f; 4], zero_f),
+                    naga::ir::SampleLevel::Exact(hh) => {
+                        let lv = self.eval(arena, *hh)?;
+                        (0, self.lane_f32(&lv, 0)?, [zero_f; 4], zero_f)
+                    }
+                    naga::ir::SampleLevel::Bias(hh) => {
+                        let bv = self.eval(arena, *hh)?;
+                        let bias = self.lane_f32(&bv, 0)?;
+                        let g = self.coord_grads(arena, *coordinate, &coord)?;
+                        (1, zero_f, g, bias)
+                    }
+                    naga::ir::SampleLevel::Auto => {
+                        let g = self.coord_grads(arena, *coordinate, &coord)?;
+                        (1, zero_f, g, zero_f)
+                    }
+                    naga::ir::SampleLevel::Gradient { x, y } => {
+                        let gx = self.eval(arena, *x)?;
+                        let gy = self.eval(arena, *y)?;
+                        let g = [
+                            self.lane_f32(&gx, 0)?,
+                            self.lane_f32(&gx, 1).unwrap_or(zero_f),
+                            self.lane_f32(&gy, 0)?,
+                            self.lane_f32(&gy, 1).unwrap_or(zero_f),
+                        ];
+                        (2, zero_f, g, zero_f)
+                    }
+                };
+                let (dr_v, has_dr_v) = match depth_ref {
+                    Some(hh) => {
+                        let dv = self.eval(arena, *hh)?;
+                        (self.lane_f32(&dv, 0)?, self.builder.ins().iconst(types::I32, 1))
+                    }
+                    None => (zero_f, zero_i),
+                };
+                let mode_v = self.builder.ins().iconst(types::I32, mode as i64);
+                let clamp_v = self.builder.ins().iconst(types::I32, *clamp_to_edge as i64);
+                self.call_tex_sample(
+                    img.lanes[0],
+                    samp.lanes[0],
+                    u,
+                    v,
+                    w,
+                    layer,
+                    lod_v,
+                    mode_v,
+                    grads,
+                    bias_v,
+                    clamp_v,
+                    dr_v,
+                    has_dr_v,
+                    &result_ty,
+                )
+            }
             Expression::ArrayLength(ptr) => {
                 let pv = self.eval(arena, *ptr)?;
                 match &pv.ty {
@@ -1708,6 +2021,111 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
 
     fn local_slots_map(&self) -> &HashMap<usize, (StackSlot, JType)> {
         &self.local_map
+    }
+
+    fn lane_f32(&mut self, v: &JVal, idx: usize) -> Option<Value> {
+        let lane = v.ty.scalar_lane()?;
+        let raw = *v.lanes.get(idx)?;
+        Some(convert_lane(&mut self.builder, raw, lane, Lane::F32))
+    }
+
+    fn lane_i32(&mut self, v: &JVal, idx: usize) -> Option<Value> {
+        let lane = v.ty.scalar_lane()?;
+        let raw = *v.lanes.get(idx)?;
+        Some(convert_lane(&mut self.builder, raw, lane, Lane::S32))
+    }
+
+    fn coord_grads(&mut self, _arena: &Arena<Expression>, coord_h: Handle<Expression>, coord: &JVal) -> Option<[Value; 4]> {
+        let site_idx = *self.deriv_by_operand.get(&coord_h.index())?;
+        let loaded = self
+            .deriv_loaded
+            .get(site_idx)
+            .map(|l| (l.x.clone(), l.y.clone()))?;
+        let lane = coord.ty.scalar_lane()?;
+        let zero_f = self.builder.ins().f32const(0.0);
+        // Match interpreter auto_lod semantics: neighbour *values* are
+        // passed to lod_from_grads as-is (not neighbour-minus-current).
+        let grad = |tr: &mut Self, neighs: &[Value], i: usize| -> Value {
+            match neighs.get(i) {
+                Some(n) => {
+                    let n = *n;
+                    convert_lane(&mut tr.builder, n, lane, Lane::F32)
+                }
+                _ => zero_f,
+            }
+        };
+        let _ = coord;
+        let dudx = grad(self, &loaded.0, 0);
+        let dvdx = grad(self, &loaded.0, 1);
+        let dudy = grad(self, &loaded.1, 0);
+        let dvdy = grad(self, &loaded.1, 1);
+        Some([dudx, dvdx, dudy, dvdy])
+    }
+
+    fn load_out_lanes(&mut self, out_addr: Value, ty: &JType) -> Vec<Value> {
+        let mut lanes = Vec::with_capacity(ty.lane_count());
+        for (i, lane) in ty.lane_kinds().iter().enumerate() {
+            let raw = load_lane(&mut self.builder, out_addr, (i * 8) as u32, Lane::U64);
+            let v = match lane {
+                Lane::F32 => {
+                    let t = self.builder.ins().ireduce(types::I32, raw);
+                    self.builder.ins().bitcast(types::F32, MemFlags::new(), t)
+                }
+                Lane::F64 => self.builder.ins().bitcast(types::F64, MemFlags::new(), raw),
+                Lane::S64 | Lane::U64 => raw,
+                other => self.builder.ins().ireduce(other.crtype(), raw),
+            };
+            lanes.push(v);
+        }
+        lanes
+    }
+
+    fn call_tex_load(&mut self, tex_ptr: Value, x: Value, y: Value, z: Value, layer: Value, mip: Value, result_ty: &JType) -> Option<JVal> {
+        let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+            32,
+            3,
+        ));
+        let out_addr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
+        let id = self.comp.libcalls["recwgpu_tex_load"];
+        let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
+        let _ = self.builder.ins().call(f, &[tex_ptr, x, y, z, layer, mip, out_addr]);
+        let lanes = self.load_out_lanes(out_addr, result_ty);
+        Some(JVal { ty: result_ty.clone(), lanes })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_tex_sample(
+        &mut self,
+        tex_ptr: Value,
+        samp_ptr: Value,
+        u: Value,
+        v: Value,
+        w: Value,
+        layer: Value,
+        lod: Value,
+        mode: Value,
+        grads: [Value; 4],
+        bias: Value,
+        clamp_v: Value,
+        depth_ref: Value,
+        has_dr: Value,
+        result_ty: &JType,
+    ) -> Option<JVal> {
+        let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+            32,
+            3,
+        ));
+        let out_addr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
+        let id = self.comp.libcalls["recwgpu_tex_sample"];
+        let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
+        let _ = self.builder.ins().call(
+            f,
+            &[tex_ptr, samp_ptr, u, v, w, layer, lod, mode, grads[0], grads[1], grads[2], grads[3], bias, clamp_v, depth_ref, has_dr, out_addr],
+        );
+        let lanes = self.load_out_lanes(out_addr, result_ty);
+        Some(JVal { ty: result_ty.clone(), lanes })
     }
 
     fn access_value(&mut self, bv: JVal, idx: Value, static_index: Option<usize>) -> Option<JVal> {
@@ -1968,6 +2386,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         Greater => IntCC::UnsignedGreaterThan,
                         _ => IntCC::UnsignedGreaterThanOrEqual,
                     };
+                    let y = if a_lane.crtype() != b_lane.crtype() { convert_lane(&mut self.builder, y, b_lane, a_lane) } else { y };
                     let c = self.builder.ins().icmp(cc, x, y);
                     make_bool(&mut self.builder, c)
                 } else {
@@ -1979,6 +2398,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         Greater => IntCC::SignedGreaterThan,
                         _ => IntCC::SignedGreaterThanOrEqual,
                     };
+                    let y = if a_lane.crtype() != b_lane.crtype() { convert_lane(&mut self.builder, y, b_lane, a_lane) } else { y };
                     let c = self.builder.ins().icmp(cc, x, y);
                     make_bool(&mut self.builder, c)
                 }
@@ -2019,9 +2439,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             }
             Add | Subtract | Multiply | Divide | Modulo => {
                 if float_op {
-                    let xf = if a_lane == Lane::F32 || a_lane == Lane::F64 { x } else { to_f64(&mut self.builder, x, a_lane) };
-                    let yf = if b_lane == Lane::F32 || b_lane == Lane::F64 { y } else { to_f64(&mut self.builder, y, b_lane) };
                     let lane = if a_lane.is_float() { a_lane } else { b_lane };
+                    let xf = convert_lane(&mut self.builder, x, a_lane, lane);
+                    let yf = convert_lane(&mut self.builder, y, b_lane, lane);
                     match op {
                         Add => self.builder.ins().fadd(xf, yf),
                         Subtract => self.builder.ins().fsub(xf, yf),
@@ -2037,6 +2457,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     }
                 } else {
                     let lane = a_lane;
+                    let y = if a_lane.crtype() != b_lane.crtype() { convert_lane(&mut self.builder, y, b_lane, a_lane) } else { y };
                     match op {
                         Add => self.builder.ins().iadd(x, y),
                         Subtract => self.builder.ins().isub(x, y),
@@ -2818,11 +3239,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     .lanes
                     .iter()
                     .zip(bv.lanes.iter())
-                    .zip(cv.lanes.iter())
-                    .map(|((x, y), z)| {
+                    .enumerate()
+                    .map(|(i, (x, y))| {
+                        let z = cv.lanes[i % cv.lanes.len().max(1)];
                         let xf = to_f64(&mut self.builder, *x, a_lane);
                         let yf = to_f64(&mut self.builder, *y, a_lane);
-                        let zf = to_f64(&mut self.builder, *z, cv.ty.scalar_lane().unwrap_or(Lane::F32));
+                        let zf = to_f64(&mut self.builder, z, cv.ty.scalar_lane().unwrap_or(Lane::F32));
                         let one = self.builder.ins().f64const(1.0);
                         let omz = self.builder.ins().fsub(one, zf);
                         let p1 = self.builder.ins().fmul(xf, omz);
@@ -3175,7 +3597,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let out_lanes: usize = info.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
                 let in_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
                     cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    (in_lanes.max(1) * 8) as u32,
+                    ((in_lanes.max(1) + 1) * 8 + self.comp.uniform_total_bytes + self.comp.handle_total_slots * 8) as u32,
                     3,
                 ));
                 let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
@@ -3191,6 +3613,36 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         store_lane(&mut self.builder, in_addr, off + (i * 8) as u32, *lane, av.lanes[i]);
                     }
                     off += (aty.lane_count() * 8) as u32;
+                }
+                // Copy uniform regions into the callee packet (after its
+                // single use_neighbour slot at `off`).
+                {
+                    let callee_base = off as i64 + 8;
+                    let regions: Vec<(usize, usize)> = self
+                        .comp
+                        .uniform_regions
+                        .iter()
+                        .map(|r| (r.byte_offset, r.byte_len))
+                        .collect();
+                    let my_base = self.uniform_base_bytes;
+                    let my_in = self.in_ptr;
+                    for (byte_offset, byte_len) in regions {
+                        let words = byte_len / 8;
+                        for w in 0..words {
+                            let src_off = (my_base + byte_offset as i64 + (w as i64) * 8) as u32;
+                            let v = load_lane(&mut self.builder, my_in, src_off, Lane::U64);
+                            let dst_off = (callee_base + byte_offset as i64 + (w as i64) * 8) as u32;
+                            store_lane(&mut self.builder, in_addr, dst_off, Lane::U64, v);
+                        }
+                    }
+                    let my_handle_base = self.handle_base_bytes;
+                    let callee_handle_base = callee_base + self.comp.uniform_total_bytes as i64;
+                    for i in 0..self.comp.handle_total_slots {
+                        let src_off = (my_handle_base + (i as i64) * 8) as u32;
+                        let v = load_lane(&mut self.builder, my_in, src_off, Lane::U64);
+                        let dst_off = (callee_handle_base + (i as i64) * 8) as u32;
+                        store_lane(&mut self.builder, in_addr, dst_off, Lane::U64, v);
+                    }
                 }
                 let fid = *self.comp.func_ids.get(&callee_idx)?;
                 let f = self.jit.declare_func_in_func(fid, &mut self.builder.func);
@@ -3212,6 +3664,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         lanes.push(load_lane(&mut self.builder, out_addr, (i * 8) as u32, *lane));
                     }
                     let rv = JVal { ty: rty.clone(), lanes };
+                    self.call_results.insert(callee_idx, rv.clone());
                     self.cache.insert(rh.index(), rv.clone());
                     if self.is_entry {
                         if let Some(&si) = self.capture_by_expr.get(&rh.index()) {
@@ -3244,6 +3697,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let reject_b = self.builder.create_block();
                 let join_b = self.builder.create_block();
                 self.builder.ins().brif(c, accept_b, &[], reject_b, &[]);
+                let saved_cache = self.cache.clone();
+                let saved_calls = self.call_results.clone();
                 self.builder.switch_to_block(accept_b);
                 self.builder.seal_block(accept_b);
                 let d_accept = self.tr_block(accept)?;
@@ -3252,6 +3707,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 self.builder.switch_to_block(reject_b);
                 self.builder.seal_block(reject_b);
+                self.cache = saved_cache.clone();
+                self.call_results = saved_calls.clone();
                 let d_reject = self.tr_block(reject)?;
                 if !d_reject {
                     self.builder.ins().jump(join_b, &[]);
@@ -3265,9 +3722,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 self.builder.switch_to_block(join_b);
                 self.builder.seal_block(join_b);
+                self.cache = saved_cache;
+                self.call_results = saved_calls;
                 Some(false)
             }
             Loop { body, continuing, break_if } => {
+                let saved_cache = self.cache.clone();
+                let saved_calls = self.call_results.clone();
                 let header = self.builder.create_block();
                 let body_b = self.builder.create_block();
                 let cont_b = self.builder.create_block();
@@ -3278,7 +3739,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.builder.switch_to_block(body_b);
                 self.builder.seal_block(body_b);
                 self.loop_stack.push(LoopCtx { continuing: cont_b, end: end_b });
-                self.cache.clear();
+                self.cache = saved_cache.clone();
+                self.call_results = saved_calls.clone();
                 let d_body = self.tr_block(body)?;
                 self.loop_stack.pop();
                 if !d_body {
@@ -3286,6 +3748,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 self.builder.switch_to_block(cont_b);
                 self.builder.seal_block(cont_b);
+                self.cache = saved_cache.clone();
+                self.call_results = saved_calls.clone();
                 self.loop_stack.push(LoopCtx { continuing: cont_b, end: end_b });
                 let d_cont = self.tr_block(continuing)?;
                 self.loop_stack.pop();
@@ -3304,12 +3768,16 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.builder.seal_block(header);
                 self.builder.switch_to_block(end_b);
                 self.builder.seal_block(end_b);
+                self.cache = saved_cache;
+                self.call_results = saved_calls;
                 Some(false)
             }
             Switch { selector, cases } => {
                 let sel = self.eval(self.arena, *selector)?;
                 let sel_lane = sel.ty.scalar_lane()?;
                 let sel64 = convert_lane(&mut self.builder, sel.lanes[0], sel_lane, Lane::S64);
+                let saved_cache = self.cache.clone();
+                let saved_calls = self.call_results.clone();
                 let end_b = self.builder.create_block();
                 let case_blocks: Vec<cranelift::codegen::ir::Block> = cases.iter().map(|_| self.builder.create_block()).collect();
                 let default_idx = cases.iter().position(|cs| cs.value == naga::ir::SwitchValue::Default);
@@ -3336,6 +3804,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 for (i, cs) in cases.iter().enumerate() {
                     self.builder.switch_to_block(case_blocks[i]);
                     self.builder.seal_block(case_blocks[i]);
+                    self.cache = saved_cache.clone();
+                    self.call_results = saved_calls.clone();
                     let d = self.tr_block(&cs.body)?;
                     pending_diverted.push(d);
                     if !d {
@@ -3356,6 +3826,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 self.builder.switch_to_block(end_b);
                 self.builder.seal_block(end_b);
+                self.cache = saved_cache;
+                self.call_results = saved_calls;
                 Some(false)
             }
             Break => {
@@ -3399,10 +3871,10 @@ fn collect_call_result_tys(
         for stmt in block.iter() {
             match stmt {
                 Call { function, result, .. } => {
-                    if let Some(r) = result {
+                    if result.is_some() {
                         if let Some(info) = fn_infos.get(&function.index()) {
                             if let Some(rt) = &info.result_ty {
-                                out.insert(r.index(), rt.clone());
+                                out.insert(function.index(), rt.clone());
                             }
                         }
                     }
@@ -3480,7 +3952,6 @@ fn reachable_functions(module: &NagaModule, entry_idx: usize) -> Option<Vec<usiz
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut state = HashMap::new();
-    state.insert(entry_idx, 1);
     scan_block(&entry.function.body, &mut out, &mut seen, &mut state, module)?;
     Some(out)
 }
@@ -3488,13 +3959,19 @@ fn reachable_functions(module: &NagaModule, entry_idx: usize) -> Option<Vec<usiz
 fn scan_bail(module: &NagaModule, arena: &Arena<Expression>, body: &naga::ir::Block, is_entry_arena: bool) -> Option<()> {
     for (_, e) in arena.iter() {
         match e {
-            Expression::ImageSample { .. }
-            | Expression::ImageLoad { .. }
-            | Expression::ImageQuery { .. }
-            | Expression::GlobalVariable(_)
-            | Expression::Override(_)
+            Expression::ImageSample { gather, offset, .. } if gather.is_some() || offset.is_some() => return None,
+            Expression::ImageLoad { sample, .. } if sample.is_some() => return None,
+            Expression::Override(_)
             | Expression::AtomicResult { .. }
             | Expression::WorkGroupUniformLoadResult { .. } => return None,
+            Expression::GlobalVariable(g) => {
+                if !matches!(
+                    module.global_variables[*g].space,
+                    naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle
+                ) {
+                    return None;
+                }
+            }
             Expression::Derivative { .. } if !is_entry_arena => return None,
             _ => {}
         }
@@ -3530,9 +4007,52 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
     if std::env::var("RECWGPU_DISABLE_JIT").as_deref() == Ok("1") {
         return None;
     }
-    if !module.global_variables.is_empty() || !module.overrides.is_empty() {
+    if !module.overrides.is_empty() {
         return None;
     }
+    // Uniform globals are snapshotted into the packet at invoke time;
+    // any other global space (storage/handle/private) bails via scan.
+    let mut uniform_regions: Vec<UniformRegion> = Vec::new();
+    let mut uniform_by_handle: HashMap<usize, usize> = HashMap::new();
+    {
+        let mut byte_offset = 0usize;
+        for (h, g) in module.global_variables.iter() {
+            if g.space != naga::ir::AddressSpace::Uniform {
+                continue;
+            }
+            let Some(binding) = &g.binding else { continue };
+            let pointee = pointee_jtype(module, g.ty)?;
+            let byte_len = ((pointee.packed_size() + 7) / 8) * 8;
+            uniform_by_handle.insert(h.index(), uniform_regions.len());
+            uniform_regions.push(UniformRegion {
+                group: binding.group,
+                binding: binding.binding,
+                byte_len,
+                byte_offset,
+                slot_offset: 0,
+                pointee,
+                pointee_handle: crate::interp::pointee_handle(module, g.ty),
+            });
+            byte_offset += byte_len;
+        }
+    }
+    let uniform_total_bytes: usize = uniform_regions.iter().map(|r| r.byte_len).sum();
+    let mut handle_regions: Vec<HandleRegion> = Vec::new();
+    let mut handle_by_handle: HashMap<usize, usize> = HashMap::new();
+    for (h, g) in module.global_variables.iter() {
+        if g.space != naga::ir::AddressSpace::Handle {
+            continue;
+        }
+        let Some(binding) = &g.binding else { continue };
+        handle_by_handle.insert(h.index(), handle_regions.len());
+        handle_regions.push(HandleRegion {
+            group: binding.group,
+            binding: binding.binding,
+            byte_offset: handle_regions.len() * 8,
+            slot_offset: 0,
+        });
+    }
+    let handle_total_slots = handle_regions.len();
     if capture_keys.iter().any(|(kind, idx, _)| *kind != 0 || *idx != entry_idx) {
         return None;
     }
@@ -3596,6 +4116,9 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
     builder.symbol("recwgpu_half_roundtrip", recwgpu_half_roundtrip as *const u8);
     builder.symbol("recwgpu_half_to_f32", recwgpu_half_to_f32_host as *const u8);
     builder.symbol("recwgpu_f32_to_half_bits", recwgpu_f32_to_half_bits_host as *const u8);
+    builder.symbol("recwgpu_tex_load", recwgpu_tex_load_host as *const u8);
+    builder.symbol("recwgpu_tex_sample", recwgpu_tex_sample_host as *const u8);
+    builder.symbol("recwgpu_image_query", recwgpu_image_query_host as *const u8);
     let mut jit = JITModule::new(builder);
     let sig = packet_sig();
     let mut libcalls: HashMap<&'static str, cranelift_module::FuncId> = HashMap::new();
@@ -3620,6 +4143,31 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
     declare_lib(&mut jit, &mut libcalls, "recwgpu_half_roundtrip", &[types::F32], types::F32)?;
     declare_lib(&mut jit, &mut libcalls, "recwgpu_half_to_f32", &[types::I32], types::F32)?;
     declare_lib(&mut jit, &mut libcalls, "recwgpu_f32_to_half_bits", &[types::F32], types::I32)?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "recwgpu_tex_load",
+        &[types::I64, types::I32, types::I32, types::I32, types::I32, types::I32, types::I64],
+        types::I32,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "recwgpu_image_query",
+        &[types::I64, types::I32, types::I32, types::I64],
+        types::I32,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "recwgpu_tex_sample",
+        &[
+            types::I64, types::I64, types::F32, types::F32, types::F32, types::I32, types::F32, types::I32,
+            types::F32, types::F32, types::F32, types::F32, types::F32, types::I32, types::F32, types::I32,
+            types::I64,
+        ],
+        types::I32,
+    )?;
     let mut func_ids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
     for &fi in &reachable {
         let id = jit.declare_function(&format!("fn{fi}"), Linkage::Export, &sig).ok()?;
@@ -3635,6 +4183,12 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         captures: Vec::new(),
         deriv_sites: Vec::new(),
         capture_keys: capture_keys.clone(),
+        uniform_regions,
+        uniform_by_handle,
+        uniform_total_bytes,
+        handle_regions,
+        handle_by_handle,
+        handle_total_slots,
     };
     let mut ctrl = ControlPlane::default();
     for &fi in &reachable {
@@ -3652,10 +4206,20 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
     jit.finalize_definitions().ok()?;
     let func_ptr = jit.get_finalized_function(entry_id) as usize;
     let arg_tys = entry_info.arg_tys.clone();
-    let in_slots: usize = arg_tys.iter().map(|t| t.lane_count()).sum::<usize>()
+    let uniform_base_slot: usize = arg_tys.iter().map(|t| t.lane_count()).sum::<usize>()
         + comp.deriv_sites.iter().map(|s| s.ty.lane_count() * 2).sum::<usize>()
         + comp.deriv_sites.len()
         + 1;
+    let mut uniform_regions_final = comp.uniform_regions.clone();
+    for r in uniform_regions_final.iter_mut() {
+        r.slot_offset = uniform_base_slot + r.byte_offset / 8;
+    }
+    let handle_base_slot: usize = uniform_base_slot + comp.uniform_total_bytes / 8;
+    let mut handle_regions_final = comp.handle_regions.clone();
+    for (i, r) in handle_regions_final.iter_mut().enumerate() {
+        r.slot_offset = handle_base_slot + i;
+    }
+    let in_slots: usize = handle_base_slot + comp.handle_total_slots;
     let out_slots: usize = entry_info
         .result_ty
         .as_ref()
@@ -3671,6 +4235,11 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         }
         v
     };
+    let arg_slots: usize = arg_tys.iter().map(|t| t.lane_count()).sum();
+    let deriv_site_lanes: Vec<usize> = comp.deriv_sites.iter().map(|s| s.ty.lane_count()).collect();
+    let deriv_presence_base = arg_slots + deriv_site_lanes.iter().map(|n| n * 2).sum::<usize>();
+    let result_lanes: usize = entry_info.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
+    let capture_lanes: Vec<usize> = comp.captures.iter().map(|c| c.ty.lane_count()).collect();
     Some(Arc::new(CompiledEntry {
         func_ptr,
         arg_tys,
@@ -3681,7 +4250,138 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         out_slots,
         entry_idx,
         outputs,
+        uniform_regions: uniform_regions_final,
+        handle_regions: handle_regions_final,
+        arg_slots,
+        deriv_presence_base,
+        deriv_site_lanes,
+        result_lanes,
+        capture_lanes,
     }))
+}
+
+fn val_lane_kind(v: &Val) -> Lane {
+    match v {
+        Val::F32(_) => Lane::F32,
+        Val::F64(_) => Lane::F64,
+        Val::I32(_) => Lane::S32,
+        Val::U32(_) => Lane::U32,
+        Val::I64(_) => Lane::S64,
+        Val::U64(_) => Lane::U64,
+        Val::Bool(_) => Lane::Bool,
+        _ => Lane::U64,
+    }
+}
+
+fn arc_clone_raw<T>(p: *const T) -> Arc<T> {
+    let md = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(p) });
+    (*md).clone()
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn recwgpu_tex_load_host(
+    tex: *const crate::types::TextureViewInner,
+    x: i32,
+    y: i32,
+    z: i32,
+    layer: i32,
+    mip: i32,
+    out: *mut u64,
+) -> i32 {
+    let view = arc_clone_raw(tex);
+    let coord = match view.dimension {
+        wgpu::TextureViewDimension::D1 => Val::I32(x),
+        wgpu::TextureViewDimension::D2 => Val::Vec(vec![Val::I32(x), Val::I32(y)]),
+        _ => Val::Vec(vec![Val::I32(x), Val::I32(y), Val::I32(z)]),
+    };
+    let layer_opt = if matches!(view.dimension, wgpu::TextureViewDimension::D3) {
+        None
+    } else {
+        Some(layer)
+    };
+    let result = crate::texture::image_load(&Val::Texture(view), &coord, layer_opt, mip.max(0) as u32, None);
+    for (i, s) in result.flat_scalars().iter().enumerate() {
+        unsafe {
+            *out.add(i) = scalar_slot(s, val_lane_kind(s));
+        }
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn recwgpu_tex_sample_host(
+    tex: *const crate::types::TextureViewInner,
+    samp: *const crate::types::SamplerInner,
+    u: f32,
+    v: f32,
+    w: f32,
+    layer: i32,
+    lod: f32,
+    mode: i32,
+    dudx: f32,
+    dvdx: f32,
+    dudy: f32,
+    dvdy: f32,
+    bias: f32,
+    clamp_to_edge: i32,
+    depth_ref: f32,
+    has_depth_ref: i32,
+    out: *mut u64,
+) -> i32 {
+    let view = arc_clone_raw(tex);
+    let sampler = arc_clone_raw(samp);
+    let lod_val = match mode {
+        1 => {
+            crate::texture::lod_from_grads(
+                &view,
+                &Val::Vec(vec![Val::F32(dudx), Val::F32(dvdx)]),
+                &Val::Vec(vec![Val::F32(dudy), Val::F32(dvdy)]),
+            ) + bias
+        }
+        2 => crate::texture::lod_from_grads(
+            &view,
+            &Val::Vec(vec![Val::F32(dudx), Val::F32(dvdx)]),
+            &Val::Vec(vec![Val::F32(dudy), Val::F32(dvdy)]),
+        ),
+        _ => lod,
+    };
+    let sampled = crate::texture::sample_texture_level(&view, &sampler, lod_val, [u, v, w], layer, clamp_to_edge != 0);
+    if has_depth_ref != 0 {
+        if let Some(cmp) = sampler.compare {
+            let pass = crate::texture::compare_fn(cmp, sampled[0], depth_ref);
+            unsafe {
+                *out = if pass { 1.0f32.to_bits() as u64 } else { 0 };
+            }
+            return 0;
+        }
+    }
+    for i in 0..4 {
+        unsafe {
+            *out.add(i) = sampled[i].to_bits() as u64;
+        }
+    }
+    0
+}
+
+extern "C" fn recwgpu_image_query_host(tex: *const crate::types::TextureViewInner, kind: i32, level: i32, out: *mut u64) -> i32 {
+    let view = arc_clone_raw(tex);
+    let values: [u64; 3] = match kind {
+        0 => {
+            let mip = level.max(0) as u32;
+            let idx = ((view.base_mip_level + mip) as usize).min(view.texture.levels.len().saturating_sub(1));
+            let (w, h, d) = view.texture.level_dims(idx as u32);
+            [w as u64, h as u64, d as u64]
+        }
+        1 => [view.texture.mip_level_count as u64, 0, 0],
+        2 => [view.texture.levels.first().map(|l| l.depth_layers).unwrap_or(1) as u64, 0, 0],
+        _ => [view.texture.sample_count as u64, 0, 0],
+    };
+    for (i, v) in values.iter().enumerate() {
+        unsafe {
+            *out.add(i) = *v;
+        }
+    }
+    0
 }
 
 extern "C" fn recwgpu_half_to_f32_host(bits: i32) -> f32 {
@@ -3741,6 +4441,7 @@ fn compile_function<'m>(
             cache: HashMap::new(),
             type_cache: HashMap::new(),
             call_result_tys: HashMap::new(),
+            call_results: HashMap::new(),
             exit_block: exit_placeholder,
             exit_result_lanes: Vec::new(),
             capture_slots: Vec::new(),
@@ -3751,6 +4452,9 @@ fn compile_function<'m>(
             loop_stack: Vec::new(),
             temp_in: None,
             temp_out: None,
+            in_ptr: dummy_val,
+            uniform_base_bytes: 0,
+            handle_base_bytes: 0,
         };
         let result_lanes: Vec<Lane> = info.result_ty.as_ref().map(|t| t.lane_kinds()).unwrap_or_default();
         tr.exit_result_lanes = result_lanes.clone();
@@ -3758,6 +4462,7 @@ fn compile_function<'m>(
         let entry_block = entry_block0;
         let params = tr.builder.block_params(entry_block).to_vec();
         let in_ptr = params[0];
+        tr.in_ptr = in_ptr;
         let out_ptr = params[1];
         let exit_block = tr.exit_block;
         tr.builder.append_block_param(exit_block, types::I32);
@@ -3777,6 +4482,10 @@ fn compile_function<'m>(
             off += (aty.lane_count() * 8) as u32;
         }
         tr.arg_vals = arg_vals;
+        if !is_entry {
+            tr.uniform_base_bytes = off as i64 + 8;
+            tr.handle_base_bytes = tr.uniform_base_bytes + tr.comp.uniform_total_bytes as i64;
+        }
         for (lh, local) in func.local_variables.iter() {
             let pointee = local_pointee(tr.module, local.ty)?;
             let slot = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
@@ -3792,10 +4501,24 @@ fn compile_function<'m>(
             let mut by_operand: HashMap<usize, usize> = HashMap::new();
             let mut operand_tys: HashMap<usize, JType> = HashMap::new();
             for (h, e) in tr.arena.iter() {
-                if let Expression::Derivative { expr, .. } = e {
+                let operand: Option<Handle<Expression>> = match e {
+                    Expression::Derivative { expr, .. } => Some(*expr),
+                    Expression::ImageSample { coordinate, level, .. }
+                        if matches!(
+                            level,
+                            naga::ir::SampleLevel::Auto | naga::ir::SampleLevel::Bias(_) | naga::ir::SampleLevel::Gradient { .. }
+                        ) =>
+                    {
+                        Some(*coordinate)
+                    }
+                    _ => None,
+                };
+                if let Some(expr) = operand {
                     let oi = expr.index();
                     if !by_operand.contains_key(&oi) {
-                        let ty = tr.ty_of(tr.arena, *expr)?;
+                        let Some(ty) = tr.ty_of(tr.arena, expr) else {
+                            return None;
+                        };
                         by_operand.insert(oi, sites.len());
                         operand_tys.insert(oi, ty.clone());
                         sites.push(DerivSpec { operand_expr: oi, ty });
@@ -3807,7 +4530,10 @@ fn compile_function<'m>(
             let mut capture_keys: Vec<CaptureKey> = tr.comp.capture_keys.iter().copied().collect();
             capture_keys.sort();
             for key in capture_keys {
-                let ty = operand_tys.get(&key.2)?.clone();
+                let Some(ty) = operand_tys.get(&key.2) else {
+                    return None;
+                };
+                let ty = ty.clone();
                 specs.push(CaptureSpec { key, ty });
             }
             tr.comp.deriv_sites = sites.clone();
@@ -3830,6 +4556,8 @@ fn compile_function<'m>(
                 l.present = load_lane(&mut tr.builder, in_ptr, ((presence_base + i) * 8) as u32, Lane::S32);
             }
             tr.use_neighbour = load_lane(&mut tr.builder, in_ptr, ((presence_base + sites.len()) * 8) as u32, Lane::S32);
+            tr.uniform_base_bytes = ((presence_base + sites.len() + 1) * 8) as i64;
+            tr.handle_base_bytes = tr.uniform_base_bytes + tr.comp.uniform_total_bytes as i64;
             tr.deriv_loaded = loaded;
             let mut by_expr: HashMap<usize, usize> = HashMap::new();
             let mut slots = Vec::with_capacity(specs.len());
