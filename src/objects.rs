@@ -665,7 +665,11 @@ pub fn render_pipeline_body(
                 .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == entry_point)?;
             let empty_keys = std::collections::HashSet::new();
             let keys = capture_keys.as_deref().unwrap_or(&empty_keys);
-            crate::jit::compile_entry_batch(m, idx, keys)
+            if std::env::var("RECWGPU_BATCH_FORCE").as_deref() == Ok("1") {
+                crate::jit::compile_entry_inner(m, idx, keys, true)
+            } else {
+                crate::jit::compile_entry_batch(m, idx, keys)
+            }
             })
         };
         FragmentStateOwned {

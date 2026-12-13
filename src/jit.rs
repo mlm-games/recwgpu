@@ -5506,7 +5506,7 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
     true
 }
 
-fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture_keys: &HashSet<CaptureKey>, batch: bool) -> Option<Arc<CompiledEntry>> {
+pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture_keys: &HashSet<CaptureKey>, batch: bool) -> Option<Arc<CompiledEntry>> {
     if std::env::var("RECWGPU_DISABLE_JIT").as_deref() == Ok("1") {
         return None;
     }
