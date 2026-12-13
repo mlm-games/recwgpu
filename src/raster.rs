@@ -2386,7 +2386,7 @@ fn probe_row_span(
                         Some(o)
                     } else if last_origin == Some(px - 1) {
                         last_outcomes.get(1).cloned().flatten()
-                    } else if !ctx.frag.has_deriv {
+                    } else if !ctx.frag.has_deriv || ctx.frag.tile_ok {
                         let bary = bary_at_pixel(verts, inv_area, px, py);
                         let centre = interp_screen(verts, bary);
                         let o = execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template);
