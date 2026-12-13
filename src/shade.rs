@@ -365,10 +365,6 @@ fn build_jit_packet(
     record: Option<&mut Vec<usize>>,
 ) {
     let _jit = ctx.frag.jit.as_ref().expect("jit present");
-    if let Some(t) = template {
-        let n = t.words.len().min(packet.len());
-        packet[..n].copy_from_slice(&t.words[..n]);
-    }
     build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate, template, record);
     if template.is_none() {
         if let Some(jit) = &ctx.frag.jit {
@@ -639,7 +635,10 @@ fn execute_fragment(
             let mut g = scratch.borrow_mut();
             let (inp, outp) = &mut *g;
             inp.clear();
-            inp.resize(jit.total_in_slots(), 0);
+            match template {
+                Some(t) => inp.extend_from_slice(&t.words),
+                None => inp.resize(jit.total_in_slots(), 0),
+            }
             build_jit_packet(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, area_for_interp < 1e-12, inp, template, None);
             match mode {
                 ExecMode::Tile(values) => {
