@@ -1266,23 +1266,87 @@ fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
 }
 
 fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencilAttachmentOwned) {
+    use wgpu::TextureFormat::*;
+    let Some(level) = t.tex.level(t.mip) else { return };
+    let (w, _, _) = t.tex.level_dims(t.mip);
+    let format = t.tex.format;
+    let pl = plane_layout(format, wgpu::TextureAspect::All, level.width, level.height);
+    let mut data = level.data.lock().unwrap();
+    let start = t.layer as usize * pl.storage_layer_stride;
+    if start >= data.len() {
+        return;
+    }
+    let end = (start + pl.storage_layer_stride).min(data.len());
+    let seg = &mut data[start..end];
+    let row_bytes = pl.storage_row_bytes;
     if let Some(clear) = ds.depth_clear_value {
         if matches!(ds.depth_load_op, wgpu::LoadOp::Clear(_)) {
-            let (w, h, _) = t.tex.level_dims(t.mip);
-            for y in 0..h {
-                for x in 0..w {
-                    tex::depth_write(&t.tex, t.mip, x, y, t.layer, clear);
+            match format {
+                Depth32Float => {
+                    let pat = clear.to_le_bytes();
+                    for row in seg.chunks_exact_mut(row_bytes) {
+                        let n = (w as usize * 4).min(row.len());
+                        for c in row[..n].chunks_exact_mut(4) {
+                            c.copy_from_slice(&pat);
+                        }
+                    }
                 }
+                Depth24Plus | Depth24PlusStencil8 => {
+                    let d24 = (clear.clamp(0.0, 1.0) * 16777215.0).round() as u32;
+                    for row in seg.chunks_exact_mut(row_bytes) {
+                        let n = (w as usize * 4).min(row.len());
+                        for c in row[..n].chunks_exact_mut(4) {
+                            let old = u32::from_le_bytes(c.try_into().unwrap());
+                            let bits = (old & 0xff) | (d24 << 8);
+                            c.copy_from_slice(&bits.to_le_bytes());
+                        }
+                    }
+                }
+                Depth32FloatStencil8 => {
+                    let pat = clear.to_le_bytes();
+                    for row in seg.chunks_exact_mut(row_bytes) {
+                        let n = (w as usize * 8).min(row.len());
+                        for c in row[..n].chunks_exact_mut(8) {
+                            c[..4].copy_from_slice(&pat);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
     if let Some(clear) = ds.stencil_clear_value {
-        if matches!(ds.stencil_load_op, wgpu::LoadOp::Clear(_)) {
-            let (w, h, _) = t.tex.level_dims(t.mip);
-            for y in 0..h {
-                for x in 0..w {
-                    tex::stencil_write(&t.tex, t.mip, x, y, t.layer, clear as u8);
+        if matches!(ds.stencil_load_op, wgpu::LoadOp::Clear(_)) && tex::is_stencil(format) {
+            let b = clear as u8;
+            match format {
+                Stencil8 => {
+                    for row in seg.chunks_exact_mut(row_bytes) {
+                        let n = (w as usize).min(row.len());
+                        row[..n].fill(b);
+                    }
                 }
+                Depth24PlusStencil8 => {
+                    for row in seg.chunks_exact_mut(row_bytes) {
+                        let n = (w as usize * 4).min(row.len());
+                        for c in row[..n].chunks_exact_mut(4) {
+                            let old = u32::from_le_bytes(c.try_into().unwrap());
+                            let bits = (old & !0xff) | b as u32;
+                            c.copy_from_slice(&bits.to_le_bytes());
+                        }
+                    }
+                }
+                Depth32FloatStencil8 => {
+                    for row in seg.chunks_exact_mut(row_bytes) {
+                        let n = (w as usize * 8).min(row.len());
+                        for c in row[..n].chunks_exact_mut(8) {
+                            let mut v = [0u8; 8];
+                            v.copy_from_slice(c);
+                            let x = u64::from_le_bytes(v);
+                            c.copy_from_slice(&((x & !0xff00000000u64) | ((b as u64) << 32)).to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
