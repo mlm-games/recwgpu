@@ -1,3 +1,8 @@
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap()
+}
+
 fn device() -> (wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue) {
     let instance = recwgpu::new_instance_default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -172,6 +177,7 @@ fn assert_close(a: &[u8], b: &[u8], what: &str) {
 
 #[test]
 fn batch_stops_loop_matches_scalar() {
+    let _env_guard = env_lock();
     let (_i, _a, device, queue) = device();
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("stops"),
@@ -264,6 +270,7 @@ fn batch_stops_loop_matches_scalar() {
 
 #[test]
 fn batch_display_matches_scalar() {
+    let _env_guard = env_lock();
     let (_i, _a, device, queue) = device();
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("checker"),
@@ -365,6 +372,7 @@ fn batch_display_matches_scalar() {
 
 #[test]
 fn batch_brush_matches_scalar() {
+    let _env_guard = env_lock();
     let (_i, _a, device, queue) = device();
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("stops"),
@@ -463,6 +471,7 @@ fn batch_brush_matches_scalar() {
 
 #[test]
 fn batch_ellipse_pipeline_matches_scalar() {
+    let _env_guard = env_lock();
     let (_i, _a, device, queue) = device();
     let fs = r#"
         struct VSOut {
@@ -657,6 +666,7 @@ fn batch_ellipse_pipeline_matches_scalar() {
 
 #[test]
 fn batch_rect_scene_matches_scalar() {
+    let _env_guard = env_lock();
     use repose_core::{Brush, Color, Px, Rect, Scene, SceneNode};
     use repose_render_wgpu::offscreen::OffscreenRenderer;
     let render = |force: bool| -> Vec<u8> {
@@ -721,6 +731,7 @@ fn batch_rect_scene_matches_scalar() {
 
 #[test]
 fn batch_fullrect_pipeline_matches_scalar() {
+    let _env_guard = env_lock();
     let (_i, _a, device, queue) = device();
     let fs = r#"
         struct VSOut {
@@ -1002,6 +1013,7 @@ fn batch_fullrect_pipeline_matches_scalar() {
 
 #[test]
 fn probe_nd_dash_border_matches_true_probes() {
+    let _env_guard = env_lock();
     use repose_core::{Brush, Color, Px, Rect, Scene, SceneNode};
     use repose_render_wgpu::offscreen::OffscreenRenderer;
     let render = |approx: bool| -> Vec<u8> {
