@@ -1185,10 +1185,14 @@ fn rasterize_one(
             }
             let arr = [sv.clone(), sv.clone(), sv.clone()];
             let template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &arr, prim.prim_index, true));
+            let bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
+                (Some(dt), Some(ds)) => depth_bias_const(&arr, ds, dt.tex.format),
+                _ => 0.0,
+            };
             shade_and_write(
                 state, ctx,
                 &arr, [1.0, 0.0, 0.0], sv,
-                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true, template.as_ref(),
+                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true, template.as_ref(), bias,
             );
         }
         PrimKind::Line(sa, sb) => {
@@ -1196,6 +1200,10 @@ fn rasterize_one(
             let b = &sb.clip;
             let line_arr = [sa.clone(), sb.clone(), sa.clone()];
             let template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &line_arr, prim.prim_index, false));
+            let bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
+                (Some(dt), Some(ds)) => depth_bias_const(&line_arr, ds, dt.tex.format),
+                _ => 0.0,
+            };
             let n = ((sa.x - sb.x).abs().max((sa.y - sb.y).abs()).ceil() as i32).max(1);
             for i in 0..=n {
                 let t = i as f32 / n as f32;
@@ -1215,7 +1223,7 @@ fn rasterize_one(
                 shade_and_write(
                     state, ctx,
                     &arr, [1.0 - t, t, 0.0], &s,
-                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false, template.as_ref(),
+                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false, template.as_ref(), bias,
                 );
             }
         }
@@ -2505,6 +2513,10 @@ fn rasterize_triangle_band(
     }
     let inv_area = 1.0 / area;
     let packet_template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &verts, prim_index, front_is_front));
+    let depth_bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
+        (Some(dt), Some(ds)) => depth_bias_const(&verts, ds, dt.tex.format),
+        _ => 0.0,
+    };
     if ctx.frag.solid && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
         let mut spans: Vec<(i32, i32, i32)> = Vec::new();
         for py in min_y..max_y {
@@ -2567,7 +2579,7 @@ fn rasterize_triangle_band(
                 for px in rx0..rx1 {
                     let bary = bary_at_pixel(rverts, inv_area, px, rpy);
                     let centre = interp_screen(rverts, bary);
-                    shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref());
+                    shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias);
                 }
             };
             match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref()) {
@@ -2653,7 +2665,7 @@ fn rasterize_triangle_band(
                     let bary = [l0, l1, l2];
                     pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre: interp_screen(&verts, bary) });
                 }
-                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref());
+                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref(), depth_bias);
                 tx += 2;
             }
             for (ri, fill) in fills.into_iter().enumerate() {
@@ -2683,7 +2695,7 @@ fn rasterize_triangle_band(
             shade_and_write(
                 state, ctx,
                 &verts, bary, &centre,
-                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(),
+                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias,
             );
         }
     }
@@ -2709,4 +2721,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{build_packet_template, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, TilePixel};
+pub(crate) use crate::shade::{build_packet_template, depth_bias_const, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, TilePixel};

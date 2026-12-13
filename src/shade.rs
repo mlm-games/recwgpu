@@ -769,6 +769,7 @@ fn write_fragment(
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
     occlusion_counter: &Arc<AtomicU64>,
+    bias: f32,
 ) {
     if outcome.killed || outcome.failed {
         return;
@@ -778,7 +779,7 @@ fn write_fragment(
     let depth_state = pipeline.depth_stencil.as_ref();
     let depth_value = outcome.frag_depth.unwrap_or(depth_fallback);
     let passed = if let Some(dt) = depth_target {
-        depth_stencil_test(pipeline, depth_state, dt, px, py, depth_value, front_facing, ctx.stencil_reference, verts)
+        depth_stencil_test(pipeline, depth_state, dt, px, py, depth_value, front_facing, ctx.stencil_reference, verts, bias)
     } else {
         true
     };
@@ -818,6 +819,7 @@ pub(crate) fn shade_and_write(
     occlusion_counter: &Arc<AtomicU64>,
     front_facing: bool,
     template: Option<&PacketTemplate>,
+    bias: f32,
 ) {
     let scissor = ctx.scissor;
     if px < scissor.0 || py < scissor.1 || px >= scissor.0 + scissor.2 || py >= scissor.1 + scissor.3 {
@@ -827,7 +829,7 @@ pub(crate) fn shade_and_write(
     let depth_state = pipeline.depth_stencil.as_ref();
     if pipeline.fragment.is_none() {
         let passed = if let Some(dt) = depth_target {
-            depth_stencil_test(pipeline, depth_state, dt, px, py, centre.depth01, front_facing, ctx.stencil_reference, verts)
+            depth_stencil_test(pipeline, depth_state, dt, px, py, centre.depth01, front_facing, ctx.stencil_reference, verts, bias)
         } else {
             true
         };
@@ -841,7 +843,7 @@ pub(crate) fn shade_and_write(
     }
     let Some(setup) = frag_setup(ctx) else { return };
     let outcome = execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy, template);
-    write_fragment(ctx, verts, &outcome, px, py, centre.depth01, front_facing, targets, depth_target, occlusion_counter);
+    write_fragment(ctx, verts, &outcome, px, py, centre.depth01, front_facing, targets, depth_target, occlusion_counter, bias);
 }
 
 pub(crate) struct TilePixel {
@@ -934,19 +936,20 @@ pub(crate) fn shade_quad_tile(
     depth_target: Option<&TargetInfo>,
     occlusion_counter: &Arc<AtomicU64>,
     template: Option<&PacketTemplate>,
+    bias: f32,
 ) {
     let Some(setup) = frag_setup(ctx) else { return };
     let outcomes = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_facing, template);
     for idx in 0..4 {
         let Some(pix) = pixels[idx].as_ref() else { continue };
         if let Some(outcome) = outcomes[idx].as_ref() {
-            write_fragment(ctx, verts, outcome, pix.px, pix.py, pix.centre.depth01, front_facing, targets, depth_target, occlusion_counter);
+            write_fragment(ctx, verts, outcome, pix.px, pix.py, pix.centre.depth01, front_facing, targets, depth_target, occlusion_counter, bias);
         }
     }
 }
 
 
-fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, format: wgpu::TextureFormat) -> f32 {
+pub(crate) fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, format: wgpu::TextureFormat) -> f32 {
     let denom = (verts[1].y - verts[2].y) * (verts[0].x - verts[2].x)
         + (verts[2].y - verts[0].y) * (verts[1].x - verts[2].x);
     let (dzdx, dzdy) = if denom.abs() < 1e-12 {
@@ -1329,13 +1332,14 @@ fn depth_stencil_test(
     front_facing: bool,
     stencil_ref_in: u32,
     verts: &[ScreenVert; 3],
+    bias: f32,
 ) -> bool {
     let Some(ds) = ds else { return true };
     let tex = &target.tex;
     let mip = target.mip;
     let layer = target.layer;
-    // slope bias
-    let biased = (depth + depth_bias_const(verts, ds, tex.format)).clamp(0.0, 1.0);
+    let _ = verts;
+    let biased = (depth + bias).clamp(0.0, 1.0);
     let _ = pipeline;
     let face = if front_facing { &ds.stencil.front } else { &ds.stencil.back };
     let read_mask = ds.stencil.read_mask;
@@ -1352,10 +1356,9 @@ fn depth_stencil_test(
         apply_stencil_op(tex, mip, px, py, layer, face.fail_op, stored_stencil, stencil_ref, write_mask);
         return false;
     }
-    let stored_depth = tex::depth_read(tex, mip, px, py, layer);
     let depth_pass = match ds.depth_compare {
-        Some(c) => compare_fn(c, biased, stored_depth),
-        None => true,
+        None | Some(wgpu::CompareFunction::Always) => true,
+        Some(c) => compare_fn(c, biased, tex::depth_read(tex, mip, px, py, layer)),
     };
     if !depth_pass {
         if has_stencil {
