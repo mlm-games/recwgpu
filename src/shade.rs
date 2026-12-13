@@ -910,7 +910,7 @@ fn execute_tile_batch(
         let y_map = capture_only_map(ctx, setup, verts, pix.px as i64, pix.py as i64 + 1, prim_index, front_facing, template, &mut outside);
         neighbourhoods.push((x_map, y_map));
     }
-    let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[1].x);
+    let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
     let degenerate = area.abs() < 1e-12;
     thread_local! {
         static TILE_BATCH_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>, Vec<u64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
@@ -926,7 +926,7 @@ fn execute_tile_batch(
                 let n = t.words.len().min(packet.len());
                 packet[..n].copy_from_slice(&t.words[..n]);
             }
-            build_jit_packet(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, degenerate, packet, template, None);
+            build_jit_packet(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, degenerate, packet, None, None);
             let (xm, ym) = &neighbourhoods[i];
             scalar_jit.fills_deriv_packets(packet, Some((xm.as_slice(), ym.as_slice())));
         }
