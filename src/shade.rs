@@ -1458,6 +1458,38 @@ fn blend_write(
     if tex::is_depth(tex.format) || tex::is_stencil(tex.format) {
         return;
     }
+    // Fast path for blend=None on u8 formats: encode and store directly.
+    if target_state.blend.is_none() && target_state.write_mask == wgpu::ColorWrites::ALL {
+        let srgb = matches!(tex.format, wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let plain = matches!(tex.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm);
+        if srgb || plain {
+            let Some(level) = tex.level(target.mip) else { return };
+            let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
+            let enc = |x: f32| {
+                let v = if srgb { tex::linear_to_srgb(x) } else { x };
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            let enca = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let bgra = matches!(tex.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+            let bytes: [u8; 4] = if bgra {
+                [enc(color[2]), enc(color[1]), enc(color[0]), enca(color[3])]
+            } else {
+                [enc(color[0]), enc(color[1]), enc(color[2]), enca(color[3])]
+            };
+            if let Some((base, len)) = tex::band_acquire_write(level, py) {
+                if off + 4 <= len {
+                    let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
+                    data[off..off + 4].copy_from_slice(&bytes);
+                }
+                return;
+            }
+            let mut data = level.data.lock().unwrap();
+            if off + 4 <= data.len() {
+                data[off..off + 4].copy_from_slice(&bytes);
+            }
+            return;
+        }
+    }
     // Fast sRGB path: premultiplied src-over / additive blended in linear
     // space with LUT decode/encode, matching the generic path below.
     if matches!(tex.format, wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb)
