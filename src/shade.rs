@@ -1182,6 +1182,214 @@ pub(crate) fn execute_tile(
     outcomes
 }
 
+pub(crate) fn kernel_row_ok(ctx: &DrawCtx, targets: &[Option<TargetInfo>], depth_target: Option<&TargetInfo>) -> bool {
+    if let (Some(dt), Some(ds)) = (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
+        if !matches!(ds.depth_compare, None | Some(wgpu::CompareFunction::Always)) {
+            return false;
+        }
+        if ds.depth_write_enabled.unwrap_or(false) {
+            return false;
+        }
+        if tex::is_stencil(dt.tex.format)
+            && !matches!(
+                dt.tex.format,
+                wgpu::TextureFormat::Stencil8 | wgpu::TextureFormat::Depth32FloatStencil8 | wgpu::TextureFormat::Depth24PlusStencil8
+            )
+        {
+            return false;
+        }
+    }
+    let Some(frag) = &ctx.pipeline.fragment else { return false };
+    for (i, target) in targets.iter().enumerate() {
+        let Some(target) = target else { continue };
+        let Some(ts) = frag.targets.get(i).and_then(|s| s.as_ref()) else { continue };
+        if ts.write_mask == wgpu::ColorWrites::empty() {
+            continue;
+        }
+        if ts.write_mask != wgpu::ColorWrites::ALL {
+            return false;
+        }
+        if !matches!(target.tex.format, wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb) {
+            return false;
+        }
+        if let Some(b) = &ts.blend {
+            let over = b.color.src_factor == wgpu::BlendFactor::One
+                && b.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && b.color.operation == wgpu::BlendOperation::Add
+                && b.alpha.src_factor == wgpu::BlendFactor::One
+                && b.alpha.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && b.alpha.operation == wgpu::BlendOperation::Add;
+            let plus = b.color.src_factor == wgpu::BlendFactor::One
+                && b.color.dst_factor == wgpu::BlendFactor::One
+                && b.color.operation == wgpu::BlendOperation::Add
+                && b.alpha.src_factor == wgpu::BlendFactor::One
+                && b.alpha.dst_factor == wgpu::BlendFactor::One
+                && b.alpha.operation == wgpu::BlendOperation::Add;
+            if !over && !plus {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn stencil_op_result(op: wgpu::StencilOperation, stored: u32, reference: u32) -> u32 {
+    use wgpu::StencilOperation::*;
+    match op {
+        Keep => stored,
+        Zero => 0,
+        Replace => reference,
+        IncrementWrap => stored.wrapping_add(1) & 0xff,
+        DecrementWrap => stored.wrapping_sub(1) & 0xff,
+        IncrementClamp => (stored + 1).min(0xff),
+        DecrementClamp => stored.saturating_sub(1),
+        Invert => (!stored) & 0xff,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_kernel_row(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    params: &ShapeParams,
+    inv_area: f32,
+    py: u32,
+    x0_in: u32,
+    x1_in: u32,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+    occlusion_counter: &Arc<AtomicU64>,
+    front_facing: bool,
+) {
+    let scissor = ctx.scissor;
+    let x0 = x0_in.max(scissor.0);
+    let x1 = x1_in.min(scissor.0 + scissor.2);
+    if py < scissor.1 || py >= scissor.1 + scissor.3 || x1 <= x0 {
+        return;
+    }
+    let len = (x1 - x0) as usize;
+    let mut outcomes: Vec<Option<FragOutcome>> = Vec::with_capacity(len);
+    for px in x0..x1 {
+        let bary = crate::raster::bary_at_pixel(verts, inv_area, px as i32, py as i32);
+        if bary.iter().any(|l| *l < 0.0) {
+            outcomes.push(None);
+            continue;
+        }
+        outcomes.push(Some(shape_outcome(params, verts, bary, px, py)));
+    }
+    let mut mask = vec![false; len];
+    let ds = ctx.pipeline.depth_stencil.as_ref();
+    let stencil_needed = matches!((depth_target, ds), (Some(dt), Some(_)) if tex::is_stencil(dt.tex.format));
+    if stencil_needed {
+        let dt = depth_target.unwrap();
+        let ds = ds.unwrap();
+        let face = if front_facing { &ds.stencil.front } else { &ds.stencil.back };
+        let (stride, soff) = match dt.tex.format {
+            wgpu::TextureFormat::Stencil8 => (1usize, 0usize),
+            wgpu::TextureFormat::Depth32FloatStencil8 => (8, 4),
+            _ => (4, 0),
+        };
+        let read_mask = ds.stencil.read_mask;
+        let write_mask = ds.stencil.write_mask;
+        let refr = ctx.stencil_reference;
+        with_texel_segment(dt, x0, x1, py, |seg| {
+            for (idx, outcome) in outcomes.iter().enumerate() {
+                let Some(o) = outcome else { continue };
+                if o.killed || o.failed {
+                    continue;
+                }
+                let base = idx * stride + soff;
+                if base >= seg.len() {
+                    continue;
+                }
+                let stored = seg[base] as u32;
+                if !compare_fn(face.compare, (stored & read_mask) as f32, (refr & read_mask) as f32) {
+                    if face.fail_op != wgpu::StencilOperation::Keep {
+                        let result = stencil_op_result(face.fail_op, stored, refr);
+                        seg[base] = ((stored & !write_mask) | (result & write_mask)) as u8;
+                    }
+                    continue;
+                }
+                if face.pass_op != wgpu::StencilOperation::Keep {
+                    let result = stencil_op_result(face.pass_op, stored, refr);
+                    seg[base] = ((stored & !write_mask) | (result & write_mask)) as u8;
+                }
+                mask[idx] = true;
+            }
+        });
+    } else {
+        for (idx, outcome) in outcomes.iter().enumerate() {
+            if let Some(o) = outcome {
+                if !o.killed && !o.failed {
+                    mask[idx] = true;
+                }
+            }
+        }
+    }
+    occlusion_counter.fetch_add(mask.iter().filter(|m| **m).count() as u64, Ordering::Relaxed);
+    let Some(frag) = &ctx.pipeline.fragment else { return };
+    let table = srgb_byte_table();
+    let atable = alpha_byte_table();
+    let enc_lin = |x: f32| (tex::linear_to_srgb(x).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let enca = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    for (i, target) in targets.iter().enumerate() {
+        let Some(target) = target else { continue };
+        let Some(ts) = frag.targets.get(i).and_then(|s| s.as_ref()) else { continue };
+        if ts.write_mask == wgpu::ColorWrites::empty() {
+            continue;
+        }
+        let bgra = target.tex.format == wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mode = match &ts.blend {
+            None => 0u8,
+            Some(b) if b.color.dst_factor == wgpu::BlendFactor::One => 2u8,
+            Some(_) => 1u8,
+        };
+        with_texel_segment(target, x0, x1, py, |seg| {
+            for (idx, chunk) in seg.chunks_exact_mut(4).enumerate() {
+                if !mask[idx] {
+                    continue;
+                }
+                let Some(o) = &outcomes[idx] else { continue };
+                let Some(color) = o.colors.iter().find(|(l, _)| *l == i as u32).map(|c| c.1) else { continue };
+                if mode == 0 {
+                    if bgra {
+                        chunk[0] = enc_lin(color[2]);
+                        chunk[1] = enc_lin(color[1]);
+                        chunk[2] = enc_lin(color[0]);
+                    } else {
+                        chunk[0] = enc_lin(color[0]);
+                        chunk[1] = enc_lin(color[1]);
+                        chunk[2] = enc_lin(color[2]);
+                    }
+                    chunk[3] = enca(color[3]);
+                    continue;
+                }
+                let (dr, dg, db, da) = if bgra {
+                    (table[chunk[2] as usize], table[chunk[1] as usize], table[chunk[0] as usize], atable[chunk[3] as usize])
+                } else {
+                    (table[chunk[0] as usize], table[chunk[1] as usize], table[chunk[2] as usize], atable[chunk[3] as usize])
+                };
+                let (or_, og, ob, oa) = if mode == 1 {
+                    let ia = 1.0 - color[3];
+                    (color[0] + dr * ia, color[1] + dg * ia, color[2] + db * ia, color[3] + da * ia)
+                } else {
+                    (color[0] + dr, color[1] + dg, color[2] + db, color[3] + da)
+                };
+                if bgra {
+                    chunk[0] = enc_lin(ob);
+                    chunk[1] = enc_lin(og);
+                    chunk[2] = enc_lin(or_);
+                } else {
+                    chunk[0] = enc_lin(or_);
+                    chunk[1] = enc_lin(og);
+                    chunk[2] = enc_lin(ob);
+                }
+                chunk[3] = enca(oa);
+            }
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shade_quad_tile(
     ctx: &DrawCtx,

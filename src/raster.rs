@@ -2679,7 +2679,7 @@ fn to_screen(v: &ClipVert, viewport: (f32, f32, f32, f32, f32, f32)) -> ScreenVe
     }
 }
 
-fn bary_at_pixel(verts: &[ScreenVert; 3], inv_area: f32, px: i32, py: i32) -> [f32; 3] {
+pub(crate) fn bary_at_pixel(verts: &[ScreenVert; 3], inv_area: f32, px: i32, py: i32) -> [f32; 3] {
     let cx = px as f32 + 0.5;
     let cy = py as f32 + 0.5;
     let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
@@ -3018,6 +3018,7 @@ fn rasterize_triangle_band(
     let packet_template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &verts, prim_index, front_is_front));
     let shape = build_shape_params(ctx, &verts);
     let cheap = shape.is_some() && depth_value_unused(ctx);
+    let row_kernel = shape.is_some() && kernel_row_ok(ctx, targets, depth_target);
     let depth_bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
         (Some(dt), Some(ds)) => depth_bias_const(&verts, ds, dt.tex.format),
         _ => 0.0,
@@ -3081,6 +3082,12 @@ fn rasterize_triangle_band(
                 }
             }
             let legacy_row = |rx0: i32, rx1: i32, rpy: i32, rverts: &[ScreenVert; 3]| {
+                if row_kernel {
+                    if let Some(sp) = shape.as_ref() {
+                        shade_kernel_row(ctx, rverts, sp, inv_area, rpy as u32, rx0 as u32, rx1 as u32, targets, depth_target, occlusion_counter, front_is_front);
+                    }
+                    return;
+                }
                 for px in rx0..rx1 {
                     let bary = bary_at_pixel(rverts, inv_area, px, rpy);
                     let centre = if cheap { cheap_centre(rverts, px, rpy) } else { interp_screen(rverts, bary) };
@@ -3150,6 +3157,44 @@ fn rasterize_triangle_band(
                     }
                 }
             }
+            if row_kernel {
+                let sp = shape.as_ref().unwrap();
+                for dy in 0..2i32 {
+                    let py = ty + dy;
+                    if py >= max_y {
+                        continue;
+                    }
+                    let fill_range = fills[dy as usize].as_ref().map(|f| f.range());
+                    let mut px = min_x;
+                    while px < max_x {
+                        if let Some((flo, fhi)) = fill_range {
+                            if px >= flo && px < fhi {
+                                px += 1;
+                                continue;
+                            }
+                        }
+                        let bary = bary_at_pixel(&verts, inv_area, px, py);
+                        if bary.iter().any(|l| *l < 0.0) {
+                            px += 1;
+                            continue;
+                        }
+                        let rs = px;
+                        while px < max_x {
+                            if let Some((flo, fhi)) = fill_range {
+                                if px >= flo && px < fhi {
+                                    break;
+                                }
+                            }
+                            let bary = bary_at_pixel(&verts, inv_area, px, py);
+                            if bary.iter().any(|l| *l < 0.0) {
+                                break;
+                            }
+                            px += 1;
+                        }
+                        shade_kernel_row(ctx, &verts, sp, inv_area, py as u32, rs as u32, px as u32, targets, depth_target, occlusion_counter, front_is_front);
+                    }
+                }
+            } else {
             let mut tx = min_x;
             while tx < max_x {
                 let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
@@ -3180,6 +3225,7 @@ fn rasterize_triangle_band(
                 shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref(), depth_bias, shape.as_ref());
                 tx += 2;
             }
+            }
             for (ri, fill) in fills.into_iter().enumerate() {
                 match fill {
                     Some(SpanFill::Solid { lo: flo, hi: fhi, outcome }) => {
@@ -3195,6 +3241,29 @@ fn rasterize_triangle_band(
                 }
             }
             ty += 2;
+        }
+        return;
+    }
+    if row_kernel {
+        let sp = shape.as_ref().unwrap();
+        for py in min_y..max_y {
+            let mut px = min_x;
+            while px < max_x {
+                let bary = bary_at_pixel(&verts, inv_area, px, py);
+                if bary.iter().any(|l| *l < 0.0) {
+                    px += 1;
+                    continue;
+                }
+                let rs = px;
+                while px < max_x {
+                    let bary = bary_at_pixel(&verts, inv_area, px, py);
+                    if bary.iter().any(|l| *l < 0.0) {
+                        break;
+                    }
+                    px += 1;
+                }
+                shade_kernel_row(ctx, &verts, sp, inv_area, py as u32, rs as u32, px as u32, targets, depth_target, occlusion_counter, front_is_front);
+            }
         }
         return;
     }
@@ -3257,4 +3326,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{build_packet_template, build_shape_params, depth_bias_const, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, ShapeParams, TilePixel};
+pub(crate) use crate::shade::{build_packet_template, build_shape_params, depth_bias_const, execute_once, execute_tile, frag_setup, kernel_row_ok, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_kernel_row, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, ShapeParams, TilePixel};
