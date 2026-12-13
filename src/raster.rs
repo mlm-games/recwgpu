@@ -2700,7 +2700,7 @@ fn probe_row_span(
     let mid = (fill_lo + fill_hi) / 2;
     let q1 = fill_lo + (fill_hi - fill_lo) / 4;
     let q3 = fill_lo + (fill_hi - fill_lo) * 3 / 4;
-    let mut probes: Vec<i32> = vec![fill_lo, fill_lo + 1, fill_hi - 2, fill_hi - 1, mid, q1, q3];
+    let mut probes: Vec<i32> = vec![fill_lo + 1, fill_hi - 2, mid, q1, q3];
     probes.sort_unstable();
     probes.dedup();
     let mut outcomes: Vec<FragOutcome> = Vec::new();
