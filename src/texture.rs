@@ -119,7 +119,12 @@ thread_local! {
     static BAND_CURRENT_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    static BAND_MEMO: std::cell::Cell<Option<(usize, u64, u32, u32, usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn band_register_id(level: usize, ptr: usize, len: usize, y0: u32, y1: u32, pass_gen: u64) {
+    BAND_MEMO.with(|m| m.set(None));
     BAND_CURRENT_GEN.with(|g| g.set(pass_gen));
     BANDS.with(|bands| {
         let mut bands = bands.borrow_mut();
@@ -129,11 +134,13 @@ pub fn band_register_id(level: usize, ptr: usize, len: usize, y0: u32, y1: u32, 
 }
 
 pub fn band_clear_thread() {
+    BAND_MEMO.with(|m| m.set(None));
     BAND_CURRENT_GEN.with(|g| g.set(0));
     BANDS.with(|bands| bands.borrow_mut().clear());
 }
 
 pub fn band_unregister_id(level: usize) {
+    BAND_MEMO.with(|m| m.set(None));
     BANDS.with(|bands| {
         bands.borrow_mut().retain(|b| b.level != level);
     });
@@ -142,7 +149,12 @@ pub fn band_unregister_id(level: usize) {
 fn band_lookup(level: &TexLevel, y: Option<u32>) -> Option<(*mut u8, usize)> {
     let id = level as *const TexLevel as usize;
     let pass_gen = BAND_CURRENT_GEN.with(|g| g.get());
-    BANDS.with(|bands| {
+    if let Some((mid, mgen, y0, y1, ptr, len)) = BAND_MEMO.with(|m| m.get()) {
+        if mid == id && mgen == pass_gen && y.map_or(true, |yy| yy >= y0 && yy < y1) {
+            return Some((ptr as *mut u8, len));
+        }
+    }
+    let found = BANDS.with(|bands| {
         for b in bands.borrow().iter() {
             if b.level == id && b.pass_gen == pass_gen {
                 if let Some(y) = y {
@@ -150,10 +162,14 @@ fn band_lookup(level: &TexLevel, y: Option<u32>) -> Option<(*mut u8, usize)> {
                         continue;
                     }
                 }
-                return Some((b.ptr as *mut u8, b.len));
+                return Some((b.ptr, b.len, b.y0, b.y1));
             }
         }
         None
+    });
+    found.map(|(ptr, len, y0, y1)| {
+        BAND_MEMO.with(|m| m.set(Some((id, pass_gen, y0, y1, ptr, len))));
+        (ptr as *mut u8, len)
     })
 }
 
@@ -230,9 +246,26 @@ pub fn stencil_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, s
     write_stencil_bytes(tex.format, &mut data, off, stencil);
 }
 
+thread_local! {
+    static LAYOUT_MEMO: std::cell::Cell<Option<(usize, wgpu::TextureFormat, u32, u32, PlaneLayout)>> = const { std::cell::Cell::new(None) };
+}
+
+fn layout_cached(format: wgpu::TextureFormat, level: &TexLevel) -> PlaneLayout {
+    let id = level as *const TexLevel as usize;
+    let key = (id, format, level.width, level.height);
+    if let Some((mid, fmt, w, h, pl)) = LAYOUT_MEMO.with(|m| m.get()) {
+        if (mid, fmt, w, h) == key {
+            return pl;
+        }
+    }
+    let pl = plane_layout(format, wgpu::TextureAspect::All, level.width, level.height);
+    LAYOUT_MEMO.with(|m| m.set(Some((id, format, level.width, level.height, pl))));
+    pl
+}
+
 pub fn texel_offset(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> usize {
     let Some(level) = tex.level(mip) else { return 0 };
-    let pl = plane_layout(tex.format, wgpu::TextureAspect::All, level.width, level.height);
+    let pl = layout_cached(tex.format, level);
     (layer as usize) * pl.storage_layer_stride
         + (y as usize) * pl.storage_row_bytes
         + (x as usize) * pl.block_bytes
@@ -893,10 +926,52 @@ fn sample_single_level(
         let y0 = fy.floor() as i32;
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
-        let c00 = fetch_texel_linear(view, mip, x0, y0, layer, Some(sampler));
-        let c10 = fetch_texel_linear(view, mip, x0 + 1, y0, layer, Some(sampler));
-        let c01 = fetch_texel_linear(view, mip, x0, y0 + 1, layer, Some(sampler));
-        let c11 = fetch_texel_linear(view, mip, x0 + 1, y0 + 1, layer, Some(sampler));
+        let (bw, bh) = format_block_dims(tex.format);
+        let slice_fetch = |x: i32, y: i32, data: &[u8], pl: &PlaneLayout, tb: usize, layer_idx: usize| -> [f32; 4] {
+            let (Some(wx), Some(wy)) = (wrap_index(x, lw_raw as i32, sampler.address_u), wrap_index(y, lh_raw as i32, sampler.address_v)) else {
+                return [0.0; 4];
+            };
+            let off = layer_idx * pl.storage_layer_stride + (wy.max(0) as usize) * pl.storage_row_bytes + (wx.max(0) as usize) * tb;
+            if off >= data.len() {
+                return [0.0; 4];
+            }
+            let end = (off + tb).min(data.len());
+            if end - off == tb {
+                decode_texel_linear(tex.format, &data[off..end])
+            } else {
+                let mut buf = vec![0u8; tb];
+                buf[..end - off].copy_from_slice(&data[off..end]);
+                decode_texel_linear(tex.format, &buf)
+            }
+        };
+        let corners = |data: &[u8]| {
+            let pl = plane_layout(tex.format, wgpu::TextureAspect::All, lw_raw, lh_raw);
+            let tb = texel_bytes(tex.format);
+            let layer_idx = (view.base_array_layer as i32 + layer.max(0)) as usize;
+            (
+                slice_fetch(x0, y0, data, &pl, tb, layer_idx),
+                slice_fetch(x0 + 1, y0, data, &pl, tb, layer_idx),
+                slice_fetch(x0, y0 + 1, data, &pl, tb, layer_idx),
+                slice_fetch(x0 + 1, y0 + 1, data, &pl, tb, layer_idx),
+            )
+        };
+        let (c00, c10, c01, c11) = if bw == 1 && bh == 1 && !is_bc(tex.format) && level_idx < tex.levels.len() {
+            let level = &tex.levels[level_idx];
+            match band_acquire_read(level) {
+                Some((base, n)) => corners(unsafe { std::slice::from_raw_parts(base, n) }),
+                None => {
+                    let data = level.data.lock().unwrap();
+                    corners(&data)
+                }
+            }
+        } else {
+            (
+                fetch_texel_linear(view, mip, x0, y0, layer, Some(sampler)),
+                fetch_texel_linear(view, mip, x0 + 1, y0, layer, Some(sampler)),
+                fetch_texel_linear(view, mip, x0, y0 + 1, layer, Some(sampler)),
+                fetch_texel_linear(view, mip, x0 + 1, y0 + 1, layer, Some(sampler)),
+            )
+        };
         let mut out = [0.0f32; 4];
         for i in 0..4 {
             let top = c00[i] + (c10[i] - c00[i]) * tx;

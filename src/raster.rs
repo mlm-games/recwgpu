@@ -2787,7 +2787,11 @@ fn probe_row_span(
     let mid = (fill_lo + fill_hi) / 2;
     let q1 = fill_lo + (fill_hi - fill_lo) / 4;
     let q3 = fill_lo + (fill_hi - fill_lo) * 3 / 4;
-    let mut probes: Vec<i32> = vec![fill_lo + 1, fill_hi - 2, mid, q1, q3];
+    let mut probes: Vec<i32> = if shape.is_some() {
+        vec![fill_lo + 1, fill_hi - 2, mid]
+    } else {
+        vec![fill_lo + 1, fill_hi - 2, mid, q1, q3]
+    };
     probes.sort_unstable();
     probes.dedup();
     let mut outcomes: Vec<FragOutcome> = Vec::new();
@@ -2808,7 +2812,7 @@ fn probe_row_span(
                         last_outcomes.get(1).cloned().flatten()
                     } else if !ctx.frag.has_deriv || ctx.frag.tile_ok {
                         let bary = bary_at_pixel(verts, inv_area, px, py);
-                        let centre = interp_screen(verts, bary);
+                        let centre = if shape.is_some() && depth_value_unused(ctx) { cheap_centre(verts, px, py) } else { interp_screen(verts, bary) };
                         let o = if ctx.frag.probe_no_deriv {
                             crate::shade::execute_probe_no_deriv(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape)
                         } else {
@@ -2866,7 +2870,7 @@ fn probe_row_span(
         failed = false;
         for &px in &probes {
             let bary = bary_at_pixel(verts, inv_area, px, py);
-            let centre = interp_screen(verts, bary);
+            let centre = if shape.is_some() && depth_value_unused(ctx) { cheap_centre(verts, px, py) } else { interp_screen(verts, bary) };
             match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape) {
                 Some(o) => {
                     if o.killed {
@@ -3013,6 +3017,7 @@ fn rasterize_triangle_band(
     let inv_area = 1.0 / area;
     let packet_template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &verts, prim_index, front_is_front));
     let shape = build_shape_params(ctx, &verts);
+    let cheap = shape.is_some() && depth_value_unused(ctx);
     let depth_bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
         (Some(dt), Some(ds)) => depth_bias_const(&verts, ds, dt.tex.format),
         _ => 0.0,
@@ -3078,7 +3083,7 @@ fn rasterize_triangle_band(
             let legacy_row = |rx0: i32, rx1: i32, rpy: i32, rverts: &[ScreenVert; 3]| {
                 for px in rx0..rx1 {
                     let bary = bary_at_pixel(rverts, inv_area, px, rpy);
-                    let centre = interp_screen(rverts, bary);
+                    let centre = if cheap { cheap_centre(rverts, px, rpy) } else { interp_screen(rverts, bary) };
                     shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias, shape.as_ref());
                 }
             };
@@ -3169,7 +3174,8 @@ fn rasterize_triangle_band(
                         continue;
                     }
                     let bary = [l0, l1, l2];
-                    pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre: interp_screen(&verts, bary) });
+                    let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(&verts, bary) };
+                    pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre });
                 }
                 shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref(), depth_bias, shape.as_ref());
                 tx += 2;
@@ -3203,13 +3209,31 @@ fn rasterize_triangle_band(
                 continue;
             }
             let bary = [l0, l1, l2];
-            let centre = interp_screen(&verts, bary);
+            let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(&verts, bary) };
             shade_and_write(
                 state, ctx,
                 &verts, bary, &centre,
                 px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias, shape.as_ref(),
             );
         }
+    }
+}
+
+fn depth_value_unused(ctx: &DrawCtx) -> bool {
+    match ctx.pipeline.depth_stencil.as_ref() {
+        None => true,
+        Some(ds) => matches!(ds.depth_compare, None | Some(wgpu::CompareFunction::Always)) && !ds.depth_write_enabled.unwrap_or(false),
+    }
+}
+
+fn cheap_centre(verts: &[ScreenVert; 3], px: i32, py: i32) -> ScreenVert {
+    ScreenVert {
+        x: px as f32 + 0.5,
+        y: py as f32 + 0.5,
+        depth01: verts[0].depth01,
+        inv_w: verts[0].inv_w,
+        ndc: [0.0, 0.0],
+        clip: ClipVert { pos: verts[0].clip.pos, varyings: empty_varyings() },
     }
 }
 

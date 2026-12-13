@@ -1227,6 +1227,8 @@ pub(crate) struct ShapeParams {
     grad: [f32; 4],
     pos_ndc: [[f32; 2]; 3],
     quads_inv_ws: [f32; 3],
+    inv_ws_one: bool,
+    bary_area: f32,
     bits: u32,
     stroke: f32,
     dash: [f32; 2],
@@ -1235,6 +1237,20 @@ pub(crate) struct ShapeParams {
     uv_rect: [f32; 4],
     glyph_view: Option<Arc<TextureViewInner>>,
     glyph_sampler: Option<Arc<SamplerInner>>,
+    half_px: [f32; 2],
+    scale_px: [f32; 2],
+    radii_c: [f32; 4],
+    half_inner: [f32; 2],
+    r_inner: [f32; 4],
+    stroke_c: f32,
+    dash_lt: f32,
+    dash_arc_tr: f32,
+    dash_lr: f32,
+    dash_arc_br: f32,
+    dash_lb: f32,
+    dash_arc_bl: f32,
+    dash_ll: f32,
+    dash_r: [f32; 4],
 }
 
 fn shape_loc<'a>(v: &'a ScreenVert, loc: u32) -> Option<&'a Val> {
@@ -1347,6 +1363,23 @@ pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Opti
     for (i, v) in verts.iter().enumerate() {
         pos_ndc[i] = shape_v::<2>(shape_loc(v, pos_loc)?)?;
     }
+    let ndc = ctx.frag.ndc_to_px;
+    let half_px = [0.5 * xywh[2] * ndc[0], 0.5 * xywh[3] * ndc[1]];
+    let scale_px = [slen2(fwd[0], fwd[2]), slen2(fwd[1], fwd[3])];
+    let radii_c: [f32; 4] = [smx(radii[0], 0.0), smx(radii[1], 0.0), smx(radii[2], 0.0), smx(radii[3], 0.0)];
+    let stroke_c = smx(stroke, 0.0);
+    let half_inner = [smx(half_px[0] - stroke_c, 0.0), smx(half_px[1] - stroke_c, 0.0)];
+    let r_inner: [f32; 4] = [smx(radii_c[0] - stroke_c, 0.0), smx(radii_c[1] - stroke_c, 0.0), smx(radii_c[2] - stroke_c, 0.0), smx(radii_c[3] - stroke_c, 0.0)];
+    let rmax = smn(half_px[0], half_px[1]);
+    let dash_r = [smn(radii_c[0], rmax), smn(radii_c[1], rmax), smn(radii_c[2], rmax), smn(radii_c[3], rmax)];
+    let (dash_r_tl, dash_r_tr, dash_r_br, dash_r_bl) = (dash_r[0], dash_r[1], dash_r[2], dash_r[3]);
+    let dash_lt = 2.0 * half_px[0] - dash_r_tl - dash_r_tr;
+    let dash_arc_tr = dash_r_tr * 1.5707963;
+    let dash_lr = 2.0 * half_px[1] - dash_r_tr - dash_r_br;
+    let dash_arc_br = dash_r_br * 1.5707963;
+    let dash_lb = 2.0 * half_px[0] - dash_r_br - dash_r_bl;
+    let dash_arc_bl = dash_r_bl * 1.5707963;
+    let dash_ll = 2.0 * half_px[1] - dash_r_bl - dash_r_tl;
     Some(ShapeParams {
         kind,
         color0,
@@ -1357,6 +1390,8 @@ pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Opti
         grad,
         pos_ndc,
         quads_inv_ws: [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w],
+        inv_ws_one: verts[0].inv_w == 1.0 && verts[1].inv_w == 1.0 && verts[2].inv_w == 1.0,
+        bary_area: (verts[1].x - verts[0].x) * (verts[2].y - verts[1].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[1].x),
         bits,
         stroke,
         dash,
@@ -1365,15 +1400,29 @@ pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Opti
         uv_rect,
         glyph_view: ctx.frag.glyph_view.clone(),
         glyph_sampler: ctx.frag.glyph_sampler.clone(),
+        half_px,
+        scale_px,
+        radii_c,
+        half_inner,
+        r_inner,
+        stroke_c,
+        dash_lt,
+        dash_arc_tr,
+        dash_lr,
+        dash_arc_br,
+        dash_lb,
+        dash_arc_bl,
+        dash_ll,
+        dash_r,
     })
 }
 
 fn smx(a: f32, b: f32) -> f32 {
-    (a as f64).max(b as f64) as f32
+    a.max(b)
 }
 
 fn smn(a: f32, b: f32) -> f32 {
-    (a as f64).min(b as f64) as f32
+    a.min(b)
 }
 
 fn sclamp(x: f32, lo: f32, hi: f32) -> f32 {
@@ -1435,7 +1484,7 @@ fn shape_sdf_round_box(p: [f32; 2], half: [f32; 2], r: &[f32; 4]) -> f32 {
 fn shape_unrot_half(p: &ShapeParams, pos: [f32; 2]) -> ([f32; 2], [f32; 2]) {
     let ppx = (pos[0] - p.xywh[0]) * p.ndc_to_px[0];
     let ppy = (pos[1] - p.xywh[1]) * p.ndc_to_px[1];
-    let half = [0.5 * p.xywh[2] * p.ndc_to_px[0], 0.5 * p.xywh[3] * p.ndc_to_px[1]];
+    let half = p.half_px;
     let det = smx(p.fwd[0] * p.fwd[3] - p.fwd[1] * p.fwd[2], 1e-6);
     let un = [
         (p.fwd[3] * ppx - p.fwd[1] * ppy) / det,
@@ -1444,12 +1493,8 @@ fn shape_unrot_half(p: &ShapeParams, pos: [f32; 2]) -> ([f32; 2], [f32; 2]) {
     (un, half)
 }
 
-fn shape_scale(p: &ShapeParams) -> [f32; 2] {
-    [slen2(p.fwd[0], p.fwd[2]), slen2(p.fwd[1], p.fwd[3])]
-}
-
 fn shape_local(p: &ShapeParams, un: [f32; 2], half: [f32; 2]) -> [f32; 2] {
-    let s = shape_scale(p);
+    let s = p.scale_px;
     [un[0] * s[0] + half[0], (-un[1]) * s[1] + half[1]]
 }
 
@@ -1536,23 +1581,19 @@ fn shape_eval_brush(p: &ShapeParams, local: [f32; 2]) -> [f32; 4] {
     ]
 }
 
-fn shape_dash_s(p: &ShapeParams, un: [f32; 2], half: [f32; 2], radii_c: &[f32; 4]) -> f32 {
-    let s = shape_scale(p);
+fn shape_dash_s(p: &ShapeParams, un: [f32; 2], half: [f32; 2]) -> f32 {
+    let s = p.scale_px;
     let ps = [un[0] * s[0], (-un[1]) * s[1]];
     let hx = half[0];
     let hy = half[1];
-    let rmax = smn(hx, hy);
-    let r_tl = smn(radii_c[0], rmax);
-    let r_tr = smn(radii_c[1], rmax);
-    let r_br = smn(radii_c[2], rmax);
-    let r_bl = smn(radii_c[3], rmax);
-    let lt = 2.0 * hx - r_tl - r_tr;
-    let arc_tr = r_tr * 1.5707963;
-    let lr = 2.0 * hy - r_tr - r_br;
-    let arc_br = r_br * 1.5707963;
-    let lb = 2.0 * hx - r_br - r_bl;
-    let arc_bl = r_bl * 1.5707963;
-    let ll = 2.0 * hy - r_bl - r_tl;
+    let (r_tl, r_tr, r_br, r_bl) = (p.dash_r[0], p.dash_r[1], p.dash_r[2], p.dash_r[3]);
+    let lt = p.dash_lt;
+    let arc_tr = p.dash_arc_tr;
+    let lr = p.dash_lr;
+    let arc_br = p.dash_arc_br;
+    let lb = p.dash_lb;
+    let arc_bl = p.dash_arc_bl;
+    let ll = p.dash_ll;
     if ps[0] > hx - r_tr && ps[1] < -hy + r_tr {
         let vx = ps[0] - (hx - r_tr);
         let vy = ps[1] - (-hy + r_tr);
@@ -1605,22 +1646,16 @@ fn shape_rect_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2])
 
 fn shape_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2]) -> [f32; 4] {
     let (un, half) = shape_unrot_half(p, pos);
-    let stroke = smx(p.stroke, 0.0);
-    let radii_c: [f32; 4] = [smx(p.radii[0], 0.0), smx(p.radii[1], 0.0), smx(p.radii[2], 0.0), smx(p.radii[3], 0.0)];
-    let half_inner = [smx(half[0] - stroke, 0.0), smx(half[1] - stroke, 0.0)];
-    let r_inner: [f32; 4] = [
-        smx(radii_c[0] - stroke, 0.0),
-        smx(radii_c[1] - stroke, 0.0),
-        smx(radii_c[2] - stroke, 0.0),
-        smx(radii_c[3] - stroke, 0.0),
-    ];
+    let radii_c = &p.radii_c;
+    let half_inner = p.half_inner;
+    let r_inner = &p.r_inner;
     let sdf_o = |q: [f32; 2]| {
         let (u, _) = shape_unrot_half(p, q);
-        shape_sdf_round_box(u, half, &radii_c)
+        shape_sdf_round_box(u, half, radii_c)
     };
     let sdf_i = |q: [f32; 2]| {
         let (u, _) = shape_unrot_half(p, q);
-        shape_sdf_round_box(u, half_inner, &r_inner)
+        shape_sdf_round_box(u, half_inner, r_inner)
     };
     let d_outer = sdf_o(pos);
     let d_inner = sdf_i(pos);
@@ -1630,8 +1665,8 @@ fn shape_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2
     let mut ring_sum = 0.0f32;
     for tap in taps {
         let pt = [un[0] + tap[0] * w0, un[1] + tap[1] * w1];
-        let d_o = shape_sdf_round_box(pt, half, &radii_c);
-        let d_i = shape_sdf_round_box(pt, half_inner, &r_inner);
+        let d_o = shape_sdf_round_box(pt, half, radii_c);
+        let d_i = shape_sdf_round_box(pt, half_inner, r_inner);
         let c_o = 1.0 - ssmooth(-w0, w0, d_o);
         let c_i = 1.0 - ssmooth(-w1, w1, d_i);
         ring_sum += smx(c_o - c_i, 0.0);
@@ -1643,7 +1678,7 @@ fn shape_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2
     if period > 0.0 && p.dash[0] > 0.0 {
         let s_of = |q: [f32; 2]| {
             let (u, _) = shape_unrot_half(p, q);
-            shape_dash_s(p, u, half, &radii_c)
+            shape_dash_s(p, u, half)
         };
         let s = s_of(pos);
         let d = s - period * sfloor(s / period);
@@ -1700,6 +1735,13 @@ fn shape_ellipse_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy:
 }
 
 fn shape_pos_at(p: &ShapeParams, bary: [f32; 3]) -> [f32; 2] {
+    if p.inv_ws_one {
+        let den = bary[0] + bary[1] + bary[2];
+        return [0, 1].map(|c| {
+            let num = bary[0] * p.pos_ndc[0][c] + bary[1] * p.pos_ndc[1][c] + bary[2] * p.pos_ndc[2][c];
+            if den != 0.0 { num / den } else { 0.0 }
+        });
+    }
     let den = bary[0] * p.quads_inv_ws[0] + bary[1] * p.quads_inv_ws[1] + bary[2] * p.quads_inv_ws[2];
     [0, 1].map(|c| {
         let num = bary[0] * p.pos_ndc[0][c] * p.quads_inv_ws[0]
@@ -1709,11 +1751,20 @@ fn shape_pos_at(p: &ShapeParams, bary: [f32; 3]) -> [f32; 2] {
     })
 }
 
+fn bary_at_area(verts: &[ScreenVert; 3], area: f32, cx: f32, cy: f32) -> [f32; 3] {
+    if area.abs() < 1e-12 {
+        return [1.0, 0.0, 0.0];
+    }
+    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) / area;
+    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) / area;
+    [l0, l1, 1.0 - l0 - l1]
+}
+
 pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u32, py: u32) -> FragOutcome {
     if p.kind == SHAPE_CLIP {
         let pos = shape_pos_at(p, bary);
         let p_px = [(pos[0] - p.xywh[0]) * p.ndc_to_px[0], (pos[1] - p.xywh[1]) * p.ndc_to_px[1]];
-        let half = [0.5 * p.xywh[2] * p.ndc_to_px[0], 0.5 * p.xywh[3] * p.ndc_to_px[1]];
+        let half = p.half_px;
         let d = shape_sdf_round_box(p_px, half, &p.radii);
         let killed = d > 0.0;
         return FragOutcome {
@@ -1730,8 +1781,8 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
             return FragOutcome { killed: false, failed: true, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() };
         };
         let uv = shape_pos_at(p, bary);
-        let (bx, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
-        let (by, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
+        let bx = bary_at_area(verts, p.bary_area, px as f32 + 1.5, py as f32 + 0.5);
+        let by = bary_at_area(verts, p.bary_area, px as f32 + 0.5, py as f32 + 1.5);
         let uvx = shape_pos_at(p, bx);
         let uvy = shape_pos_at(p, by);
         let (lw, lh, _) = view.texture.level_dims(view.base_mip_level);
@@ -1827,8 +1878,8 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
         };
     }
     let pos = shape_pos_at(p, bary);
-    let (bx, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
-    let (by, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
+    let bx = bary_at_area(verts, p.bary_area, px as f32 + 1.5, py as f32 + 0.5);
+    let by = bary_at_area(verts, p.bary_area, px as f32 + 0.5, py as f32 + 1.5);
     let posx = shape_pos_at(p, bx);
     let posy = shape_pos_at(p, by);
     let color = match p.kind {
@@ -2077,11 +2128,96 @@ fn blend_span_write(
     if tex::is_bc(tex.format) || tex::is_depth(tex.format) || tex::is_stencil(tex.format) {
         return;
     }
+    if target_state.write_mask == wgpu::ColorWrites::empty() {
+        return;
+    }
     let per_pixel = |x0: u32, x1: u32| {
         for px in x0..x1 {
             blend_write(target, target_state, color, src1, blend_constant, px, py);
         }
     };
+    if matches!(tex.format, wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb)
+        && target_state.write_mask == wgpu::ColorWrites::ALL
+        && x1 > x0
+    {
+        let bgra = tex.format == wgpu::TextureFormat::Bgra8UnormSrgb;
+        let enc_lin = |x: f32| (tex::linear_to_srgb(x).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let enca = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        match &target_state.blend {
+            None => {
+                let src_px: [u8; 4] = if bgra {
+                    [enc_lin(color[2]), enc_lin(color[1]), enc_lin(color[0]), enca(color[3])]
+                } else {
+                    [enc_lin(color[0]), enc_lin(color[1]), enc_lin(color[2]), enca(color[3])]
+                };
+                with_texel_segment(target, x0, x1, py, |seg| {
+                    for chunk in seg.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&src_px);
+                    }
+                });
+                return;
+            }
+            Some(blend) => {
+                let is_premult = blend.color.src_factor == wgpu::BlendFactor::One
+                    && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                    && blend.color.operation == wgpu::BlendOperation::Add
+                    && blend.alpha.src_factor == wgpu::BlendFactor::One
+                    && blend.alpha.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                    && blend.alpha.operation == wgpu::BlendOperation::Add;
+                let is_plus = blend.color.src_factor == wgpu::BlendFactor::One
+                    && blend.color.dst_factor == wgpu::BlendFactor::One
+                    && blend.color.operation == wgpu::BlendOperation::Add
+                    && blend.alpha.src_factor == wgpu::BlendFactor::One
+                    && blend.alpha.dst_factor == wgpu::BlendFactor::One
+                    && blend.alpha.operation == wgpu::BlendOperation::Add;
+                if is_premult && color[3] == 1.0 {
+                    let src_px: [u8; 4] = if bgra {
+                        [enc_lin(color[2]), enc_lin(color[1]), enc_lin(color[0]), 255]
+                    } else {
+                        [enc_lin(color[0]), enc_lin(color[1]), enc_lin(color[2]), 255]
+                    };
+                    with_texel_segment(target, x0, x1, py, |seg| {
+                        for chunk in seg.chunks_exact_mut(4) {
+                            chunk.copy_from_slice(&src_px);
+                        }
+                    });
+                    return;
+                }
+                if is_premult || is_plus {
+                    let table = srgb_byte_table();
+                    let atable = alpha_byte_table();
+                    let sa = color[3];
+                    let ia = 1.0 - sa;
+                    let (sr, sg, sb) = (color[0], color[1], color[2]);
+                    with_texel_segment(target, x0, x1, py, |seg| {
+                        for chunk in seg.chunks_exact_mut(4) {
+                            let (dr, dg, db, da) = if bgra {
+                                (table[chunk[2] as usize], table[chunk[1] as usize], table[chunk[0] as usize], atable[chunk[3] as usize])
+                            } else {
+                                (table[chunk[0] as usize], table[chunk[1] as usize], table[chunk[2] as usize], atable[chunk[3] as usize])
+                            };
+                            let (or_, og, ob, oa) = if is_premult {
+                                (sr + dr * ia, sg + dg * ia, sb + db * ia, sa + da * ia)
+                            } else {
+                                (color[0] + dr, color[1] + dg, color[2] + db, sa + da)
+                            };
+                            if bgra {
+                                chunk[0] = enc_lin(ob);
+                                chunk[1] = enc_lin(og);
+                                chunk[2] = enc_lin(or_);
+                            } else {
+                                chunk[0] = enc_lin(or_);
+                                chunk[1] = enc_lin(og);
+                                chunk[2] = enc_lin(ob);
+                            }
+                            chunk[3] = enca(oa);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+    }
     if !matches!(tex.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm)
         || target_state.write_mask != wgpu::ColorWrites::ALL
         || x1 <= x0
@@ -2146,36 +2282,59 @@ fn span_pass_runs(ctx: &DrawCtx, depth_target: Option<&TargetInfo>, x0: u32, x1:
         let cmp = ds.stencil.front.compare;
         let read_mask = ds.stencil.read_mask;
         let refr = ctx.stencil_reference;
+        let want = refr & read_mask;
         let band = dt.tex.level(dt.mip).and_then(|l| tex::band_acquire_read(l).map(|(b, n)| unsafe { std::slice::from_raw_parts(b, n) }));
         let layout = dt.tex.level(dt.mip).map(|l| crate::types::plane_layout(dt.tex.format, wgpu::TextureAspect::All, l.width, l.height));
         let row_base = layout.map(|pl| dt.layer as usize * pl.storage_layer_stride + py as usize * pl.storage_row_bytes);
         let mut run_start: Option<u32> = None;
-        for px in x0..x1 {
-            let v = match (band, layout, row_base) {
-                (Some(data), Some(pl), Some(rb)) => {
-                    let off = rb + px as usize * pl.block_bytes;
-                    if off < data.len() {
-                        tex::read_stencil_bytes(dt.tex.format, data, off)
+        let mut push_pass = |pass: bool, px: u32, runs: &mut Vec<(u32, u32)>| match (pass, run_start) {
+            (true, None) => run_start = Some(px),
+            (false, Some(s)) => {
+                runs.push((s, px));
+                run_start = None;
+            }
+            _ => {}
+        };
+        match (band, layout, row_base) {
+            (Some(data), Some(pl), Some(rb)) => {
+                let (stride, soff, need4) = match dt.tex.format {
+                    wgpu::TextureFormat::Stencil8 => (1usize, 0usize, false),
+                    wgpu::TextureFormat::Depth32FloatStencil8 => (8, 4, false),
+                    wgpu::TextureFormat::Depth24PlusStencil8 => (4, 0, true),
+                    _ => (pl.block_bytes, pl.offset_in_texel, false),
+                };
+                let mut off = rb + x0 as usize * pl.block_bytes + soff;
+                for px in x0..x1 {
+                    let v = if need4 {
+                        if off + 4 <= data.len() {
+                            data[off] as u32
+                        } else {
+                            tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer) as u32
+                        }
+                    } else if off < data.len() {
+                        data[off] as u32
                     } else {
-                        tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer)
-                    }
+                        tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer) as u32
+                    };
+                    off += stride;
+                    let pass = match cmp {
+                        wgpu::CompareFunction::Equal => (v & read_mask) == want,
+                        wgpu::CompareFunction::NotEqual => (v & read_mask) != want,
+                        other => compare_fn(other, (v & read_mask) as f32, refr as f32),
+                    };
+                    push_pass(pass, px, &mut runs);
                 }
-                _ => tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer),
-            };
-            let masked = (v as u32) & read_mask;
-            let want = refr & read_mask;
-            let pass = match cmp {
-                wgpu::CompareFunction::Equal => masked == want,
-                wgpu::CompareFunction::NotEqual => masked != want,
-                other => compare_fn(other, masked as f32, refr as f32),
-            };
-            match (pass, run_start) {
-                (true, None) => run_start = Some(px),
-                (false, Some(s)) => {
-                    runs.push((s, px));
-                    run_start = None;
+            }
+            _ => {
+                for px in x0..x1 {
+                    let v = tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer) as u32;
+                    let pass = match cmp {
+                        wgpu::CompareFunction::Equal => (v & read_mask) == want,
+                        wgpu::CompareFunction::NotEqual => (v & read_mask) != want,
+                        other => compare_fn(other, (v & read_mask) as f32, refr as f32),
+                    };
+                    push_pass(pass, px, &mut runs);
                 }
-                _ => {}
             }
         }
         if let Some(s) = run_start {
@@ -2390,7 +2549,7 @@ pub(crate) fn shade_solid_span(
             return false;
         }
         let Some(blend) = &ts.blend else { return false };
-        let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
+        let is_premult = blend.color.src_factor == wgpu::BlendFactor::One
             && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
             && blend.color.operation == wgpu::BlendOperation::Add
             && blend.alpha.src_factor == wgpu::BlendFactor::One
@@ -2509,6 +2668,9 @@ fn apply_stencil_op_span(target: &TargetInfo, reference: u32, write_mask: u32, o
 
 fn apply_stencil_op(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, op: wgpu::StencilOperation, stored: u32, reference: u32, write_mask: u32) {
     use wgpu::StencilOperation::*;
+    if op == Keep {
+        return;
+    }
     let result = match op {
         Keep => stored,
         Zero => 0,
@@ -2563,6 +2725,28 @@ fn blend_op(operation: wgpu::BlendOperation, s: f32, d: f32) -> f32 {
     }
 }
 
+fn srgb_byte_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 256]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([0.0f32; 256]);
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = tex::srgb_to_linear(i as f32 / 255.0);
+        }
+        t
+    })
+}
+
+fn alpha_byte_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 256]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([0.0f32; 256]);
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = i as f32 / 255.0;
+        }
+        t
+    })
+}
+
 fn blend_write(
     target: &TargetInfo,
     target_state: &wgpu::ColorTargetState,
@@ -2581,6 +2765,9 @@ fn blend_write(
         return;
     }
     if tex::is_depth(tex.format) || tex::is_stencil(tex.format) {
+        return;
+    }
+    if target_state.write_mask == wgpu::ColorWrites::empty() {
         return;
     }
     // Fast path for blend=None on u8 formats: encode and store directly.
@@ -2621,7 +2808,7 @@ fn blend_write(
         && target_state.write_mask == wgpu::ColorWrites::ALL
     {
         if let Some(blend) = &target_state.blend {
-            let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
+            let is_premult = blend.color.src_factor == wgpu::BlendFactor::One
                 && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
                 && blend.color.operation == wgpu::BlendOperation::Add
                 && blend.alpha.src_factor == wgpu::BlendFactor::One
@@ -2634,16 +2821,6 @@ fn blend_write(
                 && blend.alpha.dst_factor == wgpu::BlendFactor::One
                 && blend.alpha.operation == wgpu::BlendOperation::Add;
             if is_premult || is_plus {
-                fn srgb_byte_table() -> &'static [f32; 256] {
-                    static TABLE: std::sync::OnceLock<Box<[f32; 256]>> = std::sync::OnceLock::new();
-                    TABLE.get_or_init(|| {
-                        let mut t = Box::new([0.0f32; 256]);
-                        for (i, slot) in t.iter_mut().enumerate() {
-                            *slot = tex::srgb_to_linear(i as f32 / 255.0);
-                        }
-                        t
-                    })
-                }
                 let table = srgb_byte_table();
                 let Some(level) = tex.level(target.mip) else { return };
                 let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
@@ -2655,9 +2832,8 @@ fn blend_write(
                         (table[dst_px[0] as usize], table[dst_px[1] as usize], table[dst_px[2] as usize], dst_px[3] as f32 / 255.0)
                     };
                     let (or_, og, ob, oa) = if is_premult {
-                        let sa = color[3];
-                        let ia = 1.0 - sa;
-                        (color[0] * sa + dr * ia, color[1] * sa + dg * ia, color[2] * sa + db * ia, color[3] + da * ia)
+                        let ia = 1.0 - color[3];
+                        (color[0] + dr * ia, color[1] + dg * ia, color[2] + db * ia, color[3] + da * ia)
                     } else {
                         (color[0] + dr, color[1] + dg, color[2] + db, color[3] + da)
                     };
