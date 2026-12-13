@@ -1485,6 +1485,8 @@ pub(crate) struct ShapeParams {
     dash_arc_bl: f32,
     dash_ll: f32,
     dash_r: [f32; 4],
+    text_gamma: f32,
+    text_det: f32,
     an_ok: bool,
     an_ux: f64,
     an_uy: f64,
@@ -1662,6 +1664,13 @@ pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Opti
         }
         out
     };
+    let text_gamma = if kind == SHAPE_TEXT {
+        let lum = sclamp(color0[0] * 0.2126 + color0[1] * 0.7152 + color0[2] * 0.0722, 0.0, 1.0);
+        smix(0.75, 1.35, lum)
+    } else {
+        0.0
+    };
+    let text_det = fwd[0] * fwd[3] - fwd[1] * fwd[2];
     Some(ShapeParams {
         kind,
         color0,
@@ -1704,6 +1713,8 @@ pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Opti
         an_vy,
         an_v0,
         an_w,
+        text_gamma,
+        text_det,
     })
 }
 
@@ -2210,7 +2221,7 @@ fn shape_compute(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u
         let pos = shape_pos_at(p, bary);
         let half = [0.5 * p.xywh[2], 0.5 * p.xywh[3]];
         let rel = [(pos[0] - p.xywh[0]) / half[0], (pos[1] - p.xywh[1]) / half[1]];
-        let det = p.fwd[0] * p.fwd[3] - p.fwd[1] * p.fwd[2];
+        let det = p.text_det;
         if det.abs() < 1e-6 {
             return (true, false, [0.0; 4]);
         }
@@ -2234,8 +2245,7 @@ fn shape_compute(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u
             let a = g[3] * p.color0[3];
             [g[0] * p.color0[0] * a, g[1] * p.color0[1] * a, g[2] * p.color0[2] * a, a]
         } else {
-            let lum = sclamp(p.color0[0] * 0.2126 + p.color0[1] * 0.7152 + p.color0[2] * 0.0722, 0.0, 1.0);
-            let gamma = smix(0.75, 1.35, lum);
+            let gamma = p.text_gamma;
             let cov = sclamp(g[0], 0.0, 1.0).powf(gamma);
             let a = cov * p.color0[3];
             [p.color0[0] * a, p.color0[1] * a, p.color0[2] * a, a]
