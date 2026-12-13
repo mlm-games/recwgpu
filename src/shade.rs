@@ -2162,7 +2162,7 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
     }
 }
 
-pub(crate) fn analytic_rect_span(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, py: i32, x0: i32, x1: i32) -> Option<(i32, i32, FragOutcome)> {
+fn analytic_rect_plateau(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, py: i32, x0: i32, x1: i32) -> Option<(i32, i32, FragOutcome)> {
     if !p.an_ok {
         return None;
     }
@@ -2219,6 +2219,69 @@ pub(crate) fn analytic_rect_span(p: &ShapeParams, verts: &[ScreenVert; 3], inv_a
         }
     }
     Some((lo, hi, sample))
+}
+
+fn analytic_rect_zero(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, py: i32, x0: i32, x1: i32) -> Option<(i32, i32, FragOutcome)> {
+    if !p.an_ok {
+        return None;
+    }
+    let t = p.an_w + 0.02;
+    let slope = p.an_ux;
+    if slope.abs() < 1e-12 {
+        return None;
+    }
+    let uy = p.an_vy * py as f64 + p.an_v0;
+    let ay = uy.abs();
+    let hx_t = p.half_px[0] as f64 + t;
+    let hy_t = p.half_px[1] as f64 + t;
+    let (mut lo, mut hi) = (x0, x1);
+    if ay <= hy_t {
+        let (ri_r, ri_l) = if uy >= 0.0 {
+            (p.radii_c[1] as f64 + t, p.radii_c[0] as f64 + t)
+        } else {
+            (p.radii_c[2] as f64 + t, p.radii_c[3] as f64 + t)
+        };
+        let xmax = |ri: f64| -> f64 {
+            let cy = hy_t - ri;
+            if ay <= cy {
+                hx_t
+            } else {
+                (hx_t - ri) + (ri * ri - (ay - cy) * (ay - cy)).max(0.0).sqrt()
+            }
+        };
+        let base = p.an_uy * py as f64 + p.an_u0;
+        let pa = (-xmax(ri_l) - base) / slope;
+        let pb = (xmax(ri_r) - base) / slope;
+        let (dlo, dhi) = if slope > 0.0 {
+            (pa.ceil() as i32, pb.floor() as i32 + 1)
+        } else {
+            (pb.ceil() as i32, pa.floor() as i32 + 1)
+        };
+        let left = (x0, (dlo - 1).min(x1));
+        let right = ((dhi + 1).max(x0), x1);
+        let (l, r) = if right.1 - right.0 > left.1 - left.0 { right } else { left };
+        lo = l;
+        hi = r;
+    }
+    if hi - lo < 6 {
+        return None;
+    }
+    let mid = (lo + hi) / 2;
+    let sample = shape_outcome(p, verts, crate::raster::bary_at_pixel(verts, inv_area, mid, py), mid as u32, py as u32);
+    if sample.killed || sample.failed || sample.colors.first().map(|c| c.1) != Some([0.0; 4]) {
+        return None;
+    }
+    for px in [lo, hi - 1] {
+        let o = shape_outcome(p, verts, crate::raster::bary_at_pixel(verts, inv_area, px, py), px as u32, py as u32);
+        if o.killed || o.failed || !outcomes_equal(&o, &sample) {
+            return None;
+        }
+    }
+    Some((lo, hi, sample))
+}
+
+pub(crate) fn analytic_rect_span(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, py: i32, x0: i32, x1: i32) -> Option<(i32, i32, FragOutcome)> {
+    analytic_rect_plateau(p, verts, inv_area, py, x0, x1).or_else(|| analytic_rect_zero(p, verts, inv_area, py, x0, x1))
 }
 
 pub(crate) fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, format: wgpu::TextureFormat) -> f32 {
