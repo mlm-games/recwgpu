@@ -792,6 +792,11 @@ pub(crate) struct FragPlan {
     pub(crate) builtin_used: u16,
     pub(crate) capture_locations: Vec<u32>,
     pub(crate) probe_no_deriv: bool,
+    pub(crate) shape_kind: u8,
+    pub(crate) ndc_to_px: [f32; 2],
+    pub(crate) stops_view: Option<Arc<crate::types::TextureViewInner>>,
+    pub(crate) glyph_view: Option<Arc<crate::types::TextureViewInner>>,
+    pub(crate) glyph_sampler: Option<Arc<crate::types::SamplerInner>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1195,7 +1200,7 @@ fn rasterize_one(
             shade_and_write(
                 state, ctx,
                 &arr, [1.0, 0.0, 0.0], sv,
-                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true, template.as_ref(), bias,
+                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true, template.as_ref(), bias, None,
             );
         }
         PrimKind::Line(sa, sb) => {
@@ -1226,7 +1231,7 @@ fn rasterize_one(
                 shade_and_write(
                     state, ctx,
                     &arr, [1.0 - t, t, 0.0], &s,
-                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false, template.as_ref(), bias,
+                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false, template.as_ref(), bias, None,
                 );
             }
         }
@@ -1700,6 +1705,82 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
             }
             ok
         };
+    let mut shape_kind = if std::env::var("RECWGPU_DISABLE_SHAPE_KERNEL").as_deref() == Ok("1") {
+        0
+    } else {
+        match (pipeline.label.as_deref(), frag.entry_point.as_str()) {
+            (Some("rect pipeline"), _) => crate::shade::SHAPE_RECT,
+            (Some("border pipeline"), _) => crate::shade::SHAPE_BORDER,
+            (Some("ellipse pipeline"), _) => crate::shade::SHAPE_ELLIPSE,
+            (Some("ellipse_border pipeline"), _) => crate::shade::SHAPE_ELLIPSE_BORDER,
+            (Some("clip pipeline (bin)"), _) | (Some("clip pipeline (dec)"), _) => crate::shade::SHAPE_CLIP,
+            (Some("text pipeline (mask)"), "fs_main") => crate::shade::SHAPE_TEXT,
+            (Some("text pipeline (mask)"), "fs_color") => crate::shade::SHAPE_TEXT_COLOR,
+            (Some("display transform pipeline"), _) => {
+                let srgb = frag.targets.iter().flatten().next().map(|t| t.format.has_srgb_suffix()).unwrap_or(false);
+                if srgb { crate::shade::SHAPE_DISPLAY_PASS } else { crate::shade::SHAPE_DISPLAY }
+            }
+            _ => 0,
+        }
+    };
+    let mut ndc_to_px = [0.0f32; 2];
+    let mut stops_view: Option<Arc<crate::types::TextureViewInner>> = None;
+    if shape_kind != 0 {
+        let mut decoded_g = false;
+        for (_, g) in fmodule.global_variables.iter() {
+            let Some(b) = &g.binding else { continue };
+            if b.group == 0 && b.binding == 0 && g.space == naga::ir::AddressSpace::Uniform {
+                if let Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) = shared.bindings.get(0, 0) {
+                    let pointee = crate::interp::pointee_handle(&fmodule, g.ty);
+                    let val = crate::interp::decode_value(
+                        &fmodule,
+                        crate::interp::Declar::Handle(pointee),
+                        &crate::interp::Backing::Buffer(buffer.clone(), *offset),
+                        0,
+                        crate::interp::Space::Uniform,
+                    );
+                    let s = val.flat_scalars();
+                    if s.len() >= 2 {
+                        ndc_to_px = [s[0].as_f32(), s[1].as_f32()];
+                        decoded_g = true;
+                    }
+                }
+            }
+            if b.group == 1 && b.binding == 0 {
+                if let Some(crate::types::BoundResource::TextureView(v)) = shared.bindings.get(1, 0) {
+                    stops_view = Some(v.clone());
+                }
+            }
+        }
+        if !decoded_g
+            && matches!(
+                shape_kind,
+                crate::shade::SHAPE_RECT
+                    | crate::shade::SHAPE_BORDER
+                    | crate::shade::SHAPE_ELLIPSE
+                    | crate::shade::SHAPE_ELLIPSE_BORDER
+                    | crate::shade::SHAPE_CLIP
+            )
+        {
+            shape_kind = 0;
+        }
+    }
+    let (glyph_view, glyph_sampler) = if matches!(shape_kind, crate::shade::SHAPE_TEXT | crate::shade::SHAPE_TEXT_COLOR | crate::shade::SHAPE_DISPLAY | crate::shade::SHAPE_DISPLAY_PASS) {
+        let v = match shared.bindings.get(1, 0) {
+            Some(crate::types::BoundResource::TextureView(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let s = match shared.bindings.get(1, 1) {
+            Some(crate::types::BoundResource::Sampler(s)) => Some(s.clone()),
+            _ => None,
+        };
+        if v.is_none() || s.is_none() {
+            shape_kind = 0;
+        }
+        (v, s)
+    } else {
+        (None, None)
+    };
     FragPlan {
         shared: Some(shared),
         entry: Some((idx, Arc::new(entry.clone()))),
@@ -1722,6 +1803,11 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
             None => Vec::new(),
         },
         probe_no_deriv,
+        shape_kind,
+        ndc_to_px,
+        stops_view,
+        glyph_view,
+        glyph_sampler,
     }
 }
 
@@ -2690,6 +2776,7 @@ fn probe_row_span(
     front_is_front: bool,
     cache: &mut Vec<((i32, i32), FragOutcome)>,
     template: Option<&PacketTemplate>,
+    shape: Option<&ShapeParams>,
 ) -> Option<SpanFill> {
     if x1 - x0 < 48 {
         return None;
@@ -2723,9 +2810,9 @@ fn probe_row_span(
                         let bary = bary_at_pixel(verts, inv_area, px, py);
                         let centre = interp_screen(verts, bary);
                         let o = if ctx.frag.probe_no_deriv {
-                            crate::shade::execute_probe_no_deriv(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template)
+                            crate::shade::execute_probe_no_deriv(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape)
                         } else {
-                            execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template)
+                            execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape)
                         };
                         if let Some(oc) = &o {
                             cache.push(((px, py), oc.clone()));
@@ -2737,7 +2824,7 @@ fn probe_row_span(
                             let bary = bary_at_pixel(verts, inv_area, px + dx, py + dy);
                             pixels[i] = Some(TilePixel { px: (px + dx) as u32, py: (py + dy) as u32, bary, centre: interp_screen(verts, bary) });
                         }
-                        let outs = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front, template);
+                        let outs = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front, template, shape);
                         for (oi, o) in outs.iter().enumerate() {
                             if let (Some(o), Some(tp)) = (o, &pixels[oi]) {
                                 cache.push(((tp.px as i32, tp.py as i32), o.clone()));
@@ -2780,7 +2867,7 @@ fn probe_row_span(
         for &px in &probes {
             let bary = bary_at_pixel(verts, inv_area, px, py);
             let centre = interp_screen(verts, bary);
-            match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template) {
+            match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape) {
                 Some(o) => {
                     if o.killed {
                         any_killed = true;
@@ -2925,6 +3012,7 @@ fn rasterize_triangle_band(
     }
     let inv_area = 1.0 / area;
     let packet_template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &verts, prim_index, front_is_front));
+    let shape = build_shape_params(ctx, &verts);
     let depth_bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
         (Some(dt), Some(ds)) => depth_bias_const(&verts, ds, dt.tex.format),
         _ => 0.0,
@@ -2942,7 +3030,7 @@ fn rasterize_triangle_band(
         let (py0, x00, _) = spans[0];
         let bary0 = bary_at_pixel(&verts, inv_area, x00, py0);
         let centre0 = interp_screen(&verts, bary0);
-        let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front, packet_template.as_ref()) else {
+        let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()) else {
             return;
         };
         if outcome.killed || outcome.failed {
@@ -2963,7 +3051,7 @@ fn rasterize_triangle_band(
                 }
             }
             if let Some((fpy, fx0)) = first {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed) {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed) {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
                             shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
@@ -2980,7 +3068,7 @@ fn rasterize_triangle_band(
             }
             let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
             if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref()) {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()) {
                     if !outcome.killed {
                         shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
                     }
@@ -2991,10 +3079,10 @@ fn rasterize_triangle_band(
                 for px in rx0..rx1 {
                     let bary = bary_at_pixel(rverts, inv_area, px, rpy);
                     let centre = interp_screen(rverts, bary);
-                    shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias);
+                    shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias, shape.as_ref());
                 }
             };
-            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref()) {
+            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref(), shape.as_ref()) {
                 Some(SpanFill::Solid { lo: fill_lo, hi: fill_hi, outcome }) => {
                     legacy_row(x0, fill_lo, py, &verts);
                     if !outcome.killed {
@@ -3024,7 +3112,7 @@ fn rasterize_triangle_band(
                 }
             }
             if let Some((fpy, fx0)) = first {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed) {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed) {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
                             shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
@@ -3046,13 +3134,13 @@ fn rasterize_triangle_band(
                     }
                     let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
                     let interval_fill = if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                        try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed)
+                        try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed)
                     } else {
                         None
                     };
                     if let Some(outcome) = interval_fill {
                         fills[ri] = Some(SpanFill::Solid { lo: x0, hi: x1, outcome });
-                    } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref()) {
+                    } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref(), shape.as_ref()) {
                         fills[ri] = Some(fill);
                     }
                 }
@@ -3083,7 +3171,7 @@ fn rasterize_triangle_band(
                     let bary = [l0, l1, l2];
                     pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre: interp_screen(&verts, bary) });
                 }
-                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref(), depth_bias);
+                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref(), depth_bias, shape.as_ref());
                 tx += 2;
             }
             for (ri, fill) in fills.into_iter().enumerate() {
@@ -3119,7 +3207,7 @@ fn rasterize_triangle_band(
             shade_and_write(
                 state, ctx,
                 &verts, bary, &centre,
-                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias,
+                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias, shape.as_ref(),
             );
         }
     }
@@ -3145,4 +3233,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{build_packet_template, depth_bias_const, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, TilePixel};
+pub(crate) use crate::shade::{build_packet_template, build_shape_params, depth_bias_const, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, ShapeParams, TilePixel};

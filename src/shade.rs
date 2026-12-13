@@ -830,6 +830,7 @@ pub(crate) fn shade_and_write(
     front_facing: bool,
     template: Option<&PacketTemplate>,
     bias: f32,
+    shape: Option<&ShapeParams>,
 ) {
     let scissor = ctx.scissor;
     if px < scissor.0 || py < scissor.1 || px >= scissor.0 + scissor.2 || py >= scissor.1 + scissor.3 {
@@ -849,6 +850,11 @@ pub(crate) fn shade_and_write(
         return;
     }
     if ctx.frag.failed {
+        return;
+    }
+    if let Some(sp) = shape {
+        let outcome = shape_outcome(sp, verts, bary, px, py);
+        write_fragment(ctx, verts, &outcome, px, py, centre.depth01, front_facing, targets, depth_target, occlusion_counter, bias);
         return;
     }
     let Some(setup) = frag_setup(ctx) else { return };
@@ -1129,7 +1135,17 @@ pub(crate) fn execute_tile(
     prim_index: u32,
     front_facing: bool,
     template: Option<&PacketTemplate>,
+    shape: Option<&ShapeParams>,
 ) -> [Option<FragOutcome>; 4] {
+    if let Some(sp) = shape {
+        let mut outcomes: [Option<FragOutcome>; 4] = [None, None, None, None];
+        for (i, pix) in pixels.iter().enumerate() {
+            if let Some(pix) = pix {
+                outcomes[i] = Some(shape_outcome(sp, verts, pix.bary, pix.px, pix.py));
+            }
+        }
+        return outcomes;
+    }
     if ctx.frag.batch_jit.is_some() && pixels.iter().all(|p| p.is_some()) {
         if let Some(outcomes) = execute_tile_batch(ctx, setup, verts, pixels, prim_index, front_facing, template) {
             return outcomes;
@@ -1178,9 +1194,10 @@ pub(crate) fn shade_quad_tile(
     occlusion_counter: &Arc<AtomicU64>,
     template: Option<&PacketTemplate>,
     bias: f32,
+    shape: Option<&ShapeParams>,
 ) {
     let Some(setup) = frag_setup(ctx) else { return };
-    let outcomes = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_facing, template);
+    let outcomes = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_facing, template, shape);
     for idx in 0..4 {
         let Some(pix) = pixels[idx].as_ref() else { continue };
         if let Some(outcome) = outcomes[idx].as_ref() {
@@ -1189,6 +1206,646 @@ pub(crate) fn shade_quad_tile(
     }
 }
 
+
+pub(crate) const SHAPE_RECT: u8 = 1;
+pub(crate) const SHAPE_BORDER: u8 = 2;
+pub(crate) const SHAPE_ELLIPSE: u8 = 3;
+pub(crate) const SHAPE_ELLIPSE_BORDER: u8 = 4;
+pub(crate) const SHAPE_CLIP: u8 = 5;
+pub(crate) const SHAPE_TEXT: u8 = 6;
+pub(crate) const SHAPE_TEXT_COLOR: u8 = 7;
+pub(crate) const SHAPE_DISPLAY: u8 = 8;
+pub(crate) const SHAPE_DISPLAY_PASS: u8 = 9;
+
+pub(crate) struct ShapeParams {
+    pub(crate) kind: u8,
+    color0: [f32; 4],
+    color1: [f32; 4],
+    xywh: [f32; 4],
+    radii: [f32; 4],
+    fwd: [f32; 4],
+    grad: [f32; 4],
+    pos_ndc: [[f32; 2]; 3],
+    quads_inv_ws: [f32; 3],
+    bits: u32,
+    stroke: f32,
+    dash: [f32; 2],
+    ndc_to_px: [f32; 2],
+    stops: Option<Arc<TextureViewInner>>,
+    uv_rect: [f32; 4],
+    glyph_view: Option<Arc<TextureViewInner>>,
+    glyph_sampler: Option<Arc<SamplerInner>>,
+}
+
+fn shape_loc<'a>(v: &'a ScreenVert, loc: u32) -> Option<&'a Val> {
+    v.clip.varyings.iter().find(|(l, _)| *l == loc).map(|(_, x)| x)
+}
+
+fn shape_v<const N: usize>(v: &Val) -> Option<[f32; N]> {
+    let s = v.flat_scalars();
+    if s.len() != N {
+        return None;
+    }
+    let mut out = [0.0f32; N];
+    for (i, x) in s.iter().enumerate() {
+        out[i] = x.as_f32();
+    }
+    Some(out)
+}
+
+pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Option<ShapeParams> {
+    let kind = ctx.frag.shape_kind;
+    if kind == 0 || ctx.frag.failed {
+        return None;
+    }
+    let (pos_loc, bits_loc) = match kind {
+        SHAPE_RECT => (6u32, 7u32),
+        SHAPE_BORDER => (6u32, 8u32),
+        SHAPE_ELLIPSE | SHAPE_ELLIPSE_BORDER => (5u32, 6u32),
+        SHAPE_CLIP => (2u32, u32::MAX),
+        SHAPE_TEXT | SHAPE_TEXT_COLOR => (4u32, u32::MAX),
+        SHAPE_DISPLAY | SHAPE_DISPLAY_PASS => (0u32, u32::MAX),
+        _ => return None,
+    };
+    if matches!(crate::raster::interp_at(&ctx.frag.interp, pos_loc), Some(Interpolation::Linear)) {
+        return None;
+    }
+    let eq_all = |loc: u32| -> Option<&Val> {
+        let a = shape_loc(&verts[0], loc)?;
+        if !val_eq(a, shape_loc(&verts[1], loc)?) || !val_eq(a, shape_loc(&verts[2], loc)?) {
+            return None;
+        }
+        Some(a)
+    };
+    let mut uv_rect = [0.0f32; 4];
+    let (color0, color1, xywh, radii, fwd, grad, bits, stroke, dash) = if kind == SHAPE_DISPLAY || kind == SHAPE_DISPLAY_PASS {
+        if ctx.frag.glyph_view.is_none() || ctx.frag.glyph_sampler.is_none() {
+            return None;
+        }
+        ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], 0u32, 0.0, [0.0; 2])
+    } else if kind == SHAPE_CLIP {
+        (
+            [0.0; 4],
+            [0.0; 4],
+            shape_v::<4>(eq_all(0)?)?,
+            shape_v::<4>(eq_all(1)?)?,
+            [0.0; 4],
+            [0.0; 4],
+            0u32,
+            0.0,
+            [0.0; 2],
+        )
+    } else if kind == SHAPE_TEXT || kind == SHAPE_TEXT_COLOR {
+        if ctx.frag.glyph_view.is_none() || ctx.frag.glyph_sampler.is_none() {
+            return None;
+        }
+        uv_rect = shape_v::<4>(eq_all(1)?)?;
+        (
+            shape_v::<4>(eq_all(0)?)?,
+            [0.0; 4],
+            shape_v::<4>(eq_all(2)?)?,
+            [0.0; 4],
+            shape_v::<4>(eq_all(3)?)?,
+            [0.0; 4],
+            0u32,
+            0.0,
+            [0.0; 2],
+        )
+    } else {
+        let color0 = shape_v::<4>(eq_all(0)?)?;
+        let color1 = shape_v::<4>(eq_all(1)?)?;
+        let xywh = shape_v::<4>(eq_all(2)?)?;
+        let (fwd_loc, grad_loc, radii_loc) = match kind {
+            SHAPE_ELLIPSE | SHAPE_ELLIPSE_BORDER => (3u32, 4u32, None),
+            _ => (4u32, 5u32, Some(3u32)),
+        };
+        let fwd = shape_v::<4>(eq_all(fwd_loc)?)?;
+        let grad = shape_v::<4>(eq_all(grad_loc)?)?;
+        let radii = match radii_loc {
+            Some(l) => shape_v::<4>(eq_all(l)?)?,
+            None => [0.0; 4],
+        };
+        let bits = match eq_all(bits_loc)? {
+            Val::U32(b) => *b,
+            Val::U64(b) => *b as u32,
+            Val::I32(b) => *b as u32,
+            _ => return None,
+        };
+        if bits & 3 == 2 && ctx.frag.stops_view.is_none() {
+            return None;
+        }
+        let (stroke, dash) = if kind == SHAPE_BORDER {
+            (eq_all(7)?.as_f32(), shape_v::<2>(eq_all(9)?)?)
+        } else if kind == SHAPE_ELLIPSE_BORDER {
+            (eq_all(6)?.as_f32(), [0.0; 2])
+        } else {
+            (0.0, [0.0; 2])
+        };
+        (color0, color1, xywh, radii, fwd, grad, bits, stroke, dash)
+    };
+    let mut pos_ndc = [[0.0f32; 2]; 3];
+    for (i, v) in verts.iter().enumerate() {
+        pos_ndc[i] = shape_v::<2>(shape_loc(v, pos_loc)?)?;
+    }
+    Some(ShapeParams {
+        kind,
+        color0,
+        color1,
+        xywh,
+        radii,
+        fwd,
+        grad,
+        pos_ndc,
+        quads_inv_ws: [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w],
+        bits,
+        stroke,
+        dash,
+        ndc_to_px: ctx.frag.ndc_to_px,
+        stops: ctx.frag.stops_view.clone(),
+        uv_rect,
+        glyph_view: ctx.frag.glyph_view.clone(),
+        glyph_sampler: ctx.frag.glyph_sampler.clone(),
+    })
+}
+
+fn smx(a: f32, b: f32) -> f32 {
+    (a as f64).max(b as f64) as f32
+}
+
+fn smn(a: f32, b: f32) -> f32 {
+    (a as f64).min(b as f64) as f32
+}
+
+fn sclamp(x: f32, lo: f32, hi: f32) -> f32 {
+    smn(hi, smx(lo, x))
+}
+
+fn smix(a: f32, b: f32, t: f32) -> f32 {
+    let (a, b, t) = (a as f64, b as f64, t as f64);
+    (a * (1.0 - t) + b * t) as f32
+}
+
+fn slen2(x: f32, y: f32) -> f32 {
+    let (x, y) = (x as f64, y as f64);
+    (x * x + y * y).sqrt() as f32
+}
+
+fn sdist2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = ax as f64 - bx as f64;
+    let dy = ay as f64 - by as f64;
+    (dx * dx + dy * dy).sqrt() as f32
+}
+
+fn ssmooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let (e0, e1, x) = (e0 as f64, e1 as f64, x as f64);
+    let q = (x - e0) / (e1 - e0);
+    let tt = if q < 0.0 { 0.0 } else if q > 1.0 { 1.0 } else { q };
+    ((tt * tt) * (3.0 - 2.0 * tt)) as f32
+}
+
+fn sfloor(x: f32) -> f32 {
+    (x as f64).floor() as f32
+}
+
+fn satan2(y: f32, x: f32) -> f32 {
+    (y as f64).atan2(x as f64) as f32
+}
+
+fn sfwidth(cur: f32, nx: f32, ny: f32) -> f32 {
+    (nx - cur).abs() + (ny - cur).abs()
+}
+
+fn shape_sdf_round_box(p: [f32; 2], half: [f32; 2], r: &[f32; 4]) -> f32 {
+    let ri = if p[1] >= 0.0 {
+        if p[0] >= 0.0 { r[1] } else { r[0] }
+    } else if p[0] >= 0.0 {
+        r[2]
+    } else {
+        r[3]
+    };
+    let ric = smx(ri, 0.0);
+    let qx = p[0].abs() - (half[0] - ric);
+    let qy = p[1].abs() - (half[1] - ric);
+    let ox = smx(qx, 0.0);
+    let oy = smx(qy, 0.0);
+    let inside = smn(smx(qx, qy), 0.0);
+    slen2(ox, oy) + inside - ric
+}
+
+fn shape_unrot_half(p: &ShapeParams, pos: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    let ppx = (pos[0] - p.xywh[0]) * p.ndc_to_px[0];
+    let ppy = (pos[1] - p.xywh[1]) * p.ndc_to_px[1];
+    let half = [0.5 * p.xywh[2] * p.ndc_to_px[0], 0.5 * p.xywh[3] * p.ndc_to_px[1]];
+    let det = smx(p.fwd[0] * p.fwd[3] - p.fwd[1] * p.fwd[2], 1e-6);
+    let un = [
+        (p.fwd[3] * ppx - p.fwd[1] * ppy) / det,
+        (-p.fwd[2] * ppx + p.fwd[0] * ppy) / det,
+    ];
+    (un, half)
+}
+
+fn shape_scale(p: &ShapeParams) -> [f32; 2] {
+    [slen2(p.fwd[0], p.fwd[2]), slen2(p.fwd[1], p.fwd[3])]
+}
+
+fn shape_local(p: &ShapeParams, un: [f32; 2], half: [f32; 2]) -> [f32; 2] {
+    let s = shape_scale(p);
+    [un[0] * s[0] + half[0], (-un[1]) * s[1] + half[1]]
+}
+
+fn shape_stop_load(p: &ShapeParams, x: i32, y: i32) -> [f32; 4] {
+    let Some(view) = &p.stops else { return [0.0; 4] };
+    let coord = Val::Vec(vec![Val::I32(x), Val::I32(y)]);
+    let v = tex::image_load(&Val::Texture(view.clone()), &coord, None, 0, None);
+    let s = v.flat_scalars();
+    [0, 1, 2, 3].map(|i| s.get(i).map(|c| c.as_f32()).unwrap_or(0.0))
+}
+
+fn shape_eval_stops(p: &ShapeParams, t: f32, table: u32) -> [f32; 4] {
+    let ty = table as i32;
+    let count = (shape_stop_load(p, 16, ty)[0] + 0.5) as u32;
+    if count == 0 {
+        return [0.0; 4];
+    }
+    let off = |i: u32| shape_stop_load(p, 8 + i as i32, ty)[0];
+    let col = |i: u32| shape_stop_load(p, i as i32, ty);
+    if count == 1 || t <= off(0) {
+        return col(0);
+    }
+    let last = count - 1;
+    if t >= off(last) {
+        return col(last);
+    }
+    let mut i = 0u32;
+    while i < last {
+        if t < off(i + 1) {
+            let lo = off(i);
+            let span = smx(off(i + 1) - lo, 1e-6);
+            let f = sclamp((t - lo) / span, 0.0, 1.0);
+            let a = col(i);
+            let b = col(i + 1);
+            return [smix(a[0], b[0], f), smix(a[1], b[1], f), smix(a[2], b[2], f), smix(a[3], b[3], f)];
+        }
+        i += 1;
+    }
+    col(last)
+}
+
+fn shape_eval_brush(p: &ShapeParams, local: [f32; 2]) -> [f32; 4] {
+    let bits = p.bits;
+    if bits & 3 == 0 {
+        return p.color0;
+    }
+    let tile_mode = (bits >> 4) & 3;
+    let kind = (bits >> 2) & 3;
+    let mut t = if kind == 1 {
+        let d = sdist2(local[0], local[1], p.grad[0], p.grad[1]);
+        d / smx(p.grad[2], 1e-3)
+    } else if kind == 2 {
+        let rx = local[0] - p.grad[0];
+        let ry = local[1] - p.grad[1];
+        let mut frac = satan2(ry, rx) / 6.2831853;
+        if frac < 0.0 {
+            frac += 1.0;
+        }
+        frac
+    } else {
+        let dx = p.grad[2] - p.grad[0];
+        let dy = p.grad[3] - p.grad[1];
+        let len2 = smx(dx * dx + dy * dy, 1e-6);
+        let rx = local[0] - p.grad[0];
+        let ry = local[1] - p.grad[1];
+        (rx * dx + ry * dy) / len2
+    };
+    if tile_mode == 1 {
+        t = t - sfloor(t);
+    } else if tile_mode == 2 {
+        let m = t - sfloor(t * 0.5) * 2.0;
+        t = if m > 1.0 { 2.0 - m } else { m };
+    } else {
+        t = sclamp(t, 0.0, 1.0);
+    }
+    if bits & 3 == 2 {
+        return shape_eval_stops(p, t, (bits >> 8) & 0xFFF);
+    }
+    [
+        smix(p.color0[0], p.color1[0], t),
+        smix(p.color0[1], p.color1[1], t),
+        smix(p.color0[2], p.color1[2], t),
+        smix(p.color0[3], p.color1[3], t),
+    ]
+}
+
+fn shape_dash_s(p: &ShapeParams, un: [f32; 2], half: [f32; 2], radii_c: &[f32; 4]) -> f32 {
+    let s = shape_scale(p);
+    let ps = [un[0] * s[0], (-un[1]) * s[1]];
+    let hx = half[0];
+    let hy = half[1];
+    let rmax = smn(hx, hy);
+    let r_tl = smn(radii_c[0], rmax);
+    let r_tr = smn(radii_c[1], rmax);
+    let r_br = smn(radii_c[2], rmax);
+    let r_bl = smn(radii_c[3], rmax);
+    let lt = 2.0 * hx - r_tl - r_tr;
+    let arc_tr = r_tr * 1.5707963;
+    let lr = 2.0 * hy - r_tr - r_br;
+    let arc_br = r_br * 1.5707963;
+    let lb = 2.0 * hx - r_br - r_bl;
+    let arc_bl = r_bl * 1.5707963;
+    let ll = 2.0 * hy - r_bl - r_tl;
+    if ps[0] > hx - r_tr && ps[1] < -hy + r_tr {
+        let vx = ps[0] - (hx - r_tr);
+        let vy = ps[1] - (-hy + r_tr);
+        lt + r_tr * satan2(vx, -vy)
+    } else if ps[0] > hx - r_br && ps[1] > hy - r_br {
+        let vx = ps[0] - (hx - r_br);
+        let vy = ps[1] - (hy - r_br);
+        lt + arc_tr + lr + r_br * satan2(vy, vx)
+    } else if ps[0] < -hx + r_bl && ps[1] > hy - r_bl {
+        let vx = ps[0] - (-hx + r_bl);
+        let vy = ps[1] - (hy - r_bl);
+        lt + arc_tr + lr + arc_br + lb + r_bl * satan2(-vx, vy)
+    } else if ps[0] < -hx + r_tl && ps[1] < -hy + r_tl {
+        let vx = ps[0] - (-hx + r_tl);
+        let vy = ps[1] - (-hy + r_tl);
+        lt + arc_tr + lr + arc_br + lb + arc_bl + ll + r_tl * satan2(-vy, -vx)
+    } else {
+        let d_top = (ps[1] + hy).abs();
+        let d_right = (ps[0] - hx).abs();
+        let d_bottom = (ps[1] - hy).abs();
+        let d_left = (ps[0] + hx).abs();
+        if d_top <= d_right && d_top <= d_bottom && d_top <= d_left {
+            ps[0] + hx - r_tl
+        } else if d_right <= d_bottom && d_right <= d_left {
+            lt + arc_tr + ps[1] + hy - r_tr
+        } else if d_bottom <= d_left {
+            lt + arc_tr + lr + arc_br + (hx - r_br) - ps[0]
+        } else {
+            lt + arc_tr + lr + arc_br + lb + arc_bl + (hy - r_bl) - ps[1]
+        }
+    }
+}
+
+fn shape_premult(base: [f32; 4], a: f32) -> [f32; 4] {
+    [base[0] * a, base[1] * a, base[2] * a, a]
+}
+
+fn shape_rect_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2]) -> [f32; 4] {
+    let (un, half) = shape_unrot_half(p, pos);
+    let d = shape_sdf_round_box(un, half, &p.radii);
+    let (unx, _) = shape_unrot_half(p, posx);
+    let dxv = shape_sdf_round_box(unx, half, &p.radii);
+    let (uny, _) = shape_unrot_half(p, posy);
+    let dyv = shape_sdf_round_box(uny, half, &p.radii);
+    let w = smx(sfwidth(d, dxv, dyv), 1e-4);
+    let alpha = 1.0 - ssmooth(-w, w, d);
+    let base = shape_eval_brush(p, shape_local(p, un, half));
+    shape_premult(base, base[3] * alpha)
+}
+
+fn shape_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2]) -> [f32; 4] {
+    let (un, half) = shape_unrot_half(p, pos);
+    let stroke = smx(p.stroke, 0.0);
+    let radii_c: [f32; 4] = [smx(p.radii[0], 0.0), smx(p.radii[1], 0.0), smx(p.radii[2], 0.0), smx(p.radii[3], 0.0)];
+    let half_inner = [smx(half[0] - stroke, 0.0), smx(half[1] - stroke, 0.0)];
+    let r_inner: [f32; 4] = [
+        smx(radii_c[0] - stroke, 0.0),
+        smx(radii_c[1] - stroke, 0.0),
+        smx(radii_c[2] - stroke, 0.0),
+        smx(radii_c[3] - stroke, 0.0),
+    ];
+    let sdf_o = |q: [f32; 2]| {
+        let (u, _) = shape_unrot_half(p, q);
+        shape_sdf_round_box(u, half, &radii_c)
+    };
+    let sdf_i = |q: [f32; 2]| {
+        let (u, _) = shape_unrot_half(p, q);
+        shape_sdf_round_box(u, half_inner, &r_inner)
+    };
+    let d_outer = sdf_o(pos);
+    let d_inner = sdf_i(pos);
+    let w0 = smx(sfwidth(d_outer, sdf_o(posx), sdf_o(posy)), 1e-4);
+    let w1 = smx(sfwidth(d_inner, sdf_i(posx), sdf_i(posy)), 1e-4);
+    let taps = [[-0.25f32, -0.25f32], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]];
+    let mut ring_sum = 0.0f32;
+    for tap in taps {
+        let pt = [un[0] + tap[0] * w0, un[1] + tap[1] * w1];
+        let d_o = shape_sdf_round_box(pt, half, &radii_c);
+        let d_i = shape_sdf_round_box(pt, half_inner, &r_inner);
+        let c_o = 1.0 - ssmooth(-w0, w0, d_o);
+        let c_i = 1.0 - ssmooth(-w1, w1, d_i);
+        ring_sum += smx(c_o - c_i, 0.0);
+    }
+    let ring = ring_sum * 0.25;
+    let base = shape_eval_brush(p, shape_local(p, un, half));
+    let mut dash_factor = 1.0f32;
+    let period = p.dash[0] + p.dash[1];
+    if period > 0.0 && p.dash[0] > 0.0 {
+        let s_of = |q: [f32; 2]| {
+            let (u, _) = shape_unrot_half(p, q);
+            shape_dash_s(p, u, half, &radii_c)
+        };
+        let s = s_of(pos);
+        let d = s - period * sfloor(s / period);
+        let aa = sclamp(sfwidth(s, s_of(posx), s_of(posy)), 0.5, 2.0);
+        dash_factor = 1.0 - ssmooth(p.dash[0] - aa, p.dash[0] + aa, d);
+    }
+    shape_premult(base, base[3] * ring * dash_factor)
+}
+
+fn shape_ellipse_unrot(p: &ShapeParams, pos: [f32; 2]) -> [f32; 2] {
+    let rel = [pos[0] - p.xywh[0], pos[1] - p.xywh[1]];
+    let det = smx(p.fwd[0] * p.fwd[3] - p.fwd[1] * p.fwd[2], 1e-6);
+    [
+        (p.fwd[3] * rel[0] - p.fwd[1] * rel[1]) / det,
+        (-p.fwd[2] * rel[0] + p.fwd[0] * rel[1]) / det,
+    ]
+}
+
+fn shape_ellipse_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2]) -> [f32; 4] {
+    let radii = [0.5 * p.xywh[2], 0.5 * p.xywh[3]];
+    let d_of = |q: [f32; 2]| {
+        let u = shape_ellipse_unrot(p, q);
+        slen2(u[0] / radii[0], u[1] / radii[1]) - 1.0
+    };
+    let d = d_of(pos);
+    let w = smx(sfwidth(d, d_of(posx), d_of(posy)), 1e-5);
+    let alpha = 1.0 - ssmooth(-w, w, d);
+    let u = shape_ellipse_unrot(p, pos);
+    let local = [
+        u[0] * p.ndc_to_px[0] + 0.5 * p.xywh[2] * p.ndc_to_px[0],
+        (-u[1]) * p.ndc_to_px[1] + 0.5 * p.xywh[3] * p.ndc_to_px[1],
+    ];
+    let base = shape_eval_brush(p, local);
+    shape_premult(base, base[3] * alpha)
+}
+
+fn shape_ellipse_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2]) -> [f32; 4] {
+    let radii = [0.5 * p.xywh[2], 0.5 * p.xywh[3]];
+    let d_of = |q: [f32; 2]| {
+        let u = shape_ellipse_unrot(p, q);
+        slen2(u[0] / radii[0], u[1] / radii[1]) - 1.0
+    };
+    let d = d_of(pos);
+    let w = smx(slen2(d_of(posx) - d, d_of(posy) - d), 1e-5);
+    let half = 0.5 * p.stroke * w;
+    let alpha = 1.0 - ssmooth(-w, w, d.abs() - half);
+    let u = shape_ellipse_unrot(p, pos);
+    let local = [
+        u[0] * p.ndc_to_px[0] + 0.5 * p.xywh[2] * p.ndc_to_px[0],
+        (-u[1]) * p.ndc_to_px[1] + 0.5 * p.xywh[3] * p.ndc_to_px[1],
+    ];
+    let base = shape_eval_brush(p, local);
+    shape_premult(base, base[3] * alpha)
+}
+
+fn shape_pos_at(p: &ShapeParams, bary: [f32; 3]) -> [f32; 2] {
+    let den = bary[0] * p.quads_inv_ws[0] + bary[1] * p.quads_inv_ws[1] + bary[2] * p.quads_inv_ws[2];
+    [0, 1].map(|c| {
+        let num = bary[0] * p.pos_ndc[0][c] * p.quads_inv_ws[0]
+            + bary[1] * p.pos_ndc[1][c] * p.quads_inv_ws[1]
+            + bary[2] * p.pos_ndc[2][c] * p.quads_inv_ws[2];
+        if den != 0.0 { num / den } else { 0.0 }
+    })
+}
+
+pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u32, py: u32) -> FragOutcome {
+    if p.kind == SHAPE_CLIP {
+        let pos = shape_pos_at(p, bary);
+        let p_px = [(pos[0] - p.xywh[0]) * p.ndc_to_px[0], (pos[1] - p.xywh[1]) * p.ndc_to_px[1]];
+        let half = [0.5 * p.xywh[2] * p.ndc_to_px[0], 0.5 * p.xywh[3] * p.ndc_to_px[1]];
+        let d = shape_sdf_round_box(p_px, half, &p.radii);
+        let killed = d > 0.0;
+        return FragOutcome {
+            killed,
+            failed: false,
+            colors: vec![(0, if killed { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] })],
+            second: Vec::new(),
+            frag_depth: None,
+            captures: Vec::new(),
+        };
+    }
+    if p.kind == SHAPE_DISPLAY || p.kind == SHAPE_DISPLAY_PASS {
+        let (Some(view), Some(sampler)) = (&p.glyph_view, &p.glyph_sampler) else {
+            return FragOutcome { killed: false, failed: true, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() };
+        };
+        let uv = shape_pos_at(p, bary);
+        let (bx, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
+        let (by, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
+        let uvx = shape_pos_at(p, bx);
+        let uvy = shape_pos_at(p, by);
+        let (lw, lh, _) = view.texture.level_dims(view.base_mip_level);
+        let dudx = uvx[0] * lw as f32;
+        let dvdx = uvx[1] * lh as f32;
+        let dudy = uvy[0] * lw as f32;
+        let dvdy = uvy[1] * lh as f32;
+        let rho_x = (dudx * dudx + dvdx * dvdx).sqrt();
+        let rho_y = (dudy * dudy + dvdy * dvdy).sqrt();
+        let lod = rho_x.max(rho_y).max(1e-6).log2().max(0.0);
+        let lin = tex::sample_texture_level(view, sampler, lod, [uv[0], uv[1], 0.0], 0, false);
+        let color = if p.kind == SHAPE_DISPLAY_PASS {
+            lin
+        } else {
+            let oetf = |c: f32| {
+                if c <= 0.0031308 {
+                    c * 12.92
+                } else {
+                    1.055 * c.powf(1.0f32 / 2.4f32) - 0.055
+                }
+            };
+            let h = 171.0f32 * (px as f32 + 0.5) + 231.0f32 * (py as f32 + 0.5);
+            let dith = |c: f32| {
+                let q = h / c;
+                let f = (q as f64 - (q as f64).trunc()) as f32;
+                (f - 0.5) / 255.0
+            };
+            [
+                oetf(lin[0]) + dith(103.0),
+                oetf(lin[1]) + dith(71.0),
+                oetf(lin[2]) + dith(97.0),
+                lin[3],
+            ]
+        };
+        return FragOutcome {
+            killed: false,
+            failed: false,
+            colors: vec![(0, color)],
+            second: Vec::new(),
+            frag_depth: None,
+            captures: Vec::new(),
+        };
+    }
+    if p.kind == SHAPE_TEXT || p.kind == SHAPE_TEXT_COLOR {
+        let killed_outcome = FragOutcome {
+            killed: true,
+            failed: false,
+            colors: vec![(0, [0.0; 4])],
+            second: Vec::new(),
+            frag_depth: None,
+            captures: Vec::new(),
+        };
+        let pos = shape_pos_at(p, bary);
+        let half = [0.5 * p.xywh[2], 0.5 * p.xywh[3]];
+        let rel = [(pos[0] - p.xywh[0]) / half[0], (pos[1] - p.xywh[1]) / half[1]];
+        let det = p.fwd[0] * p.fwd[3] - p.fwd[1] * p.fwd[2];
+        if det.abs() < 1e-6 {
+            return killed_outcome;
+        }
+        let un = [
+            (p.fwd[3] * rel[0] - p.fwd[1] * rel[1]) / det,
+            (-p.fwd[2] * rel[0] + p.fwd[0] * rel[1]) / det,
+        ];
+        let norm = [(un[0] + 1.0) * 0.5, (un[1] + 1.0) * 0.5];
+        if norm[0] < 0.0 || norm[1] < 0.0 || norm[0] > 1.0 || norm[1] > 1.0 {
+            return killed_outcome;
+        }
+        let (Some(view), Some(sampler)) = (&p.glyph_view, &p.glyph_sampler) else {
+            return killed_outcome;
+        };
+        let uv = [
+            smix(p.uv_rect[0], p.uv_rect[2], norm[0]),
+            smix(p.uv_rect[1], p.uv_rect[3], norm[1]),
+        ];
+        let g = tex::sample_texture_level(view, sampler, 0.0, [uv[0], uv[1], 0.0], 0, false);
+        let color = if p.kind == SHAPE_TEXT_COLOR {
+            let a = g[3] * p.color0[3];
+            [g[0] * p.color0[0] * a, g[1] * p.color0[1] * a, g[2] * p.color0[2] * a, a]
+        } else {
+            let lum = sclamp(p.color0[0] * 0.2126 + p.color0[1] * 0.7152 + p.color0[2] * 0.0722, 0.0, 1.0);
+            let gamma = smix(0.75, 1.35, lum);
+            let cov = sclamp(g[0], 0.0, 1.0).powf(gamma);
+            let a = cov * p.color0[3];
+            [p.color0[0] * a, p.color0[1] * a, p.color0[2] * a, a]
+        };
+        return FragOutcome {
+            killed: false,
+            failed: false,
+            colors: vec![(0, color)],
+            second: Vec::new(),
+            frag_depth: None,
+            captures: Vec::new(),
+        };
+    }
+    let pos = shape_pos_at(p, bary);
+    let (bx, _) = bary_at(verts, px as f32 + 1.5, py as f32 + 0.5);
+    let (by, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 1.5);
+    let posx = shape_pos_at(p, bx);
+    let posy = shape_pos_at(p, by);
+    let color = match p.kind {
+        SHAPE_BORDER => shape_border_at(p, pos, posx, posy),
+        SHAPE_ELLIPSE_BORDER => shape_ellipse_border_at(p, pos, posx, posy),
+        SHAPE_ELLIPSE => shape_ellipse_at(p, pos, posx, posy),
+        _ => shape_rect_at(p, pos, posx, posy),
+    };
+    FragOutcome {
+        killed: false,
+        failed: false,
+        colors: vec![(0, color)],
+        second: Vec::new(),
+        frag_depth: None,
+        captures: Vec::new(),
+    }
+}
 
 pub(crate) fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, format: wgpu::TextureFormat) -> f32 {
     let denom = (verts[1].y - verts[2].y) * (verts[0].x - verts[2].x)
@@ -1243,6 +1900,7 @@ pub(crate) fn try_interval_fill(
     prim_index: u32,
     front_is_front: bool,
     template: Option<&PacketTemplate>,
+    shape: Option<&ShapeParams>,
 ) -> Option<FragOutcome> {
     let setup = frag_setup(ctx)?;
     let varying_slices: [&[(u32, Val)]; 3] = [
@@ -1270,6 +1928,10 @@ pub(crate) fn try_interval_fill(
         return None;
     }
     if ctx.frag.jit.is_some() {
+        if let Some(sp) = shape {
+            let (bary, _) = bary_at(verts, exec_px as f32 + 0.5, exec_py as f32 + 0.5);
+            return Some(shape_outcome(sp, verts, bary, exec_px as u32, exec_py as u32));
+        }
         let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
         let x_map = capture_only_map(ctx, &setup, verts, exec_px as i64 + 1, exec_py as i64, prim_index, front_is_front, template, &mut outside);
         let y_map = capture_only_map(ctx, &setup, verts, exec_px as i64, exec_py as i64 + 1, prim_index, front_is_front, template, &mut outside);
@@ -1296,7 +1958,7 @@ pub(crate) fn try_interval_fill(
         ndc: [0.0, 0.0],
         clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
     };
-    execute_once(ctx, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front, template)
+    execute_once(ctx, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front, template, shape)
 }
 
 pub(crate) fn execute_probe_no_deriv(
@@ -1309,9 +1971,13 @@ pub(crate) fn execute_probe_no_deriv(
     prim_index: u32,
     front_facing: bool,
     template: Option<&PacketTemplate>,
+    shape: Option<&ShapeParams>,
 ) -> Option<FragOutcome> {
     if ctx.frag.failed {
         return None;
+    }
+    if let Some(sp) = shape {
+        return Some(shape_outcome(sp, verts, bary, px, py));
     }
     let setup = frag_setup(ctx)?;
     let values = std::rc::Rc::new(NeighbourValues { x: None, y: None });
@@ -1328,9 +1994,13 @@ pub(crate) fn execute_once(
     prim_index: u32,
     front_facing: bool,
     template: Option<&PacketTemplate>,
+    shape: Option<&ShapeParams>,
 ) -> Option<FragOutcome> {
     if ctx.frag.failed {
         return None;
+    }
+    if let Some(sp) = shape {
+        return Some(shape_outcome(sp, verts, bary, px, py));
     }
     let setup = frag_setup(ctx)?;
     Some(execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy, template))

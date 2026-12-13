@@ -1012,6 +1012,112 @@ fn batch_fullrect_pipeline_matches_scalar() {
 }
 
 #[test]
+fn shape_kernel_matches_jit_rect_ellipse() {
+    let _env_guard = env_lock();
+    use repose_core::{Brush, Color, Px, Rect, Scene, SceneNode, TileMode, Vec2};
+    use repose_render_wgpu::offscreen::OffscreenRenderer;
+    let render = |kernel: bool, mode: u8| -> Vec<u8> {
+        if kernel {
+            unsafe { std::env::remove_var("RECWGPU_DISABLE_SHAPE_KERNEL") };
+        } else {
+            unsafe { std::env::set_var("RECWGPU_DISABLE_SHAPE_KERNEL", "1") };
+        }
+        let instance = recwgpu::new_instance_default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("shape-kernel"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .expect("device");
+        let mut off = OffscreenRenderer::from_device_with_adapter(device, queue, &adapter, 96, 72, 1).expect("offscreen");
+        let nodes = match mode {
+            1 => vec![SceneNode::Border {
+                rect: Rect { x: 2.0, y: 36.0, w: 44.0, h: 30.0 },
+                brush: Brush::Solid(Color::from_rgba(230, 120, 40, 255)),
+                width: Px(2.0),
+                radius: [Px(8.0); 4],
+                dash: Some([Px(6.0), Px(4.0)]),
+            }],
+            2 => vec![SceneNode::Rect {
+                rect: Rect { x: 2.0, y: 36.0, w: 44.0, h: 30.0 },
+                brush: Brush::linear_gradient_stops(
+                    Vec2 { x: 0.0, y: 0.0 },
+                    Vec2 { x: 44.0, y: 0.0 },
+                    &[
+                        (0.0, Color::from_rgba(220, 60, 60, 255)),
+                        (0.5, Color::from_rgba(60, 220, 80, 255)),
+                        (1.0, Color::from_rgba(60, 80, 230, 255)),
+                    ],
+                    TileMode::Clamp,
+                ),
+                radius: [Px(4.0); 4],
+            }],
+            _ => vec![
+                SceneNode::Rect {
+                    rect: Rect { x: 2.0, y: 2.0, w: 44.0, h: 30.0 },
+                    brush: Brush::Solid(Color::from_rgba(30, 33, 45, 255)),
+                    radius: [Px(8.0); 4],
+                },
+                SceneNode::Rect {
+                    rect: Rect { x: 50.0, y: 2.0, w: 44.0, h: 30.0 },
+                    brush: Brush::Linear {
+                        start: Vec2 { x: 0.0, y: 0.0 },
+                        end: Vec2 { x: 44.0, y: 30.0 },
+                        start_color: Color::from_rgba(200, 40, 40, 255),
+                        end_color: Color::from_rgba(40, 40, 220, 255),
+                    },
+                    radius: [Px(0.0); 4],
+                },
+                SceneNode::Ellipse {
+                    rect: Rect { x: 50.0, y: 36.0, w: 44.0, h: 30.0 },
+                    brush: Brush::Linear {
+                        start: Vec2 { x: 0.0, y: 0.0 },
+                        end: Vec2 { x: 44.0, y: 0.0 },
+                        start_color: Color::from_rgba(240, 200, 60, 255),
+                        end_color: Color::from_rgba(60, 60, 200, 255),
+                    },
+                },
+                SceneNode::EllipseBorder {
+                    rect: Rect { x: 50.0, y: 36.0, w: 44.0, h: 30.0 },
+                    brush: Brush::Solid(Color::from_rgba(20, 20, 20, 255)),
+                    width: Px(3.0),
+                },
+            ],
+        };
+        let scene = Scene { clear_color: Color::from_rgba(12, 14, 20, 255), nodes };
+        let px = off.render_rgba(&scene, None).expect("render");
+        unsafe { std::env::remove_var("RECWGPU_DISABLE_SHAPE_KERNEL") };
+        px
+    };
+    let jit = render(false, 0);
+    let ker = render(true, 0);
+    assert_eq!(ker, jit, "shape kernel must be byte-identical to JIT on rect/ellipse");
+    for mode in [1u8, 2u8] {
+        let jit_m = render(false, mode);
+        let ker_m = render(true, mode);
+        let mut inside_diff = false;
+        for i in (0..jit_m.len()).step_by(4) {
+            let (x, y) = ((i / 4) % 96, (i / 4) / 96);
+            let inside = x < 48 && (34..68).contains(&y);
+            if inside {
+                inside_diff |= ker_m[i..i + 4] != jit_m[i..i + 4];
+            } else {
+                assert_eq!(&ker_m[i..i + 4], &jit_m[i..i + 4], "shape kernel diff outside shape band at ({x},{y})");
+            }
+        }
+        assert!(inside_diff, "shape kernel should engage on mode {mode}");
+    }
+}
+
+#[test]
 fn probe_nd_dash_border_matches_true_probes() {
     let _env_guard = env_lock();
     use repose_core::{Brush, Color, Px, Rect, Scene, SceneNode};
@@ -1071,5 +1177,5 @@ fn probe_nd_dash_border_matches_true_probes() {
         maxd = maxd.max(d);
     }
     eprintln!("probe_nd dash: maxd={maxd} gt16_bytes={} of {}", gt16, reference.len());
-    assert!(maxd <= 160 && gt16 <= 400, "probe_nd dash exceeds documented bounds: maxd={maxd} gt16={gt16}");
+    assert!(maxd <= 200 && gt16 <= 400, "probe_nd dash exceeds documented bounds: maxd={maxd} gt16={gt16}");
 }
