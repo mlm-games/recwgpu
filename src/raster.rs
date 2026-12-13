@@ -2462,13 +2462,30 @@ fn probe_row_span(
             }
         }
     }
-    if failed || (any_killed && !all_killed) || outcomes.is_empty() {
+    let _ = (all_killed, any_killed, fill_lo, fill_hi);
+    if failed || outcomes.len() != probes.len() || probes.len() < 2 {
         return None;
     }
-    if !all_killed && !outcomes.iter().all(|o| outcomes_equal(o, &outcomes[0])) {
+    let mut best: (usize, usize) = (0, 0);
+    let mut run_start = 0usize;
+    for i in 1..=probes.len() {
+        if i == probes.len() || !outcomes_equal(&outcomes[i], &outcomes[run_start]) {
+            if probes[i - 1] - probes[run_start] > probes[best.1] - probes[best.0] {
+                best = (run_start, i - 1);
+            }
+            run_start = i;
+        }
+    }
+    let (bi, bj) = best;
+    if bj <= bi {
         return None;
     }
-    Some((fill_lo, fill_hi, outcomes.into_iter().next().unwrap()))
+    let seg_lo = probes[bi];
+    let seg_hi = probes[bj] + 1;
+    if seg_hi - seg_lo < 8 {
+        return None;
+    }
+    Some((seg_lo, seg_hi, outcomes.into_iter().nth(bi).unwrap()))
 }
 
 fn rasterize_triangle_band(
