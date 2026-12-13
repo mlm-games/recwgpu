@@ -935,6 +935,17 @@ fn sample_single_level(
             if off >= data.len() {
                 return [0.0; 4];
             }
+            if tex.format == wgpu::TextureFormat::R8Unorm {
+                static DIV255: std::sync::OnceLock<Box<[f32; 256]>> = std::sync::OnceLock::new();
+                let table = DIV255.get_or_init(|| {
+                    let mut t = Box::new([0.0f32; 256]);
+                    for (i, slot) in t.iter_mut().enumerate() {
+                        *slot = i as f32 / 255.0;
+                    }
+                    t
+                });
+                return [table[data[off] as usize], 0.0, 0.0, 1.0];
+            }
             let end = (off + tb).min(data.len());
             if end - off == tb {
                 decode_texel_linear(tex.format, &data[off..end])
