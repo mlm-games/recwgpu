@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: recwgpu
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: recwgpu
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: mlm-games/repose
+          path: repose
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: recwgpu
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+      - name: Install Rust components
+        run: rustup component add rustfmt clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check workspace
+        run: cargo check --all-targets --locked
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked
+      - name: Run tests
+        run: cargo test --release --locked --no-fail-fast
+      - name:informational bench (non-blocking)
+        continue-on-error: true
+        run: BENCH_QUADS=4000 BENCH_FRAMES=10 ./target/release/examples/bench
