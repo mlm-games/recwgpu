@@ -2378,6 +2378,14 @@ fn probe_row_span(
                         Some(o)
                     } else if last_origin == Some(px - 1) {
                         last_outcomes.get(1).cloned().flatten()
+                    } else if !ctx.frag.has_deriv {
+                        let bary = bary_at_pixel(verts, inv_area, px, py);
+                        let centre = interp_screen(verts, bary);
+                        let o = execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template);
+                        if let Some(oc) = &o {
+                            cache.push(((px, py), oc.clone()));
+                        }
+                        o
                     } else {
                         let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
                         for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
