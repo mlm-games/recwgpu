@@ -2342,7 +2342,7 @@ fn probe_row_span(
         match frag_setup(ctx) {
             Some(setup) => {
                 let mut last_origin: Option<i32> = None;
-                let mut last_outcomes: Vec<Option<FragOutcome>> = Vec::new();
+                let mut last_outcomes: [Option<FragOutcome>; 4] = [None, None, None, None];
                 let mut ok = true;
                 for &px in &probes {
                     let cached = cache.iter().find(|((cx, cy), _)| *cx == px && *cy == py).map(|(_, o)| o.clone());

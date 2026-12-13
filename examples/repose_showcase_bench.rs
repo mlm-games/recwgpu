@@ -156,15 +156,22 @@ fn main() {
     register_font();
     let threads: usize = std::env::var("SHOWCASE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let frames: usize = std::env::var("SHOWCASE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
-    let instance = recwgpu::new_instance(recwgpu::Config { threads });
+    let real = std::env::var("SHOWCASE_REAL").is_ok();
+    let instance = if real {
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
+    } else {
+        recwgpu::new_instance(recwgpu::Config { threads })
+    };
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::None,
         force_fallback_adapter: false,
         compatible_surface: None,
         apply_limit_buckets: false,
     }))
-    .expect("recwgpu adapter");
-    assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    .expect("adapter");
+    if !real {
+        assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("showcase-bench"),
         required_features: wgpu::Features::empty(),
@@ -200,5 +207,9 @@ fn main() {
     println!("scene: {W}x{H} showcase-like Repose scene, {frames} frames (threads={threads})");
     println!("repose showcase (recwgpu offscreen): avg {avg:.2} ms/frame, p95 {p95:.2} ms, min {:.2} ms, max {:.2} ms ({:.1} fps avg)", times[0], times[times.len() - 1], 1000.0 / avg);
     println!("last frame: {} distinct colors, {} bytes", distinct.len(), last.len());
+    if let Ok(path) = std::env::var("SHOWCASE_DUMP") {
+        std::fs::write(&path, &last).expect("dump frame");
+        println!("dumped frame to {path}");
+    }
     assert!(distinct.len() > 100, "scene appears blank: only {} distinct colors", distinct.len());
 }

@@ -826,9 +826,9 @@ pub(crate) fn execute_tile(
     pixels: &[Option<TilePixel>; 4],
     prim_index: u32,
     front_facing: bool,
-) -> Vec<Option<FragOutcome>> {
-    let mut outcomes: Vec<Option<FragOutcome>> = (0..4).map(|_| None).collect();
-    let mut caps: Vec<Option<std::rc::Rc<Vec<(CaptureKey, Val)>>>> = (0..4).map(|_| None).collect();
+) -> [Option<FragOutcome>; 4] {
+    let mut outcomes: [Option<FragOutcome>; 4] = [None, None, None, None];
+    let mut caps: [Option<std::rc::Rc<Vec<(CaptureKey, Val)>>>; 4] = [None, None, None, None];
     let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
     for idx in [3usize, 1, 2, 0] {
         let Some(pix) = pixels[idx].as_ref() else { continue };
