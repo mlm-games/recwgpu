@@ -341,7 +341,7 @@ pub(crate) fn build_packet_template(ctx: &DrawCtx, setup: &FragSetup, verts: &[S
     let mut words = vec![0u64; jit.total_in_slots()];
     let mut constant_end: Vec<usize> = Vec::with_capacity(ctx.frag.packet_ops.len());
     let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
-    build_jit_packet(ctx, setup, verts, [1.0, 0.0, 0.0], &verts[0], 0, 0, prim_index, front_facing, area.abs() < 1e-12, &mut words, None, Some(&mut constant_end));
+    build_jit_packet(ctx, setup, verts, [1.0, 0.0, 0.0], &verts[0], 0, 0, prim_index, front_facing, area.abs() < 1e-12, &mut words, None, Some(&mut constant_end), false);
     if constant_end.len() != ctx.frag.packet_ops.len() {
         return None;
     }
@@ -363,9 +363,10 @@ fn build_jit_packet(
     packet: &mut [u64],
     template: Option<&PacketTemplate>,
     record: Option<&mut Vec<usize>>,
+    capture_only: bool,
 ) {
     let _jit = ctx.frag.jit.as_ref().expect("jit present");
-    build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate, template, record);
+    build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate, template, record, capture_only);
     if template.is_none() {
         if let Some(jit) = &ctx.frag.jit {
             jit.write_uniform_snapshot(packet, ctx.frag.uniform_snapshot.0, &ctx.frag.uniform_snapshot.1);
@@ -389,6 +390,7 @@ fn build_jit_packet_with(
     degenerate: bool,
     template: Option<&PacketTemplate>,
     mut record: Option<&mut Vec<usize>>,
+    capture_only: bool,
 ) {
     let jit = ctx.frag.jit.as_ref().expect("jit present");
     let used = ctx.frag.builtin_used;
@@ -503,6 +505,10 @@ fn build_jit_packet_with(
         let mut record_end = usize::MAX;
         match *op {
             crate::raster::PacketOp::Varying { location, perspective, flat_interp, lanes } => {
+                if capture_only && !ctx.frag.capture_locations.is_empty() && !ctx.frag.capture_locations.contains(&location) {
+                    packet[pos..pos + lanes].fill(0);
+                    pos += lanes;
+                } else {
                 let idx = verts[0].clip.varyings.iter().position(|(l, _)| *l == location);
                 if let Some(va) = idx.map(|i| &verts[0].clip.varyings[i].1) {
                     let vb = varying_at(&verts[1], idx, location).unwrap_or_else(|| verts[1].clip.varying_get(location).unwrap_or(va));
@@ -518,6 +524,7 @@ fn build_jit_packet_with(
                 } else {
                     pos += lanes;
                     record_end = pos;
+                }
                 }
             }
             crate::raster::PacketOp::Builtin(kind) => {
@@ -639,7 +646,7 @@ fn execute_fragment(
                 Some(t) => inp.extend_from_slice(&t.words),
                 None => inp.resize(jit.total_in_slots(), 0),
             }
-            build_jit_packet(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, area_for_interp < 1e-12, inp, template, None);
+            build_jit_packet(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, area_for_interp < 1e-12, inp, template, None, matches!(mode, ExecMode::CaptureOnly));
             match mode {
                 ExecMode::Tile(values) => {
                     let empty: Vec<(CaptureKey, Val)> = Vec::new();
@@ -936,7 +943,7 @@ fn execute_tile_batch(
                 let n = t.words.len().min(packet.len());
                 packet[..n].copy_from_slice(&t.words[..n]);
             }
-            build_jit_packet(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, degenerate, packet, None, None);
+            build_jit_packet(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, degenerate, packet, None, None, false);
         }
     };
     let pass1_caps: Vec<std::rc::Rc<Vec<(CaptureKey, Val)>>> = if has_deriv {
@@ -1000,7 +1007,7 @@ fn execute_tile_batch(
                         ndc: [0.0, 0.0],
                         clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
                     };
-                    build_jit_packet(ctx, setup, verts, bary, &centre, nx.max(0) as u32, ny.max(0) as u32, prim_index, front_facing, degenerate, packet, None, None);
+                    build_jit_packet(ctx, setup, verts, bary, &centre, nx.max(0) as u32, ny.max(0) as u32, prim_index, front_facing, degenerate, packet, None, None, true);
                     scalar_jit.fills_deriv_packets(packet, None);
                 }
             });

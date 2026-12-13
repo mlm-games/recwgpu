@@ -790,6 +790,7 @@ pub(crate) struct FragPlan {
     pub(crate) uniform_snapshot: (usize, Vec<u64>),
     pub(crate) packet_ops: Vec<PacketOp>,
     pub(crate) builtin_used: u16,
+    pub(crate) capture_locations: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -1682,6 +1683,10 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         uniform_snapshot,
         packet_ops,
         builtin_used,
+        capture_locations: match &frag.capture_keys {
+            Some(keys) => capture_needed_locations(&fmodule, idx, keys),
+            None => Vec::new(),
+        },
     }
 }
 
@@ -1792,6 +1797,282 @@ fn operand_clean(module: &Module, key: CaptureKey) -> bool {
         stack.extend(children);
     }
     true
+}
+
+fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::collections::HashSet<CaptureKey>) -> Vec<u32> {
+    use naga::ir::Expression as E;
+    let Some(entry) = module.entry_points.get(entry_idx) else { return Vec::new() };
+    if entry.function.arguments.len() != 1 {
+        return Vec::new();
+    }
+    fn arena_of<'m>(module: &'m Module, fk: FuncKey) -> Option<&'m Arena<Expression>> {
+        match fk {
+            FuncKey::Entry(i) => module.entry_points.get(i).map(|e| &e.function.expressions),
+            FuncKey::Func(f) => module.functions.iter().find(|(h, _)| h.index() == f).map(|(_, fnc)| &fnc.expressions),
+            FuncKey::Global => Some(&module.global_expressions),
+        }
+    }
+    fn collect_members(module: &Module, ty: naga::Handle<naga::ir::Type>, path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, Option<u32>)>) {
+        if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+            for (i, m) in members.iter().enumerate() {
+                path.push(i);
+                match &m.binding {
+                    Some(Binding::Location { location, .. }) => out.push((path.clone(), Some(*location))),
+                    Some(_) => out.push((path.clone(), None)),
+                    None => collect_members(module, m.ty, path, out),
+                }
+                path.pop();
+            }
+        }
+    }
+    let mut members: Vec<(Vec<usize>, Option<u32>)> = Vec::new();
+    collect_members(module, entry.function.arguments[0].ty, &mut Vec::new(), &mut members);
+    if members.is_empty() {
+        return Vec::new();
+    }
+    let mut call_sites: std::collections::HashMap<usize, Vec<(FuncKey, Vec<naga::Handle<Expression>>)>> = std::collections::HashMap::new();
+    let mut stores: std::collections::HashMap<(FuncKey, usize), Vec<usize>> = std::collections::HashMap::new();
+    let mut local_inits: std::collections::HashMap<(FuncKey, usize), usize> = std::collections::HashMap::new();
+    let mut returns_map: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    fn root_local(arena: &Arena<Expression>, mut e: naga::Handle<Expression>) -> Option<usize> {
+        loop {
+            match &arena[e] {
+                Expression::LocalVariable(l) => return Some(l.index()),
+                Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => e = *base,
+                Expression::Load { pointer } => e = *pointer,
+                _ => return None,
+            }
+        }
+    }
+    fn walk_block(
+        block: &naga::ir::Block,
+        fk: FuncKey,
+        arena: &Arena<Expression>,
+        call_sites: &mut std::collections::HashMap<usize, Vec<(FuncKey, Vec<naga::Handle<Expression>>)>>,
+        stores: &mut std::collections::HashMap<(FuncKey, usize), Vec<usize>>,
+        returns_map: &mut std::collections::HashMap<usize, Vec<usize>>,
+    ) {
+        use naga::ir::Statement as St;
+        for stmt in block.iter() {
+            match stmt {
+                St::Call { function, arguments, .. } => {
+                    call_sites.entry(function.index()).or_default().push((fk, arguments.clone()));
+                }
+                St::Store { pointer, value } => {
+                    if let Some(l) = root_local(arena, *pointer) {
+                        stores.entry((fk, l)).or_default().push(value.index());
+                    }
+                }
+                St::Return { value: Some(v) } => {
+                    if let FuncKey::Func(f) = fk {
+                        returns_map.entry(f).or_default().push(v.index());
+                    }
+                }
+                St::Block(b) => walk_block(b, fk, arena, call_sites, stores, returns_map),
+                St::If { accept, reject, .. } => {
+                    walk_block(accept, fk, arena, call_sites, stores, returns_map);
+                    walk_block(reject, fk, arena, call_sites, stores, returns_map);
+                }
+                St::Loop { body, continuing, .. } => {
+                    walk_block(body, fk, arena, call_sites, stores, returns_map);
+                    walk_block(continuing, fk, arena, call_sites, stores, returns_map);
+                }
+                St::Switch { cases, .. } => {
+                    for case in cases.iter() {
+                        walk_block(&case.body, fk, arena, call_sites, stores, returns_map);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (i, ep) in module.entry_points.iter().enumerate() {
+        walk_block(&ep.function.body, FuncKey::Entry(i), &ep.function.expressions, &mut call_sites, &mut stores, &mut returns_map);
+        for (h, local) in ep.function.local_variables.iter() {
+            if let Some(init) = local.init {
+                local_inits.insert((FuncKey::Entry(i), h.index()), init.index());
+            }
+        }
+    }
+    for (h, f) in module.functions.iter() {
+        walk_block(&f.body, FuncKey::Func(h.index()), &f.expressions, &mut call_sites, &mut stores, &mut returns_map);
+        for (lh, local) in f.local_variables.iter() {
+            if let Some(init) = local.init {
+                local_inits.insert((FuncKey::Func(h.index()), lh.index()), init.index());
+            }
+        }
+    }
+    let mut needed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut visited: std::collections::HashSet<(FuncKey, usize, Vec<usize>)> = std::collections::HashSet::new();
+    let mut stack: Vec<(FuncKey, usize, Vec<usize>)> = Vec::new();
+    for (kind, fidx, eidx) in keys.iter() {
+        let fk = match kind {
+            0 => {
+                if *fidx != entry_idx {
+                    continue;
+                }
+                FuncKey::Entry(*fidx)
+            }
+            1 => FuncKey::Func(*fidx),
+            _ => return Vec::new(),
+        };
+        stack.push((fk, *eidx, Vec::new()));
+    }
+    if stack.is_empty() {
+        return Vec::new();
+    }
+    while let Some((fk, eidx, suffix)) = stack.pop() {
+        if !visited.insert((fk, eidx, suffix.clone())) {
+            continue;
+        }
+        let Some(arena) = arena_of(module, fk) else { return Vec::new() };
+        let Some(expr) = arena.iter().find(|(h, _)| h.index() == eidx).map(|(_, e)| e) else { return Vec::new() };
+        match expr {
+            E::FunctionArgument(k) => match fk {
+                FuncKey::Entry(ei) => {
+                    if ei != entry_idx {
+                        continue;
+                    }
+                    if *k != 0 {
+                        return Vec::new();
+                    }
+                    let mut path = suffix.clone();
+                    path.reverse();
+                    let mut found = false;
+                    for (mp, mloc) in &members {
+                        if mp.starts_with(&path) || path.starts_with(mp) {
+                            found = true;
+                            if let Some(loc) = mloc {
+                                needed.insert(*loc);
+                            }
+                        }
+                    }
+                    if !found {
+                        return Vec::new();
+                    }
+                }
+                FuncKey::Func(f) => {
+                    let Some(sites) = call_sites.get(&f) else { return Vec::new() };
+                    for (cfk, args) in sites {
+                        let Some(a) = args.get(*k as usize) else { return Vec::new() };
+                        stack.push((*cfk, a.index(), suffix.clone()));
+                    }
+                }
+                FuncKey::Global => return Vec::new(),
+            },
+            E::AccessIndex { base, index } => {
+                let mut s2 = suffix.clone();
+                s2.push(*index as usize);
+                stack.push((fk, base.index(), s2));
+            }
+            E::Access { base, index } => match &arena[*index] {
+                E::Literal(lit) => {
+                    let i = match lit {
+                        naga::ir::Literal::I32(v) => *v as i64,
+                        naga::ir::Literal::AbstractInt(v) => *v,
+                        naga::ir::Literal::U32(v) => *v as i64,
+                        naga::ir::Literal::U16(v) => *v as i64,
+                        naga::ir::Literal::I16(v) => *v as i64,
+                        _ => return Vec::new(),
+                    } as usize;
+                    let mut s2 = suffix.clone();
+                    s2.push(i);
+                    stack.push((fk, base.index(), s2));
+                }
+                _ => {
+                    stack.push((fk, base.index(), Vec::new()));
+                    stack.push((fk, index.index(), Vec::new()));
+                }
+            },
+            E::Load { pointer } => stack.push((fk, pointer.index(), suffix)),
+            E::LocalVariable(l) => {
+                let mut any = false;
+                if let Some(vals) = stores.get(&(fk, l.index())) {
+                    any = true;
+                    for v in vals {
+                        stack.push((fk, *v, suffix.clone()));
+                    }
+                }
+                if let Some(init) = local_inits.get(&(fk, l.index())) {
+                    any = true;
+                    stack.push((fk, *init, suffix.clone()));
+                }
+                if !any {
+                    return Vec::new();
+                }
+            }
+            E::CallResult(f) => {
+                let Some(rets) = returns_map.get(&f.index()) else { return Vec::new() };
+                for r in rets {
+                    stack.push((FuncKey::Func(f.index()), *r, suffix.clone()));
+                }
+            }
+            E::GlobalVariable(g) => {
+                if !matches!(module.global_variables[*g].space, naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle) {
+                    return Vec::new();
+                }
+            }
+            E::Derivative { expr: inner, .. } => {
+                if !suffix.is_empty() {
+                    return Vec::new();
+                }
+                stack.push((fk, inner.index(), Vec::new()));
+            }
+            E::Compose { components, .. } if !suffix.is_empty() => {
+                let Some(c) = components.get(suffix[0]) else { return Vec::new() };
+                stack.push((fk, c.index(), suffix[1..].to_vec()));
+            }
+            E::Swizzle { vector, pattern, .. } if !suffix.is_empty() => {
+                let Some(p) = pattern.get(suffix[0]) else { return Vec::new() };
+                let mut s2 = vec![*p as usize];
+                s2.extend_from_slice(&suffix[1..]);
+                stack.push((fk, vector.index(), s2));
+            }
+            _ => {
+                if suffix.is_empty() {
+                    let (children, dirty) = expr_children(expr, matches!(fk, FuncKey::Entry(_)));
+                    if dirty && children.is_empty() {
+                        return Vec::new();
+                    }
+                    for c in children {
+                        stack.push((fk, c, Vec::new()));
+                    }
+                } else {
+                    match expr {
+                        E::Binary { left, right, .. } => {
+                            stack.push((fk, left.index(), suffix.clone()));
+                            stack.push((fk, right.index(), suffix));
+                        }
+                        E::Unary { expr: inner, .. } => stack.push((fk, inner.index(), suffix)),
+                        E::Select { condition, accept, reject } => {
+                            stack.push((fk, condition.index(), Vec::new()));
+                            stack.push((fk, accept.index(), suffix.clone()));
+                            stack.push((fk, reject.index(), suffix));
+                        }
+                        E::As { expr: inner, .. } => stack.push((fk, inner.index(), suffix)),
+                        E::Math { arg, arg1, arg2, arg3, .. } => {
+                            stack.push((fk, arg.index(), Vec::new()));
+                            if let Some(a) = arg1 { stack.push((fk, a.index(), Vec::new())); }
+                            if let Some(a) = arg2 { stack.push((fk, a.index(), Vec::new())); }
+                            if let Some(a) = arg3 { stack.push((fk, a.index(), Vec::new())); }
+                        }
+                        _ => {
+                            let (children, dirty) = expr_children(expr, matches!(fk, FuncKey::Entry(_)));
+                            if dirty && children.is_empty() {
+                                return Vec::new();
+                            }
+                            for c in children {
+                                stack.push((fk, c, Vec::new()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<u32> = needed.into_iter().collect();
+    out.sort_unstable();
+    out
 }
 
 fn pointer_root_global(expr: &Expression, arena: &Arena<Expression>) -> Option<Handle<naga::ir::GlobalVariable>> {
