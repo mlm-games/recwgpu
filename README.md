@@ -38,6 +38,13 @@ for shaders or triangles it cannot certify, per-pixel JIT tile
 execution remains the cost floor. `examples/bench.rs` reproduces the
 numbers.
 
+The Repose showcase scene (134 nodes, 1280x800, offscreen through
+recwgpu) measures ~450-520 ms/frame auto-threaded vs ~8 ms on GPU;
+97.9% of output bytes match a real-GPU render exactly, with most of
+the remainder at 2px border edges. `examples/repose_showcase_bench.rs`
+reproduces it (`SHOWCASE_REAL=1` renders through the real backend for
+comparison).
+
 Limitations:
 
 - MSAA sample counts > 1 are rejected (format features de-advertise
