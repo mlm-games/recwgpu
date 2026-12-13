@@ -1268,14 +1268,14 @@ pub(crate) fn shade_kernel_row(
         return;
     }
     let len = (x1 - x0) as usize;
-    let mut outcomes: Vec<Option<FragOutcome>> = Vec::with_capacity(len);
+    let mut outcomes: Vec<Option<(bool, bool, [f32; 4])>> = Vec::with_capacity(len);
     for px in x0..x1 {
         let bary = crate::raster::bary_at_pixel(verts, inv_area, px as i32, py as i32);
         if bary.iter().any(|l| *l < 0.0) {
             outcomes.push(None);
             continue;
         }
-        outcomes.push(Some(shape_outcome(params, verts, bary, px, py)));
+        outcomes.push(Some(shape_compute(params, verts, bary, px, py)));
     }
     let mut mask = vec![false; len];
     let ds = ctx.pipeline.depth_stencil.as_ref();
@@ -1295,7 +1295,7 @@ pub(crate) fn shade_kernel_row(
         with_texel_segment(dt, x0, x1, py, |seg| {
             for (idx, outcome) in outcomes.iter().enumerate() {
                 let Some(o) = outcome else { continue };
-                if o.killed || o.failed {
+                if o.0 || o.1 {
                     continue;
                 }
                 let base = idx * stride + soff;
@@ -1320,7 +1320,7 @@ pub(crate) fn shade_kernel_row(
     } else {
         for (idx, outcome) in outcomes.iter().enumerate() {
             if let Some(o) = outcome {
-                if !o.killed && !o.failed {
+                if !o.0 && !o.1 {
                     mask[idx] = true;
                 }
             }
@@ -1350,7 +1350,10 @@ pub(crate) fn shade_kernel_row(
                     continue;
                 }
                 let Some(o) = &outcomes[idx] else { continue };
-                let Some(color) = o.colors.iter().find(|(l, _)| *l == i as u32).map(|c| c.1) else { continue };
+                if i != 0 {
+                    continue;
+                }
+                let color = o.2;
                 if mode == 0 {
                     if bgra {
                         chunk[0] = enc_lin(color[2]);
@@ -2024,25 +2027,18 @@ fn bary_at_area(verts: &[ScreenVert; 3], area: f32, cx: f32, cy: f32) -> [f32; 3
     [l0, l1, 1.0 - l0 - l1]
 }
 
-pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u32, py: u32) -> FragOutcome {
+fn shape_compute(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u32, py: u32) -> (bool, bool, [f32; 4]) {
     if p.kind == SHAPE_CLIP {
         let pos = shape_pos_at(p, bary);
         let p_px = [(pos[0] - p.xywh[0]) * p.ndc_to_px[0], (pos[1] - p.xywh[1]) * p.ndc_to_px[1]];
         let half = p.half_px;
         let d = shape_sdf_round_box(p_px, half, &p.radii);
         let killed = d > 0.0;
-        return FragOutcome {
-            killed,
-            failed: false,
-            colors: vec![(0, if killed { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] })],
-            second: Vec::new(),
-            frag_depth: None,
-            captures: Vec::new(),
-        };
+        return (killed, false, if killed { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
     }
     if p.kind == SHAPE_DISPLAY || p.kind == SHAPE_DISPLAY_PASS {
         let (Some(view), Some(sampler)) = (&p.glyph_view, &p.glyph_sampler) else {
-            return FragOutcome { killed: false, failed: true, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() };
+            return (false, true, [0.0; 4]);
         };
         let uv = shape_pos_at(p, bary);
         let bx = bary_at_area(verts, p.bary_area, px as f32 + 1.5, py as f32 + 0.5);
@@ -2081,30 +2077,15 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
                 lin[3],
             ]
         };
-        return FragOutcome {
-            killed: false,
-            failed: false,
-            colors: vec![(0, color)],
-            second: Vec::new(),
-            frag_depth: None,
-            captures: Vec::new(),
-        };
+        return (false, false, color);
     }
     if p.kind == SHAPE_TEXT || p.kind == SHAPE_TEXT_COLOR {
-        let killed_outcome = FragOutcome {
-            killed: true,
-            failed: false,
-            colors: vec![(0, [0.0; 4])],
-            second: Vec::new(),
-            frag_depth: None,
-            captures: Vec::new(),
-        };
         let pos = shape_pos_at(p, bary);
         let half = [0.5 * p.xywh[2], 0.5 * p.xywh[3]];
         let rel = [(pos[0] - p.xywh[0]) / half[0], (pos[1] - p.xywh[1]) / half[1]];
         let det = p.fwd[0] * p.fwd[3] - p.fwd[1] * p.fwd[2];
         if det.abs() < 1e-6 {
-            return killed_outcome;
+            return (true, false, [0.0; 4]);
         }
         let un = [
             (p.fwd[3] * rel[0] - p.fwd[1] * rel[1]) / det,
@@ -2112,10 +2093,10 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
         ];
         let norm = [(un[0] + 1.0) * 0.5, (un[1] + 1.0) * 0.5];
         if norm[0] < 0.0 || norm[1] < 0.0 || norm[0] > 1.0 || norm[1] > 1.0 {
-            return killed_outcome;
+            return (true, false, [0.0; 4]);
         }
         let (Some(view), Some(sampler)) = (&p.glyph_view, &p.glyph_sampler) else {
-            return killed_outcome;
+            return (true, false, [0.0; 4]);
         };
         let uv = [
             smix(p.uv_rect[0], p.uv_rect[2], norm[0]),
@@ -2132,14 +2113,7 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
             let a = cov * p.color0[3];
             [p.color0[0] * a, p.color0[1] * a, p.color0[2] * a, a]
         };
-        return FragOutcome {
-            killed: false,
-            failed: false,
-            colors: vec![(0, color)],
-            second: Vec::new(),
-            frag_depth: None,
-            captures: Vec::new(),
-        };
+        return (false, false, color);
     }
     let pos = shape_pos_at(p, bary);
     let bx = bary_at_area(verts, p.bary_area, px as f32 + 1.5, py as f32 + 0.5);
@@ -2152,9 +2126,14 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
         SHAPE_ELLIPSE => shape_ellipse_at(p, pos, posx, posy),
         _ => shape_rect_at(p, pos, posx, posy),
     };
+    (false, false, color)
+}
+
+pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u32, py: u32) -> FragOutcome {
+    let (killed, failed, color) = shape_compute(p, verts, bary, px, py);
     FragOutcome {
-        killed: false,
-        failed: false,
+        killed,
+        failed,
         colors: vec![(0, color)],
         second: Vec::new(),
         frag_depth: None,
