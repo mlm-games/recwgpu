@@ -30,6 +30,13 @@ pub enum Lane {
 }
 
 impl Lane {
+    pub fn batch_type(self) -> Option<Type> {
+        Some(match self {
+            Lane::F32 => types::F32.by(4)?,
+            Lane::S32 | Lane::U32 | Lane::Bool => types::I32.by(4)?,
+            _ => return None,
+        })
+    }
     pub fn crtype(self) -> Type {
         match self {
             Lane::F32 => types::F32,
@@ -523,6 +530,9 @@ pub struct CompiledEntry {
     result_lanes: usize,
     capture_lanes: Vec<usize>,
     capture_func_ptr: usize,
+    batch_func_ptr: usize,
+    batch_in_slots: usize,
+    batch_out_slots: usize,
 }
 
 type JitFn = unsafe extern "C" fn(*const u64, *mut u64) -> i32;
@@ -620,6 +630,9 @@ impl CompiledEntry {
     }
 
     pub fn run_jit(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
+        if self.func_ptr == 0 {
+            return false;
+        }
         let f: JitFn = unsafe { std::mem::transmute(self.func_ptr) };
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
     }
@@ -628,6 +641,60 @@ impl CompiledEntry {
         let ptr = if self.capture_func_ptr != 0 { self.capture_func_ptr } else { self.func_ptr };
         let f: JitFn = unsafe { std::mem::transmute(ptr) };
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
+    }
+
+    pub fn batch_in_slots(&self) -> usize {
+        self.batch_in_slots
+    }
+
+    pub fn batch_out_slots(&self) -> usize {
+        self.batch_out_slots
+    }
+
+    pub fn run_batch4(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
+        if self.batch_func_ptr == 0 {
+            return false;
+        }
+        let f: JitFn = unsafe { std::mem::transmute(self.batch_func_ptr) };
+        (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
+    }
+
+    pub fn outcome_from_packet_batch(&self, out_packet: &[u64]) -> [JitOutcome; 4] {
+        fn batch_word(out: &[u64], scalar_slot: usize, px: usize) -> u64 {
+            let w = out.get(scalar_slot * 2 + px / 2).copied().unwrap_or(0);
+            (w >> ((px % 2) * 32)) & 0xffff_ffff
+        }
+        let mut outcomes: Vec<JitOutcome> = (0..4)
+            .map(|_| JitOutcome { colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() })
+            .collect();
+        for slot in &self.outputs {
+            match slot {
+                OutputSlot::Color { location, second: is_second, offset, lanes } => {
+                    for px in 0..4 {
+                        let mut c = [0.0f32, 0.0, 0.0, 1.0];
+                        for (i, lane) in lanes.iter().enumerate() {
+                            if i < 4 {
+                                c[i] = slot_as_f32(batch_word(out_packet, offset + i, px), *lane);
+                            }
+                        }
+                        if *is_second {
+                            outcomes[px].second.push((*location, c));
+                        } else {
+                            outcomes[px].colors.push((*location, c));
+                        }
+                    }
+                }
+                OutputSlot::FragDepth { offset, lane } => {
+                    for px in 0..4 {
+                        outcomes[px].frag_depth = Some(slot_as_f32(batch_word(out_packet, *offset, px), *lane));
+                    }
+                }
+            }
+        }
+        match outcomes.try_into() {
+            Ok(arr) => arr,
+            Err(_) => unreachable!(),
+        }
     }
 
     pub fn snapshot_uniforms(&self, module: &NagaModule, bindings: &crate::interp::Bindings) -> (usize, Vec<u64>) {
@@ -1009,6 +1076,36 @@ fn from_f64(b: &mut FunctionBuilder, v: Value, to: Lane) -> Value {
     }
 }
 
+fn convert_lane_b(b: &mut FunctionBuilder, v: Value, from: Lane, to: Lane) -> Option<Value> {
+    if from == to {
+        return Some(v);
+    }
+    let f32x4 = types::F32.by(4).unwrap();
+    let i32x4 = types::I32.by(4).unwrap();
+    Some(match (from, to) {
+        (Lane::F32, Lane::S32) => b.ins().fcvt_to_sint_sat(i32x4, v),
+        (Lane::F32, Lane::U32) => b.ins().fcvt_to_uint_sat(i32x4, v),
+        (Lane::S32, Lane::F32) => b.ins().fcvt_from_sint(f32x4, v),
+        (Lane::U32, Lane::F32) => b.ins().fcvt_from_uint(f32x4, v),
+        (Lane::S32, Lane::U32) | (Lane::U32, Lane::S32) => v,
+        _ => return None,
+    })
+}
+
+fn literal_usize(lit: &naga::ir::Literal) -> Option<usize> {
+    use naga::ir::Literal;
+    Some(match lit {
+        Literal::F32(f) => *f as usize,
+        Literal::AbstractFloat(f) => *f as usize,
+        Literal::I32(i) => *i as usize,
+        Literal::U32(u) => *u as usize,
+        Literal::I64(i) => *i as usize,
+        Literal::U64(u) => *u as usize,
+        Literal::AbstractInt(i) => *i as usize,
+        _ => return None,
+    })
+}
+
 fn convert_lane(b: &mut FunctionBuilder, v: Value, from: Lane, to: Lane) -> Value {
     if from == to {
         return v;
@@ -1111,6 +1208,7 @@ struct FnTranslator<'a, 'm> {
     uniform_base_bytes: i64,
     handle_base_bytes: i64,
     early_exit: bool,
+    batch: bool,
 }
 
 impl<'a, 'm> FnTranslator<'a, 'm> {
@@ -1435,8 +1533,68 @@ fn result_shape(a: &JType, b: &JType) -> JType {
 
 
 impl<'a, 'm> FnTranslator<'a, 'm> {
+    fn lz(&mut self, lane: Lane) -> Value {
+        let z = lane_zero(&mut self.builder, lane);
+        if self.batch {
+            let vt = lane.batch_type().expect("batch lane");
+            self.builder.ins().splat(vt, z)
+        } else {
+            z
+        }
+    }
+
+    fn ld(&mut self, addr: Value, off: u32, lane: Lane) -> Value {
+        if self.batch {
+            let vt = lane.batch_type().expect("batch lane");
+            self.builder.ins().load(vt, MemFlags::new(), addr, (off * 2) as i32)
+        } else {
+            load_lane(&mut self.builder, addr, off, lane)
+        }
+    }
+
+    fn st(&mut self, addr: Value, off: u32, lane: Lane, val: Value) {
+        if self.batch {
+            self.builder.ins().store(MemFlags::new(), val, addr, (off * 2) as i32);
+        } else {
+            store_lane(&mut self.builder, addr, off, lane, val);
+        }
+    }
+
+    fn zero_vec_of(&mut self, ty: Type) -> Value {
+        let scalar_zero = if ty.is_float() {
+            if ty.lane_bits() == 64 {
+                self.builder.ins().f64const(0.0)
+            } else {
+                self.builder.ins().f32const(0.0)
+            }
+        } else if ty.lane_bits() == 64 {
+            self.builder.ins().iconst(types::I64, 0)
+        } else {
+            self.builder.ins().iconst(types::I32, 0)
+        };
+        self.builder.ins().splat(ty, scalar_zero)
+    }
+
+    fn extract_jval(&mut self, v: &JVal, px: u8) -> JVal {
+        let lanes = v.lanes.iter().map(|x| self.builder.ins().extractlane(*x, px)).collect();
+        JVal { ty: v.ty.clone(), lanes }
+    }
+
+    fn insert_jval(&mut self, ty: &JType, parts: &[JVal]) -> JVal {
+        let mut lanes = Vec::with_capacity(ty.lane_kinds().len());
+        for (i, lane) in ty.lane_kinds().iter().enumerate() {
+            let mut acc = self.lz(*lane);
+            for (px, part) in parts.iter().enumerate() {
+                let scalar = part.lanes[i];
+                acc = self.builder.ins().insertlane(acc, scalar, px as u8);
+            }
+            lanes.push(acc);
+        }
+        JVal { ty: ty.clone(), lanes }
+    }
+
     fn zero_lanes(&mut self, ty: &JType) -> Vec<Value> {
-        ty.lane_kinds().iter().map(|l| lane_zero(&mut self.builder, *l)).collect()
+        ty.lane_kinds().iter().map(|l| self.lz(*l)).collect()
     }
 
     fn record_capture(&mut self, spec_idx: usize, v: &JVal) {
@@ -1484,18 +1642,14 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 
     fn load_from(&mut self, addr: Value, ty: &JType) -> JVal {
-        let lanes = ty
-            .lane_kinds()
-            .iter()
-            .enumerate()
-            .map(|(i, l)| load_lane(&mut self.builder, addr, (i * 8) as u32, *l))
-            .collect();
+        let lanes = ty.lane_kinds().iter().enumerate().map(|(i, l)| self.ld(addr, (i * 8) as u32, *l)).collect();
         JVal { ty: ty.clone(), lanes }
     }
 
     fn store_to(&mut self, addr: Value, v: &JVal) {
         for (i, (lane, val)) in v.ty.lane_kinds().iter().zip(v.lanes.iter()).enumerate() {
-            store_lane(&mut self.builder, addr, (i * 8) as u32, *lane, *val);
+            let val = *val;
+            self.st(addr, (i * 8) as u32, *lane, val);
         }
     }
 
@@ -1606,7 +1760,395 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         out
     }
 
+
+    fn binary_scalarized(&mut self, op: naga::ir::BinaryOperator, a: &JVal, b: &JVal) -> Option<JVal> {
+        let mut parts = Vec::with_capacity(4);
+        for px in 0..4u8 {
+            let ap = self.extract_jval(a, px);
+            let bp = self.extract_jval(b, px);
+            parts.push(self.eval_binary(op, ap, bp)?);
+        }
+        let ty = parts[0].ty.clone();
+        Some(self.insert_jval(&ty, &parts))
+    }
+
+    fn eval_binary_batch(&mut self, op: naga::ir::BinaryOperator, a: JVal, b: JVal) -> Option<JVal> {
+        use naga::ir::BinaryOperator::*;
+        let a_lane = a.ty.scalar_lane()?;
+        let b_lane = b.ty.scalar_lane()?;
+        let result_ty = result_shape(&a.ty, &b.ty);
+        let lane = result_ty.scalar_lane()?;
+        let vectorizable = matches!(op, Add | Subtract | Multiply)
+            || (op == Divide && (a_lane == Lane::F32 || b_lane == Lane::F32))
+            || (matches!(op, And | InclusiveOr | ExclusiveOr) && !a_lane.is_float() && !b_lane.is_float());
+        if !vectorizable {
+            return self.binary_scalarized(op, &a, &b);
+        }
+        let n = a.lanes.len().max(b.lanes.len());
+        let mut lanes = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = if a.lanes.len() == 1 { a.lanes[0] } else { a.lanes[i] };
+            let y_raw = if b.lanes.len() == 1 { b.lanes[0] } else { b.lanes[i] };
+            let x = convert_lane_b(&mut self.builder, x, a_lane, lane)?;
+            let y = convert_lane_b(&mut self.builder, y_raw, b_lane, lane)?;
+            let v = match op {
+                Add => {
+                    if lane.is_float() {
+                        self.builder.ins().fadd(x, y)
+                    } else {
+                        self.builder.ins().iadd(x, y)
+                    }
+                }
+                Subtract => {
+                    if lane.is_float() {
+                        self.builder.ins().fsub(x, y)
+                    } else {
+                        self.builder.ins().isub(x, y)
+                    }
+                }
+                Multiply => {
+                    if lane.is_float() {
+                        self.builder.ins().fmul(x, y)
+                    } else {
+                        self.builder.ins().imul(x, y)
+                    }
+                }
+                Divide => self.builder.ins().fdiv(x, y),
+                And => self.builder.ins().band(x, y),
+                InclusiveOr => self.builder.ins().bor(x, y),
+                ExclusiveOr => self.builder.ins().bxor(x, y),
+                _ => return self.binary_scalarized(op, &a, &b),
+            };
+            lanes.push(v);
+        }
+        Some(JVal { ty: result_ty, lanes })
+    }
+
+    fn eval_inner_batch(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<JVal> {
+        use naga::ir::{BinaryOperator, Literal, RelationalFunction, UnaryOperator};
+        let expr = &arena[h];
+        match expr {
+            Expression::Literal(lit) => {
+                let (value, lane): (Value, Lane) = match lit {
+                    Literal::F32(f) => (self.builder.ins().f32const(*f), Lane::F32),
+                    Literal::F16(bits) => (self.builder.ins().f32const(half_to_f32(bits.to_bits())), Lane::F32),
+                    Literal::AbstractFloat(f) => (self.builder.ins().f32const(*f as f32), Lane::F32),
+                    Literal::I32(i) => (self.builder.ins().iconst(types::I32, *i as i64), Lane::S32),
+                    Literal::AbstractInt(i) => (self.builder.ins().iconst(types::I32, *i), Lane::S32),
+                    Literal::U32(u) => (self.builder.ins().iconst(types::I32, *u as i64), Lane::U32),
+                    Literal::Bool(b) => (self.builder.ins().iconst(types::I32, *b as i64), Lane::Bool),
+                    _ => return None,
+                };
+                let vt = lane.batch_type()?;
+                let v = self.builder.ins().splat(vt, value);
+                Some(JVal { ty: JType::Scalar(lane), lanes: vec![v] })
+            }
+            Expression::Constant(c) => {
+                let init = self.module.constants[*c].init;
+                self.eval(&self.module.global_expressions, init)
+            }
+            Expression::ZeroValue(ty) => {
+                let jt = jtype_of(self.module, *ty)?;
+                let lanes = self.zero_lanes(&jt);
+                Some(JVal { ty: jt, lanes })
+            }
+            Expression::Compose { components, .. } => {
+                let ty = self.ty_of(arena, h)?;
+                let mut lanes = Vec::new();
+                for c in components {
+                    lanes.extend(self.eval(arena, *c)?.lanes);
+                }
+                Some(JVal { ty, lanes })
+            }
+            Expression::Access { base, index } => {
+                let idx = match &arena[*index] {
+                    Expression::Literal(lit) => literal_usize(lit)?,
+                    _ => return None,
+                };
+                let bv = self.eval(arena, *base)?;
+                if matches!(bv.ty, JType::Pointer(_)) {
+                    return None;
+                }
+                let bt = self.ty_of(arena, *base)?;
+                if matches!(bt, JType::Struct(_)) {
+                    return None;
+                }
+                let elem = crate::jit::elem_type(&bt)?;
+                let offset = idx * elem.lane_count();
+                let end = offset + elem.lane_count();
+                if end > bv.lanes.len() {
+                    return None;
+                }
+                Some(JVal { ty: elem, lanes: bv.lanes[offset..end].to_vec() })
+            }
+            Expression::AccessIndex { base, index } => {
+                let bv = self.eval(arena, *base)?;
+                if matches!(bv.ty, JType::Pointer(_)) {
+                    return None;
+                }
+                let bt = self.ty_of(arena, *base)?;
+                let (n, offset) = match &bt {
+                    JType::Struct(members) => {
+                        let mut off = 0usize;
+                        let mut n = 0usize;
+                        for (mi, m) in members.iter().enumerate() {
+                            if mi == *index as usize {
+                                n = m.lane_count();
+                                break;
+                            }
+                            off += m.lane_count();
+                        }
+                        if *index as usize >= members.len() {
+                            return None;
+                        }
+                        (n, off)
+                    }
+                    _ => {
+                        let elem = crate::jit::elem_type(&bt)?;
+                        let n = elem.lane_count();
+                        (n, *index as usize * n)
+                    }
+                };
+                let end = offset + n;
+                if end > bv.lanes.len() {
+                    return None;
+                }
+                let ty = match &bt {
+                    JType::Struct(members) => members.get(*index as usize)?.clone(),
+                    _ => crate::jit::elem_type(&bt)?,
+                };
+                Some(JVal { ty, lanes: bv.lanes[offset..end].to_vec() })
+            }
+            Expression::Splat { size, value } => {
+                let v = self.eval(arena, *value)?;
+                let n = match size {
+                    naga::ir::VectorSize::Bi => 2,
+                    naga::ir::VectorSize::Tri => 3,
+                    naga::ir::VectorSize::Quad => 4,
+                };
+                Some(JVal { ty: self.ty_of(arena, h)?, lanes: vec![v.lanes[0]; n as usize] })
+            }
+            Expression::Swizzle { size, vector, pattern } => {
+                let v = self.eval(arena, *vector)?;
+                let n = match size {
+                    naga::ir::VectorSize::Bi => 2,
+                    naga::ir::VectorSize::Tri => 3,
+                    naga::ir::VectorSize::Quad => 4,
+                };
+                let mut lanes = Vec::with_capacity(n as usize);
+                for i in 0..n as usize {
+                    lanes.push(*v.lanes.get(pattern[i] as usize)?);
+                }
+                Some(JVal { ty: self.ty_of(arena, h)?, lanes })
+            }
+            Expression::FunctionArgument(i) => self.arg_vals.get(*i as usize).cloned(),
+            Expression::Unary { op, expr } => {
+                let v = self.eval(arena, *expr)?;
+                let lane = v.ty.scalar_lane()?;
+                match op {
+                    UnaryOperator::Negate => {
+                        let lanes = v
+                            .lanes
+                            .iter()
+                            .map(|x| {
+                                if lane.is_float() {
+                                    self.builder.ins().fneg(*x)
+                                } else if lane == Lane::Bool {
+                                    *x
+                                } else {
+                                    let z = self.lz(lane);
+                                    self.builder.ins().isub(z, *x)
+                                }
+                            })
+                            .collect();
+                        Some(JVal { ty: v.ty.clone(), lanes })
+                    }
+                    UnaryOperator::BitwiseNot => {
+                        let lanes = v.lanes.iter().map(|x| self.builder.ins().bnot(*x)).collect();
+                        Some(JVal { ty: v.ty.clone(), lanes })
+                    }
+                    UnaryOperator::LogicalNot => {
+                        let mut parts = Vec::with_capacity(4);
+                        for px in 0..4u8 {
+                            let vp = self.extract_jval(&v, px);
+                            let x = vp.lanes[0];
+                            let z = lane_zero(&mut self.builder, lane);
+                            let c = self.builder.ins().icmp(IntCC::Equal, x, z);
+                            let r = self.builder.ins().uextend(types::I32, c);
+                            parts.push(JVal { ty: v.ty.clone(), lanes: vec![r] });
+                        }
+                        let ty = v.ty.clone();
+                        Some(self.insert_jval(&ty, &parts))
+                    }
+                }
+            }
+            Expression::Binary { op, left, right } => {
+                let _ = BinaryOperator::Add;
+                let a = self.eval(arena, *left)?;
+                let b = self.eval(arena, *right)?;
+                self.eval_binary_batch(*op, a, b)
+            }
+            Expression::Select { condition, accept, reject } => {
+                let cond = self.eval(arena, *condition)?;
+                let a = self.eval(arena, *accept)?;
+                let r = self.eval(arena, *reject)?;
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let cp = self.extract_jval(&cond, px);
+                    let ap = self.extract_jval(&a, px);
+                    let rp = self.extract_jval(&r, px);
+                    let mut lanes = Vec::with_capacity(ap.lanes.len());
+                    for i in 0..ap.lanes.len() {
+                        let c = if cp.lanes.len() == 1 { cp.lanes[0] } else { cp.lanes[i] };
+                        let ci8 = bool_i8(&mut self.builder, c);
+                        lanes.push(self.builder.ins().select(ci8, ap.lanes[i], rp.lanes[i]));
+                    }
+                    parts.push(JVal { ty: a.ty.clone(), lanes });
+                }
+                let ty = a.ty.clone();
+                Some(self.insert_jval(&ty, &parts))
+            }
+            Expression::Relational { fun, argument } => {
+                let v = self.eval(arena, *argument)?;
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let vp = self.extract_jval(&v, px);
+                    let out = match fun {
+                        RelationalFunction::All | RelationalFunction::Any => {
+                            let mut acc = bool_i8(&mut self.builder, vp.lanes[0]);
+                            for l in &vp.lanes[1..] {
+                                let c = bool_i8(&mut self.builder, *l);
+                                acc = if *fun == RelationalFunction::All {
+                                    self.builder.ins().band(acc, c)
+                                } else {
+                                    self.builder.ins().bor(acc, c)
+                                };
+                            }
+                            JVal { ty: JType::Scalar(Lane::Bool), lanes: vec![make_bool(&mut self.builder, acc)] }
+                        }
+                        RelationalFunction::IsNan | RelationalFunction::IsInf => {
+                            let lane = vp.ty.scalar_lane()?;
+                            if !lane.is_float() {
+                                return None;
+                            }
+                            let lanes = vp.lanes.iter().map(|x| self.is_nan_inf_lane(*x, lane, *fun == RelationalFunction::IsNan)).collect();
+                            JVal { ty: shape_with_lane(&vp.ty, Lane::Bool), lanes }
+                        }
+                    };
+                    parts.push(out);
+                }
+                let ty = parts[0].ty.clone();
+                Some(self.insert_jval(&ty, &parts))
+            }
+            Expression::Math { fun, arg, arg1, arg2, arg3 } => {
+                let a = self.eval(arena, *arg)?;
+                let mut b = match arg1 {
+                    Some(hh) => Some(self.eval(arena, *hh)?),
+                    None => None,
+                };
+                let mut c = match arg2 {
+                    Some(hh) => Some(self.eval(arena, *hh)?),
+                    None => None,
+                };
+                let d = match arg3 {
+                    Some(hh) => Some(self.eval(arena, *hh)?),
+                    None => None,
+                };
+                use naga::ir::MathFunction::*;
+                let a_lane = a.ty.scalar_lane()?;
+                let vectorized = match fun {
+                    Abs => a_lane == Lane::F32,
+                    Min | Max => a_lane == Lane::F32 && b.as_ref().map(|bv| bv.ty.scalar_lane() == Some(Lane::F32)).unwrap_or(false),
+                    Clamp => {
+                        a_lane == Lane::F32
+                            && b.as_ref().map(|bv| bv.ty.scalar_lane() == Some(Lane::F32)).unwrap_or(false)
+                            && c.as_ref().map(|cv| cv.ty.scalar_lane() == Some(Lane::F32)).unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if vectorized {
+                    let bv = b.take().unwrap();
+                    let n = a.lanes.len().max(bv.lanes.len());
+                    let mut lanes = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let x = if a.lanes.len() == 1 { a.lanes[0] } else { a.lanes[i] };
+                        let y = if bv.lanes.len() == 1 { bv.lanes[0] } else { bv.lanes[i] };
+                        lanes.push(match fun {
+                            Abs => self.builder.ins().fabs(x),
+                            Min => self.builder.ins().fmin(x, y),
+                            Max => self.builder.ins().fmax(x, y),
+                            Clamp => {
+                                let cv = c.as_ref().unwrap();
+                                let hi = if cv.lanes.len() == 1 { cv.lanes[0] } else { cv.lanes[i] };
+                                let lo = y;
+                                let t = self.builder.ins().fmax(x, lo);
+                                self.builder.ins().fmin(t, hi)
+                            }
+                            _ => unreachable!(),
+                        });
+                    }
+                    let _ = d;
+                    return Some(JVal { ty: a.ty.clone(), lanes });
+                }
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let ap = self.extract_jval(&a, px);
+                    let bp = b.as_ref().map(|bv| self.extract_jval(bv, px));
+                    let cp = c.as_ref().map(|cv| self.extract_jval(cv, px));
+                    let dp = d.as_ref().map(|dv| self.extract_jval(dv, px));
+                    parts.push(self.eval_math(*fun, ap, bp, cp, dp, arena, h)?);
+                }
+                let ty = parts[0].ty.clone();
+                Some(self.insert_jval(&ty, &parts))
+            }
+            Expression::As { expr, target } => {
+                let v = self.eval(arena, *expr)?;
+                let from_lane = v.ty.scalar_lane()?;
+                let to_lane = Lane::from_scalar(target)?;
+                let result_ty = shape_with_lane(&v.ty.clone(), to_lane);
+                let vector_ok = !(from_lane == Lane::Bool || to_lane == Lane::Bool);
+                if vector_ok {
+                    let mut lanes = Vec::with_capacity(v.lanes.len());
+                    let mut ok = true;
+                    for x in &v.lanes {
+                        match convert_lane_b(&mut self.builder, *x, from_lane, to_lane) {
+                            Some(cv) => lanes.push(cv),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return Some(JVal { ty: result_ty, lanes });
+                    }
+                }
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let vp = self.extract_jval(&v, px);
+                    let lanes = vp.lanes.iter().map(|x| convert_lane(&mut self.builder, *x, from_lane, to_lane)).collect();
+                    parts.push(JVal { ty: result_ty.clone(), lanes });
+                }
+                Some(self.insert_jval(&result_ty, &parts))
+            }
+            Expression::Bitcast { expr, ty } => {
+                let v = self.eval(arena, *expr)?;
+                let target_ty = jtype_of(self.module, *ty)?;
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let vp = self.extract_jval(&v, px);
+                    parts.push(self.eval_bitcast(vp, target_ty.clone())?);
+                }
+                Some(self.insert_jval(&target_ty, &parts))
+            }
+            _ => None,
+        }
+    }
+
     fn eval_inner(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<JVal> {
+        if self.batch {
+            return self.eval_inner_batch(arena, h);
+        }
         use naga::ir::Literal;
         let expr = &arena[h];
         match expr {
@@ -2276,18 +2818,47 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         make_bool(&mut self.builder, cond)
     }
 
-    fn call_lib1(&mut self, name: &'static str, x: Value) -> Value {
+    fn call_lib1_scalar(&mut self, name: &'static str, x: Value) -> Value {
         let id = self.comp.libcalls[name];
         let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
         let inst = self.builder.ins().call(f, &[x]);
         self.builder.func.dfg.first_result(inst)
     }
 
-    fn call_lib2(&mut self, name: &'static str, x: Value, y: Value) -> Value {
+    fn call_lib1(&mut self, name: &'static str, x: Value) -> Value {
+        if !self.batch || !self.builder.func.dfg.value_type(x).is_vector() {
+            return self.call_lib1_scalar(name, x);
+        }
+        let ty = self.builder.func.dfg.value_type(x);
+        let mut acc = self.zero_vec_of(ty);
+        for px in 0..4u8 {
+            let s = self.builder.ins().extractlane(x, px);
+            let r = self.call_lib1_scalar(name, s);
+            acc = self.builder.ins().insertlane(acc, r, px);
+        }
+        acc
+    }
+
+    fn call_lib2_scalar(&mut self, name: &'static str, x: Value, y: Value) -> Value {
         let id = self.comp.libcalls[name];
         let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
         let inst = self.builder.ins().call(f, &[x, y]);
         self.builder.func.dfg.first_result(inst)
+    }
+
+    fn call_lib2(&mut self, name: &'static str, x: Value, y: Value) -> Value {
+        if !self.batch || !self.builder.func.dfg.value_type(x).is_vector() {
+            return self.call_lib2_scalar(name, x, y);
+        }
+        let ty = self.builder.func.dfg.value_type(x);
+        let mut acc = self.zero_vec_of(ty);
+        for px in 0..4u8 {
+            let xs = self.builder.ins().extractlane(x, px);
+            let ys = self.builder.ins().extractlane(y, px);
+            let r = self.call_lib2_scalar(name, xs, ys);
+            acc = self.builder.ins().insertlane(acc, r, px);
+        }
+        acc
     }
 
     fn eval_binary(&mut self, op: naga::ir::BinaryOperator, a: JVal, b: JVal) -> Option<JVal> {
@@ -3524,11 +4095,26 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         }
     }
 
-    fn call_lib2_i32(&mut self, name: &'static str, x: Value, y: Value) -> Value {
+    fn call_lib2_i32_scalar(&mut self, name: &'static str, x: Value, y: Value) -> Value {
         let id = self.comp.libcalls[name];
         let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
         let inst = self.builder.ins().call(f, &[x, y]);
         self.builder.func.dfg.first_result(inst)
+    }
+
+    fn call_lib2_i32(&mut self, name: &'static str, x: Value, y: Value) -> Value {
+        if !self.batch || !self.builder.func.dfg.value_type(x).is_vector() {
+            return self.call_lib2_i32_scalar(name, x, y);
+        }
+        let ty = self.builder.func.dfg.value_type(x);
+        let mut acc = self.zero_vec_of(ty);
+        for px in 0..4u8 {
+            let xs = self.builder.ins().extractlane(x, px);
+            let ys = self.builder.ins().extractlane(y, px);
+            let r = self.call_lib2_i32_scalar(name, xs, ys);
+            acc = self.builder.ins().insertlane(acc, r, px);
+        }
+        acc
     }
 }
 
@@ -3573,7 +4159,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 
     fn zero_result_lanes(&mut self) -> Vec<Value> {
-        self.exit_result_lanes.iter().map(|l| lane_zero(&mut self.builder, *l)).collect()
+        let lanes = self.exit_result_lanes.clone();
+        lanes.iter().map(|l| self.lz(*l)).collect()
     }
 
     fn tr_block(&mut self, block: &naga::ir::Block) -> Option<bool> {
@@ -4045,6 +4632,87 @@ fn scan_bail(module: &NagaModule, arena: &Arena<Expression>, body: &naga::ir::Bl
 }
 
 pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashSet<CaptureKey>) -> Option<Arc<CompiledEntry>> {
+    compile_entry_inner(module, entry_idx, capture_keys, false)
+}
+
+pub fn compile_entry_batch(module: &NagaModule, entry_idx: usize) -> Option<Arc<CompiledEntry>> {
+    if !batch_scan_ok(module, entry_idx) {
+        return None;
+    }
+    compile_entry_inner(module, entry_idx, &HashSet::new(), true)
+}
+
+fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
+    fn block_ok(block: &naga::ir::Block) -> bool {
+        use naga::ir::Statement::*;
+        block.iter().all(|stmt| match stmt {
+            Emit(_) | Return { .. } => true,
+            Block(b) => block_ok(b),
+            _ => false,
+        })
+    }
+    fn lanes_ok(jt: &JType) -> bool {
+        !jt.contains_pointer()
+            && jt.lane_kinds().iter().all(|l| matches!(l, Lane::F32 | Lane::S32 | Lane::U32 | Lane::Bool))
+    }
+    let Some(entry) = module.entry_points.get(entry_idx) else {
+        return false;
+    };
+    if entry.stage != naga::ShaderStage::Fragment {
+        return false;
+    }
+    if !block_ok(&entry.function.body) {
+        return false;
+    }
+    for arg in &entry.function.arguments {
+        match crate::jit::jtype_of(module, arg.ty) {
+            Some(jt) if lanes_ok(&jt) => {}
+            _ => return false,
+        }
+    }
+    if let Some(result) = &entry.function.result {
+        match crate::jit::jtype_of(module, result.ty) {
+            Some(jt) if lanes_ok(&jt) => {}
+            _ => return false,
+        }
+    }
+    let arena = &entry.function.expressions;
+    for (_, e) in arena.iter() {
+        let ok = match e {
+            Expression::Literal(_)
+            | Expression::Constant(_)
+            | Expression::Compose { .. }
+            | Expression::AccessIndex { .. }
+            | Expression::Splat { .. }
+            | Expression::Swizzle { .. }
+            | Expression::FunctionArgument(_)
+            | Expression::Unary { .. }
+            | Expression::Binary { .. }
+            | Expression::Select { .. }
+            | Expression::Relational { .. }
+            | Expression::Math { .. }
+            | Expression::As { .. }
+            | Expression::Bitcast { .. } => true,
+            Expression::ZeroValue(ty) => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
+            Expression::Access { index, .. } => matches!(&arena[*index], Expression::Literal(_)),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        let ty_ok = match e {
+            Expression::Compose { ty, .. } => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
+            Expression::Bitcast { ty, .. } => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
+            _ => true,
+        };
+        if !ty_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture_keys: &HashSet<CaptureKey>, batch: bool) -> Option<Arc<CompiledEntry>> {
     if std::env::var("RECWGPU_DISABLE_JIT").as_deref() == Ok("1") {
         return None;
     }
@@ -4094,6 +4762,9 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         });
     }
     let handle_total_slots = handle_regions.len();
+    if batch && (!uniform_regions.is_empty() || !handle_regions.is_empty()) {
+        return None;
+    }
     if capture_keys.iter().any(|(kind, idx, _)| *kind != 0 || *idx != entry_idx) {
         return None;
     }
@@ -4238,22 +4909,23 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         let f = module.functions.iter().find(|(h, _)| h.index() == fi).map(|(_, f)| f)?;
         let info = comp.fn_infos.get(&fi)?.clone();
         let fid = comp.func_ids[&fi];
-        if compile_function(&mut comp, &mut jit, fid, f, &info, false, &mut ctrl, false).is_none() {
+        if compile_function(&mut comp, &mut jit, fid, f, &info, false, &mut ctrl, false, false).is_none() {
             return None;
         }
     }
     let entry_info_clone = FnInfo { arg_tys: entry_info.arg_tys.clone(), result_ty: entry_info.result_ty.clone() };
-    if compile_function(&mut comp, &mut jit, entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, false).is_none() {
+    if compile_function(&mut comp, &mut jit, entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, false, batch).is_none() {
         return None;
     }
     let capture_entry_id = jit.declare_function("entry_capture", Linkage::Export, &sig).ok()?;
     if !comp.captures.is_empty()
-        && compile_function(&mut comp, &mut jit, capture_entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, true).is_none()
+        && compile_function(&mut comp, &mut jit, capture_entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, true, false).is_none()
     {
         return None;
     }
     jit.finalize_definitions().ok()?;
-    let func_ptr = jit.get_finalized_function(entry_id) as usize;
+    let raw_func_ptr = jit.get_finalized_function(entry_id) as usize;
+    let (func_ptr, batch_func_ptr) = if batch { (0, raw_func_ptr) } else { (raw_func_ptr, 0) };
     let capture_func_ptr = if comp.captures.is_empty() {
         0
     } else {
@@ -4312,6 +4984,9 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         result_lanes,
         capture_lanes,
         capture_func_ptr,
+        batch_func_ptr,
+        batch_in_slots: if batch { in_slots * 2 } else { 0 },
+        batch_out_slots: if batch { out_slots * 2 } else { 0 },
     }))
 }
 
@@ -4474,6 +5149,7 @@ fn compile_function<'m>(
     is_entry: bool,
     ctrl: &mut ControlPlane,
     early_exit: bool,
+    batch: bool,
 ) -> Option<()> {
     let mut ctx = Context::new();
     ctx.func = Function::new();
@@ -4518,6 +5194,7 @@ fn compile_function<'m>(
             uniform_base_bytes: 0,
             handle_base_bytes: 0,
             early_exit,
+            batch,
         };
         let result_lanes: Vec<Lane> = info.result_ty.as_ref().map(|t| t.lane_kinds()).unwrap_or_default();
         tr.exit_result_lanes = result_lanes.clone();
@@ -4530,7 +5207,8 @@ fn compile_function<'m>(
         let exit_block = tr.exit_block;
         tr.builder.append_block_param(exit_block, types::I32);
         for lane in &result_lanes {
-            tr.builder.append_block_param(exit_block, lane.crtype());
+            let pt = if batch { lane.batch_type().expect("batch lane") } else { lane.crtype() };
+            tr.builder.append_block_param(exit_block, pt);
         }
         let mut arg_vals = Vec::with_capacity(info.arg_tys.len());
         let mut off = 0u32;
@@ -4539,7 +5217,7 @@ fn compile_function<'m>(
                 .lane_kinds()
                 .iter()
                 .enumerate()
-                .map(|(i, l)| load_lane(&mut tr.builder, in_ptr, off + (i * 8) as u32, *l))
+                .map(|(i, l)| tr.ld(in_ptr, off + (i * 8) as u32, *l))
                 .collect();
             arg_vals.push(JVal { ty: aty.clone(), lanes });
             off += (aty.lane_count() * 8) as u32;
@@ -4553,7 +5231,7 @@ fn compile_function<'m>(
             let pointee = local_pointee(tr.module, local.ty)?;
             let slot = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
                 cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                (pointee.packed_size().max(8)) as u32,
+                (pointee.packed_size().max(8) * if batch { 2 } else { 1 }) as u32,
                 3,
             ));
             tr.local_map.insert(lh.index(), (slot, pointee.clone()));
@@ -4609,16 +5287,16 @@ fn compile_function<'m>(
             for site in &sites {
                 let n = site.ty.lane_count();
                 let kinds = site.ty.lane_kinds();
-                let x = kinds.iter().enumerate().map(|(i, l)| load_lane(&mut tr.builder, in_ptr, (doff + i * 8) as u32, *l)).collect();
-                let y = kinds.iter().enumerate().map(|(i, l)| load_lane(&mut tr.builder, in_ptr, (doff + n * 8 + i * 8) as u32, *l)).collect();
+                let x = kinds.iter().enumerate().map(|(i, l)| tr.ld(in_ptr, (doff + i * 8) as u32, *l)).collect();
+                let y = kinds.iter().enumerate().map(|(i, l)| tr.ld(in_ptr, (doff + n * 8 + i * 8) as u32, *l)).collect();
                 loaded.push(DerivLoaded { x, y, present: tr.builder.ins().iconst(types::I32, 0) });
                 doff += 2 * n * 8;
             }
             let presence_base = arg_total / 8 + total_deriv_lanes * 2;
             for (i, l) in loaded.iter_mut().enumerate() {
-                l.present = load_lane(&mut tr.builder, in_ptr, ((presence_base + i) * 8) as u32, Lane::S32);
+                l.present = tr.ld(in_ptr, ((presence_base + i) * 8) as u32, Lane::S32);
             }
-            tr.use_neighbour = load_lane(&mut tr.builder, in_ptr, ((presence_base + sites.len()) * 8) as u32, Lane::S32);
+            tr.use_neighbour = tr.ld(in_ptr, ((presence_base + sites.len()) * 8) as u32, Lane::S32);
             tr.uniform_base_bytes = ((presence_base + sites.len() + 1) * 8) as i64;
             tr.handle_base_bytes = tr.uniform_base_bytes + tr.comp.uniform_total_bytes as i64;
             tr.deriv_loaded = loaded;
@@ -4669,7 +5347,7 @@ fn compile_function<'m>(
         tr.builder.seal_block(tr.exit_block);
         let eparams = tr.builder.block_params(tr.exit_block).to_vec();
         for (i, lane) in result_lanes.iter().enumerate() {
-            store_lane(&mut tr.builder, out_ptr, (i * 8) as u32, *lane, eparams[1 + i]);
+            tr.st(out_ptr, (i * 8) as u32, *lane, eparams[1 + i]);
         }
         if is_entry {
             let mut coff = result_lanes.len();
@@ -4697,6 +5375,8 @@ mod vector_spike_tests {
     use cranelift::frontend::{FunctionBuilder, FunctionBuilderContext};
     use cranelift::prelude::types;
     use cranelift_module::{Linkage, Module};
+
+    use crate::interp::Val;
 
     #[test]
     fn f32x4_vector_codegen() {
@@ -4740,5 +5420,71 @@ mod vector_spike_tests {
         let mut out = [0.0f32; 4];
         unsafe { f(a.as_ptr(), b.as_ptr(), out.as_mut_ptr()) };
         assert_eq!(out, [10.0, -0.25, -4.25, 3.0]);
+    }
+
+    #[test]
+    fn batch4_matches_scalar() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32> };
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut;
+                o.pos = vec4<f32>(pos, 0.0, 1.0);
+                o.col = vec4<f32>(0.2, 0.4, 0.6, 1.0);
+                return o;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                let d = length(in.pos.xy - vec2<f32>(3.0, 2.0)) - 1.5;
+                let a = clamp(d * 0.25 + 0.5, 0.0, 1.0);
+                let s = select(0.25, a, in.pos.x > 2.0);
+                let g = sin(in.pos.x * 0.5) * 0.1 + s;
+                return vec4<f32>(in.col.rgb * g, 1.0);
+            }
+        "#;
+        let module = naga::front::wgsl::parse_str(SRC).expect("parse wgsl");
+        let entry_idx = module
+            .entry_points
+            .iter()
+            .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == "fs_main")
+            .expect("fragment entry");
+        let scalar = crate::jit::compile_entry(&module, entry_idx, &std::collections::HashSet::new()).expect("scalar compile");
+        let batch = crate::jit::compile_entry_batch(&module, entry_idx).expect("batch compile");
+        let pixels: [([f32; 4], [f32; 4]); 4] = [
+            ([1.0, 2.0, 0.0, 1.0], [0.2, 0.4, 0.6, 1.0]),
+            ([2.5, 2.0, 0.0, 1.0], [0.5, 0.25, 0.75, 1.0]),
+            ([4.0, 3.5, 0.0, 1.0], [0.9, 0.1, 0.3, 1.0]),
+            ([10.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.5, 1.0]),
+        ];
+        let mut scalar_out = Vec::new();
+        for (pos, col) in &pixels {
+            let arg = Val::Struct(vec![
+                Val::Vec(pos.iter().map(|v| Val::F32(*v)).collect()),
+                Val::Vec(col.iter().map(|v| Val::F32(*v)).collect()),
+            ]);
+            let (result, killed, _) = scalar.invoke(&[arg], None);
+            assert!(!killed);
+            let result = result.expect("scalar result");
+            let elems = result.flat_scalars();
+            scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
+        }
+        let mut in_packet = vec![0u64; batch.batch_in_slots()];
+        for lane in 0..8usize {
+            for (px, (pos, col)) in pixels.iter().enumerate() {
+                let value = if lane < 4 { pos[lane] } else { col[lane - 4] };
+                let word = &mut in_packet[lane * 2 + px / 2];
+                *word |= (value.to_bits() as u64) << ((px % 2) * 32);
+            }
+        }
+        let mut out_packet = vec![0u64; batch.batch_out_slots()];
+        let killed = batch.run_batch4(&in_packet, &mut out_packet);
+        assert!(!killed);
+        let outcomes = batch.outcome_from_packet_batch(&out_packet);
+        for px in 0..4 {
+            let got = outcomes[px].colors[0].1;
+            for i in 0..4 {
+                let want = scalar_out[px][i];
+                let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
+                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+            }
+        }
     }
 }
