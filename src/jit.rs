@@ -643,6 +643,16 @@ impl CompiledEntry {
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
     }
 
+    pub fn lane_slots(&self) -> usize {
+        let uniform_first = self.uniform_regions.iter().map(|r| r.slot_offset).min();
+        let handle_first = self.handle_regions.iter().map(|r| r.slot_offset).min();
+        [uniform_first, handle_first]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(self.in_slots)
+    }
+
     pub fn batch_in_slots(&self) -> usize {
         self.batch_in_slots
     }
@@ -2354,6 +2364,108 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         img.lanes[0]
                     };
                     parts.push(self.call_tex_load(ptr, x, y, z, layer, mip, &result_ty)?);
+                }
+                Some(self.insert_jval(&result_ty, &parts))
+            }
+            Expression::ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+                if gather.is_some() || offset.is_some() {
+                    return None;
+                }
+                let result_ty = self.ty_of(arena, h)?;
+                let img = self.eval(arena, *image)?;
+                let samp = self.eval(arena, *sampler)?;
+                let coord = self.eval(arena, *coordinate)?;
+                let layer_val = match array_index {
+                    Some(hh) => Some(self.eval(arena, *hh)?),
+                    None => None,
+                };
+                let depth_val = match depth_ref {
+                    Some(hh) => Some(self.eval(arena, *hh)?),
+                    None => None,
+                };
+                let (mode, lod_val, grads_val, bias_val) = match level {
+                    naga::ir::SampleLevel::Zero => (0, None, None, None),
+                    naga::ir::SampleLevel::Exact(hh) => (0, Some(self.eval(arena, *hh)?), None, None),
+                    naga::ir::SampleLevel::Bias(hh) => {
+                        let bv = self.eval(arena, *hh)?;
+                        let g = self.coord_grads(arena, *coordinate, &coord)?;
+                        (1, None, Some(g), Some(bv))
+                    }
+                    naga::ir::SampleLevel::Auto => {
+                        let g = self.coord_grads(arena, *coordinate, &coord)?;
+                        (1, None, Some(g), None)
+                    }
+                    naga::ir::SampleLevel::Gradient { x, y } => {
+                        let gx = self.eval(arena, *x)?;
+                        let gy = self.eval(arena, *y)?;
+                        let z = self.lz(Lane::F32);
+                        let g = [
+                            gx.lanes[0],
+                            gx.lanes.get(1).copied().unwrap_or(z),
+                            gy.lanes[0],
+                            gy.lanes.get(1).copied().unwrap_or(z),
+                        ];
+                        (2, None, Some(g), None)
+                    }
+                };
+                let mode_v = self.builder.ins().iconst(types::I32, mode as i64);
+                let clamp_v = self.builder.ins().iconst(types::I32, *clamp_to_edge as i64);
+                let zero_f = self.builder.ins().f32const(0.0);
+                let zero_i = self.builder.ins().iconst(types::I32, 0);
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let cp = self.extract_jval(&coord, px);
+                    let u = self.lane_f32(&cp, 0)?;
+                    let v = self.lane_f32(&cp, 1).unwrap_or(zero_f);
+                    let w = self.lane_f32(&cp, 2).unwrap_or(zero_f);
+                    let layer = match &layer_val {
+                        Some(lv) => {
+                            let lp = self.extract_jval(lv, px);
+                            self.lane_i32(&lp, 0)?
+                        }
+                        None => zero_i,
+                    };
+                    let lod_v = match &lod_val {
+                        Some(lv) => {
+                            let lp = self.extract_jval(lv, px);
+                            self.lane_f32(&lp, 0)?
+                        }
+                        None => zero_f,
+                    };
+                    let bias_v = match &bias_val {
+                        Some(bv) => {
+                            let bp = self.extract_jval(bv, px);
+                            self.lane_f32(&bp, 0)?
+                        }
+                        None => zero_f,
+                    };
+                    let grads_p = match &grads_val {
+                        Some(g) => [
+                            self.builder.ins().extractlane(g[0], px),
+                            self.builder.ins().extractlane(g[1], px),
+                            self.builder.ins().extractlane(g[2], px),
+                            self.builder.ins().extractlane(g[3], px),
+                        ],
+                        None => [zero_f; 4],
+                    };
+                    let (dr_v, has_dr_v) = match &depth_val {
+                        Some(dv) => {
+                            let dp = self.extract_jval(dv, px);
+                            (self.lane_f32(&dp, 0)?, self.builder.ins().iconst(types::I32, 1))
+                        }
+                        None => (zero_f, zero_i),
+                    };
+                    let ptr = if self.builder.func.dfg.value_type(img.lanes[0]).is_vector() {
+                        self.builder.ins().extractlane(img.lanes[0], px)
+                    } else {
+                        img.lanes[0]
+                    };
+                    let sptr = if self.builder.func.dfg.value_type(samp.lanes[0]).is_vector() {
+                        self.builder.ins().extractlane(samp.lanes[0], px)
+                    } else {
+                        samp.lanes[0]
+                    };
+                    parts.push(self.call_tex_sample(ptr, sptr, u, v, w, layer, lod_v, mode_v, grads_p, bias_v, clamp_v, dr_v, has_dr_v, &result_ty)?);
                 }
                 Some(self.insert_jval(&result_ty, &parts))
             }
@@ -5024,6 +5136,7 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
                 | Expression::As { .. }
                 | Expression::CallResult(_)
                 | Expression::ImageLoad { .. }
+                | Expression::ImageSample { .. }
                 | Expression::Bitcast { .. } => true,
                 Expression::ZeroValue(ty) => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
                 Expression::Access { index, .. } => matches!(&arena[*index], Expression::Literal(_)),
