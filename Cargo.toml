@@ -26,9 +26,12 @@ cranelift-module = "0.132.3"
 [dev-dependencies]
 pollster = "0.4"
 font-awl = { version = "0.2", features = ["basic"] }
-repose-core = { path = "../repose/crates/repose-core" }
-repose-render-wgpu = { path = "../repose/crates/repose-render-wgpu" }
-repose-text = { path = "../repose/crates/repose-text" }
+# repose-core = { path = "../repose/crates/repose-core" }
+# repose-render-wgpu = { path = "../repose/crates/repose-render-wgpu" }
+# repose-text = { path = "../repose/crates/repose-text" }
+repose-core = "0.39.52"
+repose-render-wgpu = "0.39.52"
+repose-text = "0.39.52"
 vello_cpu = "=0.5.0"
 
 [profile.release]
