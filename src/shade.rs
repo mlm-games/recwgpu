@@ -953,6 +953,7 @@ pub(crate) fn try_interval_fill(
         verts_depth01: [verts[0].depth01, verts[1].depth01, verts[2].depth01],
         verts_inv_w: [verts[0].inv_w, verts[1].inv_w, verts[2].inv_w],
         interp_map: &ctx.frag.interp,
+        bindings: Some(&setup.shared.bindings),
     };
     if !crate::interval::certify_constant(&cctx) {
         return None;

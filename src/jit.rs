@@ -1354,7 +1354,7 @@ fn image_dim_of(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<
     }
 }
 
-fn texture_result_ty(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<JType> {
+pub(crate) fn texture_result_ty(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<JType> {
     let g = match &arena[image_h] {
         Expression::GlobalVariable(g) => *g,
         _ => return None,

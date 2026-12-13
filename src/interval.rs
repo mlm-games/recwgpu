@@ -193,43 +193,40 @@ pub struct CertifyCtx<'a> {
     pub verts_depth01: [f32; 3],
     pub verts_inv_w: [f32; 3],
     pub interp_map: &'a [(u32, Option<Interpolation>)],
+    pub bindings: Option<&'a crate::interp::Bindings>,
+}
+
+struct Frame<'a> {
+    arena: &'a Arena<Expression>,
+    arg_tys: Vec<crate::jit::JType>,
+    arg_lanes: Vec<Vec<DLane>>,
+    locals: HashMap<usize, Vec<DLane>>,
+    cache: Vec<Option<Vec<DLane>>>,
+    call_results: HashMap<usize, Vec<DLane>>,
 }
 
 struct Evaluator<'a> {
     ctx: &'a CertifyCtx<'a>,
-    cache: Vec<Option<Vec<DLane>>>,
     global_cache: Vec<Option<Vec<DLane>>>,
-    arg_tys: Vec<crate::jit::JType>,
-    locals: HashMap<usize, Vec<DLane>>,
-    arg_lanes: Vec<Vec<DLane>>,
+    frames: Vec<Frame<'a>>,
+    uniform_cache: HashMap<usize, Vec<DLane>>,
 }
 
 pub fn certify_constant(ctx: &CertifyCtx) -> bool {
     let mut ev = Evaluator {
         ctx,
-        cache: vec![None; ctx.arena.len()],
         global_cache: vec![None; ctx.module.global_expressions.len()],
-        arg_tys: Vec::new(),
-        locals: HashMap::new(),
-        arg_lanes: Vec::new(),
+        frames: Vec::new(),
+        uniform_cache: HashMap::new(),
     };
-    ev.arg_lanes = match ev.build_args() {
-        Some(a) => a,
-        None => return false,
-    };
-    ev.arg_tys = ev
-        .ctx
-        .module
-        .entry_points[ev.ctx.entry_idx]
-        .function
-        .arguments
-        .iter()
-        .map(|a| crate::jit::jtype_of(ev.ctx.module, a.ty))
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default();
     let entry = &ctx.module.entry_points[ctx.entry_idx];
+    let Some(arg_lanes) = ev.build_args() else { return false };
+    let func = &entry.function;
+    if ev.push_frame(func, arg_lanes).is_none() {
+        return false;
+    }
     let mut returned: Option<Vec<DLane>> = None;
-    match ev.run_block(&entry.function.body, &mut returned) {
+    match ev.run_block(&func.body, &mut returned) {
         Some(true) => {}
         _ => return false,
     }
@@ -327,26 +324,163 @@ impl<'a> Evaluator<'a> {
         None
     }
 
+    fn push_frame(&mut self, func: &'a naga::ir::Function, arg_lanes: Vec<Vec<DLane>>) -> Option<()> {
+        let module = self.ctx.module;
+        let mut arg_tys = Vec::with_capacity(func.arguments.len());
+        for a in &func.arguments {
+            arg_tys.push(crate::jit::jtype_of(module, a.ty)?);
+        }
+        let arena = &func.expressions;
+        self.frames.push(Frame {
+            arena,
+            arg_tys,
+            arg_lanes,
+            locals: HashMap::new(),
+            cache: vec![None; arena.len()],
+            call_results: HashMap::new(),
+        });
+        let inits: Vec<(usize, Option<Handle<Expression>>)> = func.local_variables.iter().map(|(h, l)| (h.index(), l.init)).collect();
+        for (idx, init) in inits {
+            let v = match init {
+                Some(h) => self.eval(arena, h)?,
+                None => {
+                    let local = func.local_variables.iter().find(|(h, _)| h.index() == idx).map(|(_, l)| l)?;
+                    let pointee = crate::interp::pointee_handle(module, local.ty);
+                    let jt = crate::jit::jtype_of(module, pointee)?;
+                    jt.lane_kinds().iter().map(|k| DLane::konst(*k, 0.0)).collect()
+                }
+            };
+            self.frames.last_mut()?.locals.insert(idx, v);
+        }
+        Some(())
+    }
+
+    fn uniform_lanes(&mut self, g: Handle<naga::ir::GlobalVariable>) -> Option<Vec<DLane>> {
+        if let Some(v) = self.uniform_cache.get(&g.index()) {
+            return Some(v.clone());
+        }
+        let module = self.ctx.module;
+        let global = &module.global_variables[g];
+        if global.space != naga::ir::AddressSpace::Uniform {
+            return None;
+        }
+        let binding = global.binding.as_ref()?;
+        let bindings = self.ctx.bindings?;
+        let crate::types::BoundResource::Buffer { buffer, offset, .. } = bindings.get(binding.group, binding.binding)? else {
+            return None;
+        };
+        let pointee = crate::interp::pointee_handle(module, global.ty);
+        let val = crate::interp::decode_value(
+            module,
+            crate::interp::Declar::Handle(pointee),
+            &crate::interp::Backing::Buffer(buffer.clone(), *offset),
+            0,
+            crate::interp::Space::Uniform,
+        );
+        let jt = crate::jit::jtype_of(module, pointee)?;
+        let kinds = jt.lane_kinds();
+        let scalars = val.flat_scalars();
+        if scalars.len() != kinds.len() {
+            return None;
+        }
+        let lanes: Vec<DLane> = kinds.iter().zip(scalars.iter()).map(|(k, s)| DLane::konst(*k, s.as_f64())).collect();
+        self.uniform_cache.insert(g.index(), lanes.clone());
+        Some(lanes)
+    }
+
+    fn image_range(&self, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<(f64, f64)> {
+        let module = self.ctx.module;
+        let g = match &arena[image_h] {
+            Expression::GlobalVariable(g) => *g,
+            _ => return None,
+        };
+        let global = &module.global_variables[g];
+        let binding = global.binding.as_ref()?;
+        let bindings = self.ctx.bindings?;
+        let crate::types::BoundResource::TextureView(view) = bindings.get(binding.group, binding.binding)? else {
+            return None;
+        };
+        let format = view.format;
+        use wgpu::TextureFormat::*;
+        if format.has_srgb_suffix() || crate::texture::is_depth(format) {
+            return Some((0.0, 1.0));
+        }
+        Some(match format {
+            R8Unorm | Rg8Unorm | Rgba8Unorm | Bgra8Unorm | R16Unorm | Rg16Unorm | Rgba16Unorm => (0.0, 1.0),
+            R8Snorm | Rg8Snorm | Rgba8Snorm | R16Snorm | Rg16Snorm | Rgba16Snorm => (-1.0, 1.0),
+            R32Float | Rg32Float | Rgba32Float | R16Float | Rg16Float | Rgba16Float => (-1e30, 1e30),
+            _ => return None,
+        })
+    }
+
     fn run_block(&mut self, block: &naga::ir::Block, returned: &mut Option<Vec<DLane>>) -> Option<bool> {
         use naga::ir::Statement::*;
         for stmt in block.iter() {
+            let arena = self.frames.last()?.arena;
             match stmt {
                 Emit(range) => {
                     for h in range.clone() {
-                        self.eval(self.ctx.arena, h)?;
+                        self.eval(arena, h)?;
                     }
                 }
                 Store { pointer, value } => {
-                    let root = self.local_root(*pointer)?;
-                    let v = self.eval(self.ctx.arena, *value)?;
-                    self.locals.insert(root, v);
+                    let root = self.local_root(arena, *pointer)?;
+                    let v = self.eval(arena, *value)?;
+                    self.frames.last_mut()?.locals.insert(root, v);
                 }
                 Return { value } => {
                     *returned = match value {
-                        Some(h) => Some(self.eval(self.ctx.arena, *h)?),
+                        Some(h) => Some(self.eval(arena, *h)?),
                         None => Some(Vec::new()),
                     };
                     return Some(true);
+                }
+                Block(b) => {
+                    if self.run_block(b, returned)? {
+                        return Some(true);
+                    }
+                }
+                If { condition, accept, reject } => {
+                    let cond = self.eval(arena, *condition)?;
+                    if cond.is_empty() || !cond.iter().all(|l| l.konst) {
+                        return None;
+                    }
+                    let take = cond[0].lo != 0.0;
+                    if !cond.iter().all(|l| (l.lo != 0.0) == take) {
+                        return None;
+                    }
+                    if self.run_block(if take { accept } else { reject }, returned)? {
+                        return Some(true);
+                    }
+                }
+                Call { function, arguments, result } => {
+                    let mut arg_vals = Vec::with_capacity(arguments.len());
+                    for h in arguments {
+                        arg_vals.push(self.eval(arena, *h)?);
+                    }
+                    if self.frames.len() >= 8 {
+                        return None;
+                    }
+                    let module = self.ctx.module;
+                    let func: &'a naga::ir::Function = module.functions.iter().find(|(h, _)| h.index() == function.index()).map(|(_, f)| f)?;
+                    self.push_frame(func, arg_vals)?;
+                    let mut callee_returned: Option<Vec<DLane>> = None;
+                    let diverted = self.run_block(&func.body, &mut callee_returned)?;
+                    self.frames.pop();
+                    let result_val = if diverted {
+                        callee_returned?
+                    } else if result.is_some() {
+                        return None;
+                    } else {
+                        Vec::new()
+                    };
+                    let frame = self.frames.last_mut()?;
+                    frame.call_results.insert(function.index(), result_val.clone());
+                    if let Some(rh) = result {
+                        if rh.index() < frame.cache.len() {
+                            frame.cache[rh.index()] = Some(result_val);
+                        }
+                    }
                 }
                 _ => return None,
             }
@@ -354,17 +488,38 @@ impl<'a> Evaluator<'a> {
         Some(false)
     }
 
-    fn local_root(&self, h: Handle<Expression>) -> Option<usize> {
-        match &self.ctx.arena[h] {
+    fn local_root(&self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<usize> {
+        match &arena[h] {
             Expression::LocalVariable(l) => Some(l.index()),
-            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => self.local_root(*base),
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => self.local_root(arena, *base),
             _ => None,
         }
     }
 
     fn ty_of_expr(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<crate::jit::JType> {
         match &arena[h] {
-            Expression::FunctionArgument(i) => self.arg_tys.get(*i as usize).cloned(),
+            Expression::FunctionArgument(i) => self.frames.last().and_then(|f| f.arg_tys.get(*i as usize).cloned()),
+            Expression::GlobalVariable(g) => {
+                let global = &self.ctx.module.global_variables[*g];
+                if global.space != naga::ir::AddressSpace::Uniform {
+                    return None;
+                }
+                let pointee = crate::interp::pointee_handle(self.ctx.module, global.ty);
+                crate::jit::jtype_of(self.ctx.module, pointee)
+            }
+            Expression::CallResult(f) => {
+                let func = self.ctx.module.functions.iter().find(|(h, _)| h.index() == f.index()).map(|(_, func)| func)?;
+                let result = func.result.as_ref()?;
+                crate::jit::jtype_of(self.ctx.module, result.ty)
+            }
+            Expression::ImageLoad { image, .. } => crate::jit::texture_result_ty(self.ctx.module, arena, *image),
+            Expression::Load { pointer } => {
+                let pt = self.ty_of_expr(arena, *pointer)?;
+                match pt {
+                    crate::jit::JType::Pointer(inner) => Some(*inner),
+                    other => Some(other),
+                }
+            }
             Expression::AccessIndex { base, index } => {
                 let bt = self.ty_of_expr(arena, *base)?;
                 match &bt {
@@ -467,16 +622,29 @@ impl<'a> Evaluator<'a> {
 
     fn eval(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<Vec<DLane>> {
         let is_global = std::ptr::eq(arena, &self.ctx.module.global_expressions);
+        if is_global {
+            if let Some(Some(v)) = self.global_cache.get(h.index()) {
+                return Some(v.clone());
+            }
+            let v = self.eval_inner(arena, h)?;
+            if h.index() < self.global_cache.len() {
+                self.global_cache[h.index()] = Some(v.clone());
+            }
+            return Some(v);
+        }
         {
-            let cache = if is_global { &self.global_cache } else { &self.cache };
-            if let Some(Some(v)) = cache.get(h.index()) {
+            let frame = self.frames.last()?;
+            if !std::ptr::eq(arena, frame.arena) {
+                return None;
+            }
+            if let Some(Some(v)) = frame.cache.get(h.index()) {
                 return Some(v.clone());
             }
         }
         let v = self.eval_inner(arena, h)?;
-        let cache = if is_global { &mut self.global_cache } else { &mut self.cache };
-        if h.index() < cache.len() {
-            cache[h.index()] = Some(v.clone());
+        let frame = self.frames.last_mut()?;
+        if h.index() < frame.cache.len() {
+            frame.cache[h.index()] = Some(v.clone());
         }
         Some(v)
     }
@@ -590,15 +758,23 @@ impl<'a> Evaluator<'a> {
                 }
                 out
             }
-            Expression::FunctionArgument(i) => self.arg_lanes.get(*i as usize)?.clone(),
-            Expression::LocalVariable(l) => match self.locals.get(&l.index()) {
-                Some(v) => v.clone(),
+            Expression::FunctionArgument(i) => self.frames.last().and_then(|f| f.arg_lanes.get(*i as usize).cloned())?,
+            Expression::LocalVariable(l) => match self.frames.last().and_then(|f| f.locals.get(&l.index()).cloned()) {
+                Some(v) => v,
                 None => return None,
             },
-            Expression::Load { pointer } => match &arena[*pointer] {
-                Expression::LocalVariable(l) => self.locals.get(&l.index()).cloned()?,
-                _ => return None,
-            },
+            Expression::GlobalVariable(g) => self.uniform_lanes(*g)?,
+            Expression::CallResult(f) => self.frames.last().and_then(|fr| fr.call_results.get(&f.index()).cloned())?,
+            Expression::ImageLoad { image, .. } => {
+                let result_ty = crate::jit::texture_result_ty(module, arena, *image)?;
+                let (lo, hi) = self.image_range(arena, *image)?;
+                result_ty
+                    .lane_kinds()
+                    .iter()
+                    .map(|k| DLane { lo, hi, dx: (-1e18, 1e18), dy: (-1e18, 1e18), konst: false, kind: *k })
+                    .collect()
+            }
+            Expression::Load { pointer } => self.eval(arena, *pointer)?,
             Expression::Unary { op, expr } => {
                 let v = self.eval(arena, *expr)?;
                 v.iter()
@@ -1052,21 +1228,20 @@ pub fn interval_scan_ok(module: &naga::Module, entry_idx: usize) -> bool {
     fn block_ok(block: &naga::ir::Block) -> bool {
         use naga::ir::Statement::*;
         block.iter().all(|stmt| match stmt {
-            Emit(_) | Store { .. } | Return { .. } => true,
+            Emit(_) | Store { .. } | Return { .. } | Call { .. } => true,
             Block(b) => block_ok(b),
+            If { accept, reject, .. } => block_ok(accept) && block_ok(reject),
             _ => false,
         })
     }
-    fn exprs_ok(arena: &Arena<Expression>) -> bool {
+    fn exprs_ok(module: &naga::Module, arena: &Arena<Expression>) -> bool {
         arena.iter().all(|(_, e)| match e {
             Expression::ImageSample { .. }
-            | Expression::ImageLoad { .. }
             | Expression::ImageQuery { .. }
-            | Expression::GlobalVariable(_)
             | Expression::AtomicResult { .. }
             | Expression::WorkGroupUniformLoadResult { .. }
-            | Expression::CallResult(_)
             | Expression::Bitcast { .. } => false,
+            Expression::GlobalVariable(g) => module.global_variables[*g].space == naga::ir::AddressSpace::Uniform,
             _ => true,
         })
     }
@@ -1079,7 +1254,7 @@ pub fn interval_scan_ok(module: &naga::Module, entry_idx: usize) -> bool {
     if !block_ok(&entry.function.body) {
         return false;
     }
-    if !exprs_ok(&entry.function.expressions) {
+    if !exprs_ok(module, &entry.function.expressions) {
         return false;
     }
     for arg in &entry.function.arguments {
