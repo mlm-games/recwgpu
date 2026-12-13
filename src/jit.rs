@@ -6431,6 +6431,195 @@ mod vector_spike_tests {
     }
 
     #[test]
+    fn batch4_ifreturn_matches_scalar() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32> };
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut;
+                o.pos = vec4<f32>(pos, 0.0, 1.0);
+                o.col = vec4<f32>(pos.x, pos.y, 0.5, 1.0);
+                return o;
+            }
+            fn enc(c: f32) -> f32 {
+                if (c <= 0.0031308) {
+                    return c * 12.92;
+                }
+                return 1.055 * pow(c, 0.4166667) - 0.055;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                let v = enc(in.col.x);
+                return vec4<f32>(v, in.col.y, 0.25, 1.0);
+            }
+        "#;
+        let module = naga::front::wgsl::parse_str(SRC).expect("parse wgsl");
+        let entry_idx = module
+            .entry_points
+            .iter()
+            .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == "fs_main")
+            .expect("fragment entry");
+        let scalar = crate::jit::compile_entry(&module, entry_idx, &std::collections::HashSet::new()).expect("scalar compile");
+        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &std::collections::HashSet::new(), true).expect("batch compile");
+        let pixels: [([f32; 4], [f32; 4]); 4] = [
+            ([0.0, 0.1, 0.0, 1.0], [0.0, 0.1, 0.5, 1.0]),
+            ([0.002, 0.2, 0.0, 1.0], [0.002, 0.2, 0.5, 1.0]),
+            ([0.5, 0.3, 0.0, 1.0], [0.5, 0.3, 0.5, 1.0]),
+            ([1.0, 0.4, 0.0, 1.0], [1.0, 0.4, 0.5, 1.0]),
+        ];
+        let mut scalar_out = Vec::new();
+        for (pos, col) in &pixels {
+            let arg = Val::Struct(vec![
+                Val::Vec(pos.iter().map(|v| Val::F32(*v)).collect()),
+                Val::Vec(col.iter().map(|v| Val::F32(*v)).collect()),
+            ]);
+            let (result, killed, _) = scalar.invoke(&[arg], None);
+            assert!(!killed);
+            let elems = result.expect("scalar result").flat_scalars();
+            scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
+        }
+        let mut in_packet = vec![0u64; batch.batch_in_slots()];
+        for lane in 0..8usize {
+            for (px, (pos, col)) in pixels.iter().enumerate() {
+                let value = if lane < 4 { pos[lane] } else { col[lane - 4] };
+                in_packet[lane * 4 + px / 2] |= (value.to_bits() as u64) << ((px % 2) * 32);
+            }
+        }
+        let mut out_packet = vec![0u64; batch.batch_out_slots()];
+        let killed = batch.run_batch4(&in_packet, &mut out_packet);
+        assert!(!killed);
+        let outcomes = batch.outcome_from_packet_batch(&out_packet);
+        for px in 0..4 {
+            let got = outcomes[px].colors[0].1;
+            for i in 0..4 {
+                let want = scalar_out[px][i];
+                let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
+                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn batch4_rectlike_matches_scalar() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32> };
+            struct Globals { ndc_to_px: vec2<f32>, _pad: vec2<f32> };
+            @group(0) @binding(0) var<uniform> G: Globals;
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut;
+                o.pos = vec4<f32>(pos, 0.0, 1.0);
+                o.col = vec4<f32>(0.8, 0.4, 0.6, 1.0);
+                return o;
+            }
+            fn corner_radius(p: vec2<f32>, r: vec4<f32>) -> f32 {
+                return select(select(r[3], r[2], p.x >= 0.0), select(r[0], r[1], p.x >= 0.0), p.y >= 0.0);
+            }
+            fn sdf_round_box(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>) -> f32 {
+                let ri = max(corner_radius(p, r), 0.0);
+                let q = abs(p) - (half - vec2<f32>(ri, ri));
+                let outside = max(q, vec2<f32>(0.0));
+                let inside = min(max(q.x, q.y), 0.0);
+                return length(outside) + inside - ri;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                let half_px = vec2<f32>(28.0, 20.0) * G.ndc_to_px / vec2<f32>(32.0, 24.0);
+                let d = sdf_round_box(in.pos.xy, half_px, vec4<f32>(0.0));
+                let w = fwidth(d);
+                let a = 1.0 - smoothstep(-w, w, d);
+                if (a > 0.99) {
+                    return vec4<f32>(in.col.rgb * a, a);
+                }
+                return vec4<f32>(in.col.rgb * a, a);
+            }
+        "#;
+        let module = naga::front::wgsl::parse_str(SRC).expect("parse wgsl");
+        let entry_idx = module
+            .entry_points
+            .iter()
+            .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == "fs_main")
+            .expect("fragment entry");
+        let deriv_operand = module.entry_points[entry_idx]
+            .function
+            .expressions
+            .iter()
+            .find_map(|(_, e)| match e {
+                naga::ir::Expression::Derivative { expr, .. } => Some(expr.index()),
+                _ => None,
+            })
+            .expect("derivative operand");
+        let capture_keys: std::collections::HashSet<(u8, usize, usize)> =
+            std::collections::HashSet::from([(0u8, entry_idx, deriv_operand)]);
+        let scalar = crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
+        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &capture_keys, true).expect("batch compile");
+        let half = (28.0f32, 20.0f32);
+        let d_of = |p: (f32, f32)| -> f32 {
+            let qx = p.0.abs() - half.0;
+            let qy = p.1.abs() - half.1;
+            let ox = qx.max(0.0);
+            let oy = qy.max(0.0);
+            (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0)
+        };
+        let ps: [(f32, f32); 4] = [(0.0, 0.0), (27.0, 19.0), (28.5, 0.0), (40.0, 30.0)];
+        let mut scalar_out = Vec::new();
+        for &p in &ps {
+            let mut packet = vec![0u64; scalar.total_in_slots()];
+            let arg_vals = [p.0, p.1, 0.0, 1.0, 0.8, 0.4, 0.6, 1.0];
+            for (i, v) in arg_vals.iter().enumerate() {
+                packet[i] = v.to_bits() as u64;
+            }
+            packet[12] = 32.0f32.to_bits() as u64;
+            packet[13] = 24.0f32.to_bits() as u64;
+            let dx = d_of((p.0 + 1.0, p.1));
+            let dy = d_of((p.0, p.1 + 1.0));
+            let xm = vec![((0u8, entry_idx, deriv_operand), Val::F32(dx))];
+            let ym = vec![((0u8, entry_idx, deriv_operand), Val::F32(dy))];
+            let mut out = vec![0u64; scalar.out_slots()];
+            let (result, killed, _) = scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
+            assert!(!killed);
+            let elems = result.expect("scalar result").flat_scalars();
+            scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
+        }
+        let mut in_packet = vec![0u64; batch.batch_in_slots()];
+        for lane in 0..8usize {
+            for (px, &p) in ps.iter().enumerate() {
+                let value = match lane {
+                    0 => p.0,
+                    1 => p.1,
+                    2 => 0.0,
+                    3 => 1.0,
+                    4 => 0.8,
+                    5 => 0.4,
+                    6 => 0.6,
+                    _ => 1.0,
+                };
+                in_packet[lane * 4 + px / 2] |= (value.to_bits() as u64) << ((px % 2) * 32);
+            }
+        }
+        for slot in [10usize, 11] {
+            in_packet[slot * 4] = 0x0000_0001_0000_0001;
+            in_packet[slot * 4 + 1] = 0x0000_0001_0000_0001;
+        }
+        for (px, &p) in ps.iter().enumerate() {
+            let dx = d_of((p.0 + 1.0, p.1));
+            let dy = d_of((p.0, p.1 + 1.0));
+            in_packet[8 * 4 + px / 2] |= (dx.to_bits() as u64) << ((px % 2) * 32);
+            in_packet[9 * 4 + px / 2] |= (dy.to_bits() as u64) << ((px % 2) * 32);
+            in_packet[48 + px * 4] = 32.0f32.to_bits() as u64;
+            in_packet[49 + px * 4] = 24.0f32.to_bits() as u64;
+        }
+        let mut out_packet = vec![0u64; batch.batch_out_slots()];
+        let killed = batch.run_batch4(&in_packet, &mut out_packet);
+        assert!(!killed);
+        let outcomes = batch.outcome_from_packet_batch(&out_packet);
+        for px in 0..4 {
+            let got = outcomes[px].colors[0].1;
+            for i in 0..4 {
+                let want = scalar_out[px][i];
+                let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
+                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+            }
+        }
+    }
+
+    #[test]
     fn batch4_matches_scalar() {
         const SRC: &str = r#"
             struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32> };
