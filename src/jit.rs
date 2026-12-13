@@ -4690,3 +4690,55 @@ fn compile_function<'m>(
     jit.clear_context(&mut ctx);
     Some(())
 }
+
+#[cfg(test)]
+mod vector_spike_tests {
+    use cranelift::codegen::ir::{AbiParam, InstBuilder, Signature};
+    use cranelift::frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift::prelude::types;
+    use cranelift_module::{Linkage, Module};
+
+    #[test]
+    fn f32x4_vector_codegen() {
+        let vec_ty = types::F32.by(4).expect("f32x4 type");
+        assert!(vec_ty.is_vector());
+        let mut sig = Signature::new(cranelift::codegen::isa::CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        let builder = cranelift_jit::JITBuilder::with_flags(&[], cranelift_module::default_libcall_names()).expect("jit builder");
+        let mut module = cranelift_jit::JITModule::new(builder);
+        let func_id = module.declare_function("vec4_op", Linkage::Export, &sig).expect("declare");
+        let mut ctx = cranelift::codegen::Context::new();
+        ctx.func.signature = sig;
+        let mut fctx = FunctionBuilderContext::new();
+        {
+            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let entry = fb.create_block();
+            fb.append_block_params_for_function_params(entry);
+            fb.switch_to_block(entry);
+            fb.seal_block(entry);
+            let params = fb.block_params(entry).to_vec();
+            let flags = cranelift::codegen::ir::MemFlags::new();
+            let a = fb.ins().load(vec_ty, flags, params[0], 0);
+            let b = fb.ins().load(vec_ty, flags, params[1], 0);
+            let product = fb.ins().fmul(a, b);
+            let result = fb.ins().fadd(product, b);
+            fb.ins().store(flags, result, params[2], 0);
+            fb.ins().return_(&[]);
+            fb.finalize();
+        }
+        let mut ctrl = cranelift_control::ControlPlane::default();
+        ctx.compile(&*module.isa(), &mut ctrl).expect("compile");
+        module.define_function(func_id, &mut ctx).expect("define");
+        module.finalize_definitions().expect("finalize");
+        let ptr = module.get_finalized_function(func_id);
+        type VecFn = unsafe extern "C" fn(*const f32, *const f32, *mut f32);
+        let f: VecFn = unsafe { std::mem::transmute(ptr) };
+        let a = [1.5f32, -2.0, 3.25, 0.5];
+        let b = [4.0f32, 0.25, -1.0, 2.0];
+        let mut out = [0.0f32; 4];
+        unsafe { f(a.as_ptr(), b.as_ptr(), out.as_mut_ptr()) };
+        assert_eq!(out, [10.0, -0.25, -4.25, 3.0]);
+    }
+}
