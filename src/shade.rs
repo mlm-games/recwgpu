@@ -1226,20 +1226,28 @@ pub(crate) fn shade_solid_span(
         let read_mask = ds.stencil.read_mask;
         let refr = ctx.stencil_reference;
         let band = dt.tex.level(dt.mip).and_then(|l| tex::band_acquire_read(l).map(|(b, n)| unsafe { std::slice::from_raw_parts(b, n) }));
+        let layout = dt.tex.level(dt.mip).map(|l| crate::types::plane_layout(dt.tex.format, wgpu::TextureAspect::All, l.width, l.height));
+        let row_base = layout.map(|pl| dt.layer as usize * pl.storage_layer_stride + py as usize * pl.storage_row_bytes);
         let mut run_start: Option<u32> = None;
         for px in x0..x1 {
-            let v = match band {
-                Some(data) => {
-                    let off = tex::texel_offset(&dt.tex, dt.mip, px, py, dt.layer);
+            let v = match (band, layout, row_base) {
+                (Some(data), Some(pl), Some(rb)) => {
+                    let off = rb + px as usize * pl.block_bytes;
                     if off < data.len() {
                         tex::read_stencil_bytes(dt.tex.format, data, off)
                     } else {
                         tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer)
                     }
                 }
-                None => tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer),
+                _ => tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer),
             };
-            let pass = compare_fn(cmp, ((v as u32) & read_mask) as f32, refr as f32);
+            let masked = (v as u32) & read_mask;
+            let want = refr & read_mask;
+            let pass = match cmp {
+                wgpu::CompareFunction::Equal => masked == want,
+                wgpu::CompareFunction::NotEqual => masked != want,
+                other => compare_fn(other, masked as f32, refr as f32),
+            };
             match (pass, run_start) {
                 (true, None) => run_start = Some(px),
                 (false, Some(s)) => {
