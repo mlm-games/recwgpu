@@ -4338,8 +4338,11 @@ extern "C" fn recwgpu_tex_sample_host(
     has_depth_ref: i32,
     out: *mut u64,
 ) -> i32 {
-    let view = arc_clone_raw(tex);
-    let sampler = arc_clone_raw(samp);
+    if tex.is_null() || samp.is_null() {
+        return 0;
+    }
+    let view = unsafe { &*tex };
+    let sampler = unsafe { &*samp };
     let lod_val = match mode {
         1 => {
             crate::texture::lod_from_grads(
@@ -4374,7 +4377,10 @@ extern "C" fn recwgpu_tex_sample_host(
 }
 
 extern "C" fn recwgpu_image_query_host(tex: *const crate::types::TextureViewInner, kind: i32, level: i32, out: *mut u64) -> i32 {
-    let view = arc_clone_raw(tex);
+    if tex.is_null() {
+        return 0;
+    }
+    let view = unsafe { &*tex };
     let values: [u64; 3] = match kind {
         0 => {
             let mip = level.max(0) as u32;
