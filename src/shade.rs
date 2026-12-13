@@ -216,8 +216,7 @@ fn write_interp_slots(
         return write_flat_slots(dst, va);
     }
     let den = bary[0] * inv_ws[0] + bary[1] * inv_ws[1] + bary[2] * inv_ws[2];
-    let inv_den = if den != 0.0 { 1.0 / den } else { 0.0 };
-    write_interp_slots_inner(dst, va, vb, vc, bary, inv_ws, perspective, is_flat, den, inv_den)
+    write_interp_slots_inner(dst, va, vb, vc, bary, inv_ws, perspective, is_flat, den)
 }
 
 fn write_interp_slots_inner(
@@ -230,7 +229,6 @@ fn write_interp_slots_inner(
     perspective: bool,
     is_flat: bool,
     den: f32,
-    inv_den: f32,
 ) -> usize {
     match va {
         Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
@@ -242,7 +240,7 @@ fn write_interp_slots_inner(
             for (i, x) in elems.iter().enumerate() {
                 let y = eb.get(i).unwrap_or(x);
                 let z = ec.get(i).unwrap_or(x);
-                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den, inv_den);
+                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den);
             }
             pos
         }
@@ -259,7 +257,7 @@ fn write_interp_slots_inner(
             for (i, x) in elems.iter().enumerate() {
                 let y = eb.get(i).unwrap_or(x);
                 let z = ec.get(i).unwrap_or(x);
-                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den, inv_den);
+                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den);
             }
             pos
         }
@@ -271,7 +269,7 @@ fn write_interp_slots_inner(
                     (Val::F32(x), Val::F32(y), Val::F32(z)) => {
                         let v = if perspective {
                             let num = bary[0] * x * inv_ws[0] + bary[1] * y * inv_ws[1] + bary[2] * z * inv_ws[2];
-                            num * inv_den
+                            if den != 0.0 { num / den } else { 0.0 }
                         } else {
                             bary[0] * x + bary[1] * y + bary[2] * z
                         };
