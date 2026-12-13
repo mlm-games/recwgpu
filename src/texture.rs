@@ -275,7 +275,7 @@ fn write_depth_bytes(format: wgpu::TextureFormat, data: &mut [u8], off: usize, d
     }
 }
 
-fn read_stencil_bytes(format: wgpu::TextureFormat, data: &[u8], off: usize) -> u8 {
+pub(crate) fn read_stencil_bytes(format: wgpu::TextureFormat, data: &[u8], off: usize) -> u8 {
     match format {
         wgpu::TextureFormat::Stencil8 => data.get(off).copied().unwrap_or(0),
         wgpu::TextureFormat::Depth24PlusStencil8 => {

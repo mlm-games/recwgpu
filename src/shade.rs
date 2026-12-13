@@ -1030,12 +1030,17 @@ pub(crate) fn solid_span_depth_ok(ctx: &DrawCtx, depth_target: Option<&TargetInf
     }
     if tex::is_stencil(dt.tex.format) {
         let keep = |s: &wgpu::StencilFaceState| {
-            s.compare == wgpu::CompareFunction::Always
-                && s.fail_op == wgpu::StencilOperation::Keep
+            s.fail_op == wgpu::StencilOperation::Keep
                 && s.pass_op == wgpu::StencilOperation::Keep
                 && s.depth_fail_op == wgpu::StencilOperation::Keep
         };
         if !(keep(&ds.stencil.front) && keep(&ds.stencil.back)) {
+            return false;
+        }
+        if ds.stencil.front.compare != ds.stencil.back.compare {
+            return false;
+        }
+        if ds.depth_write_enabled.unwrap_or(false) && ds.stencil.front.compare != wgpu::CompareFunction::Always {
             return false;
         }
     }
@@ -1153,19 +1158,63 @@ pub(crate) fn shade_solid_span(
         return;
     }
     let pipeline = &ctx.pipeline;
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let stencil_restrict = match (depth_target, pipeline.depth_stencil.as_ref()) {
+        (Some(dt), Some(ds)) if tex::is_stencil(dt.tex.format) && ds.stencil.front.compare != wgpu::CompareFunction::Always => Some((dt, ds)),
+        _ => None,
+    };
+    if let Some((dt, ds)) = stencil_restrict {
+        let cmp = ds.stencil.front.compare;
+        let read_mask = ds.stencil.read_mask;
+        let refr = ctx.stencil_reference;
+        let band = dt.tex.level(dt.mip).and_then(|l| tex::band_acquire_read(l).map(|(b, n)| unsafe { std::slice::from_raw_parts(b, n) }));
+        let mut run_start: Option<u32> = None;
+        for px in x0..x1 {
+            let v = match band {
+                Some(data) => {
+                    let off = tex::texel_offset(&dt.tex, dt.mip, px, py, dt.layer);
+                    if off < data.len() {
+                        tex::read_stencil_bytes(dt.tex.format, data, off)
+                    } else {
+                        tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer)
+                    }
+                }
+                None => tex::stencil_read(&dt.tex, dt.mip, px, py, dt.layer),
+            };
+            let pass = compare_fn(cmp, ((v as u32) & read_mask) as f32, refr as f32);
+            match (pass, run_start) {
+                (true, None) => run_start = Some(px),
+                (false, Some(s)) => {
+                    runs.push((s, px));
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = run_start {
+            runs.push((s, x1));
+        }
+        if runs.is_empty() {
+            return;
+        }
+    } else {
+        runs.push((x0, x1));
+    }
     if let (Some(dt), Some(ds)) = (depth_target, pipeline.depth_stencil.as_ref()) {
         if ds.depth_write_enabled.unwrap_or(false) {
             let bias = depth_bias_const(verts, ds, dt.tex.format);
-            for px in x0..x1 {
-                let d = outcome.frag_depth.unwrap_or_else(|| {
-                    let (bary, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 0.5);
-                    centre_at(verts, bary).2
-                });
-                tex::depth_write(&dt.tex, dt.mip, px, py, dt.layer, (d + bias).clamp(0.0, 1.0));
+            for &(rx0, rx1) in &runs {
+                for px in rx0..rx1 {
+                    let d = outcome.frag_depth.unwrap_or_else(|| {
+                        let (bary, _) = bary_at(verts, px as f32 + 0.5, py as f32 + 0.5);
+                        centre_at(verts, bary).2
+                    });
+                    tex::depth_write(&dt.tex, dt.mip, px, py, dt.layer, (d + bias).clamp(0.0, 1.0));
+                }
             }
         }
     }
-    occlusion_counter.fetch_add((x1 - x0) as u64, Ordering::Relaxed);
+    occlusion_counter.fetch_add(runs.iter().map(|(a, b)| (*b - *a) as u64).sum(), Ordering::Relaxed);
     let Some(frag) = &pipeline.fragment else { return };
     // Transparent-zero outcome under premultiplied/plus blending leaves
     // the destination untouched: skip the span blend entirely.
@@ -1200,16 +1249,18 @@ pub(crate) fn shade_solid_span(
         let Some(state_opt) = frag.targets.get(i) else { continue };
         let Some(target_state) = state_opt else { continue };
         let Some(color) = outcome.colors.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| c) else { continue };
-        blend_span_write(
-            target,
-            target_state,
-            *color,
-            outcome.second.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| *c),
-            ctx.blend_constant,
-            x0,
-            x1,
-            py,
-        );
+        for &(rx0, rx1) in &runs {
+            blend_span_write(
+                target,
+                target_state,
+                *color,
+                outcome.second.iter().find(|(l, _)| *l == i as u32).map(|(_, c)| *c),
+                ctx.blend_constant,
+                rx0,
+                rx1,
+                py,
+            );
+        }
     }
 }
 
