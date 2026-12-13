@@ -216,7 +216,8 @@ fn write_interp_slots(
         return write_flat_slots(dst, va);
     }
     let den = bary[0] * inv_ws[0] + bary[1] * inv_ws[1] + bary[2] * inv_ws[2];
-    write_interp_slots_inner(dst, va, vb, vc, bary, inv_ws, perspective, is_flat, den)
+    let inv_den = if den != 0.0 { 1.0 / den } else { 0.0 };
+    write_interp_slots_inner(dst, va, vb, vc, bary, inv_ws, perspective, is_flat, den, inv_den)
 }
 
 fn write_interp_slots_inner(
@@ -229,6 +230,7 @@ fn write_interp_slots_inner(
     perspective: bool,
     is_flat: bool,
     den: f32,
+    inv_den: f32,
 ) -> usize {
     match va {
         Val::Vec(elems) | Val::Arr(elems) | Val::Struct(elems) => {
@@ -240,7 +242,7 @@ fn write_interp_slots_inner(
             for (i, x) in elems.iter().enumerate() {
                 let y = eb.get(i).unwrap_or(x);
                 let z = ec.get(i).unwrap_or(x);
-                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den);
+                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den, inv_den);
             }
             pos
         }
@@ -257,7 +259,7 @@ fn write_interp_slots_inner(
             for (i, x) in elems.iter().enumerate() {
                 let y = eb.get(i).unwrap_or(x);
                 let z = ec.get(i).unwrap_or(x);
-                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den);
+                pos += write_interp_slots_inner(&mut dst[pos..], x, y, z, bary, inv_ws, perspective, is_flat, den, inv_den);
             }
             pos
         }
@@ -269,7 +271,7 @@ fn write_interp_slots_inner(
                     (Val::F32(x), Val::F32(y), Val::F32(z)) => {
                         let v = if perspective {
                             let num = bary[0] * x * inv_ws[0] + bary[1] * y * inv_ws[1] + bary[2] * z * inv_ws[2];
-                            if den != 0.0 { num / den } else { 0.0 }
+                            num * inv_den
                         } else {
                             bary[0] * x + bary[1] * y + bary[2] * z
                         };
@@ -946,8 +948,8 @@ fn execute_tile_batch(
             build_jit_packet(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, degenerate, packet, None, None, false);
         }
     };
-    let pass1_caps: Vec<std::rc::Rc<Vec<(CaptureKey, Val)>>> = if has_deriv {
-        let caps = TILE_BATCH_SCRATCH.with(|scratch| {
+    let pass1_decoded: [crate::jit::JitOutcome; 4] = if has_deriv {
+        TILE_BATCH_SCRATCH.with(|scratch| {
             let mut g = scratch.borrow_mut();
             let (scalar_packets, batch_in, batch_out) = &mut *g;
             scalar_packets.clear();
@@ -964,86 +966,123 @@ fn execute_tile_batch(
             if batch_jit.run_batch4_capture(batch_in, batch_out) {
                 return None;
             }
-            let decoded = batch_jit.outcome_from_packet_batch(batch_out);
-            Some(decoded.into_iter().map(|o| std::rc::Rc::new(o.captures)).collect::<Vec<_>>())
-        })?;
-        caps
+            Some(batch_jit.outcome_from_packet_batch(batch_out))
+        })?
     } else {
-        Vec::new()
+        std::array::from_fn(|_| crate::jit::JitOutcome { killed: false, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() })
     };
-    let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+    let mut outside_coords: [(i64, i64); 4] = [(0, 0); 4];
+    let mut outside_count = 0usize;
+    let mut outside_decoded: Option<[crate::jit::JitOutcome; 4]> = None;
     if has_deriv && batch_jit.has_batch_capture() {
-        let mut outside_coords: Vec<(i64, i64)> = Vec::new();
         for pix in pixels.iter().flatten() {
             for (nx, ny) in [(pix.px as i64 + 1, pix.py as i64), (pix.px as i64, pix.py as i64 + 1)] {
                 let inside = pixels.iter().flatten().any(|pp| pp.px as i64 == nx && pp.py as i64 == ny);
-                if !inside && !outside_coords.contains(&(nx, ny)) {
-                    outside_coords.push((nx, ny));
+                if !inside && !outside_coords[..outside_count].contains(&(nx, ny)) && outside_count < 4 {
+                    outside_coords[outside_count] = (nx, ny);
+                    outside_count += 1;
                 }
             }
-        }
-        if !outside_coords.is_empty() {
-            thread_local! {
-                static OUTSIDE_PACKETS: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
-            }
-            OUTSIDE_PACKETS.with(|packets| {
-                let mut packets = packets.borrow_mut();
-                packets.clear();
-                packets.resize(in_slots * 4, 0);
-                for lane in 0..4usize {
-                    let (nx, ny) = outside_coords[lane.min(outside_coords.len() - 1)];
-                    let packet = &mut packets[lane * in_slots..(lane + 1) * in_slots];
-                    if let Some(t) = template {
-                        let n = t.words.len().min(packet.len());
-                        packet[..n].copy_from_slice(&t.words[..n]);
-                    }
-                    let (bary, _) = bary_at(verts, nx as f32 + 0.5, ny as f32 + 0.5);
-                    let (_, _, depth, den) = centre_at(verts, bary);
-                    let centre = ScreenVert {
-                        x: nx as f32 + 0.5,
-                        y: ny as f32 + 0.5,
-                        depth01: depth,
-                        inv_w: den,
-                        ndc: [0.0, 0.0],
-                        clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
-                    };
-                    build_jit_packet(ctx, setup, verts, bary, &centre, nx.max(0) as u32, ny.max(0) as u32, prim_index, front_facing, degenerate, packet, None, None, true);
-                    scalar_jit.fills_deriv_packets(packet, None);
-                }
-            });
-            TILE_BATCH_SCRATCH.with(|scratch| {
-                let mut g = scratch.borrow_mut();
-                let (_, batch_in, batch_out) = &mut *g;
-                batch_in.clear();
-                batch_in.resize(batch_jit.batch_in_slots(), 0);
-                OUTSIDE_PACKETS.with(|packets| {
-                    let packets = packets.borrow();
-                    transpose(&packets, batch_in);
-                });
-                batch_out.clear();
-                batch_out.resize(batch_jit.batch_out_slots(), 0);
-                if !batch_jit.run_batch4_capture(batch_in, batch_out) {
-                    let decoded = batch_jit.outcome_from_packet_batch(batch_out);
-                    for (lane, &(nx, ny)) in outside_coords.iter().enumerate() {
-                        outside.push(((nx, ny), std::rc::Rc::new(decoded[lane].captures.clone())));
-                    }
-                }
-            });
         }
     }
-    let mut neighbourhoods: Vec<(std::rc::Rc<Vec<(CaptureKey, Val)>>, std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::with_capacity(4);
+    if has_deriv && batch_jit.has_batch_capture() && outside_count > 0 {
+        thread_local! {
+            static OUTSIDE_PACKETS: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+        }
+        OUTSIDE_PACKETS.with(|packets| {
+            let mut packets = packets.borrow_mut();
+            packets.clear();
+            packets.resize(in_slots * 4, 0);
+            for lane in 0..4usize {
+                let (nx, ny) = outside_coords[lane.min(outside_count - 1)];
+                let packet = &mut packets[lane * in_slots..(lane + 1) * in_slots];
+                if let Some(t) = template {
+                    let n = t.words.len().min(packet.len());
+                    packet[..n].copy_from_slice(&t.words[..n]);
+                }
+                let (bary, _) = bary_at(verts, nx as f32 + 0.5, ny as f32 + 0.5);
+                let (_, _, depth, den) = centre_at(verts, bary);
+                let centre = ScreenVert {
+                    x: nx as f32 + 0.5,
+                    y: ny as f32 + 0.5,
+                    depth01: depth,
+                    inv_w: den,
+                    ndc: [0.0, 0.0],
+                    clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
+                };
+                build_jit_packet(ctx, setup, verts, bary, &centre, nx.max(0) as u32, ny.max(0) as u32, prim_index, front_facing, degenerate, packet, None, None, true);
+                scalar_jit.fills_deriv_packets(packet, None);
+            }
+        });
+        outside_decoded = TILE_BATCH_SCRATCH.with(|scratch| {
+            let mut g = scratch.borrow_mut();
+            let (_, batch_in, batch_out) = &mut *g;
+            batch_in.clear();
+            batch_in.resize(batch_jit.batch_in_slots(), 0);
+            OUTSIDE_PACKETS.with(|packets| {
+                let packets = packets.borrow();
+                transpose(&packets, batch_in);
+            });
+            batch_out.clear();
+            batch_out.resize(batch_jit.batch_out_slots(), 0);
+            if batch_jit.run_batch4_capture(batch_in, batch_out) {
+                None
+            } else {
+                Some(batch_jit.outcome_from_packet_batch(batch_out))
+            }
+        });
+    }
+    enum CapSrc {
+        Pass1(usize),
+        Outside(usize),
+        Fallback(usize),
+    }
+    let mut neighbourhoods_src: [(CapSrc, CapSrc); 4] = std::array::from_fn(|_| (CapSrc::Pass1(0), CapSrc::Pass1(0)));
+    let mut fallback_coords: Vec<(i64, i64)> = Vec::new();
     if has_deriv {
-        for pix in pixels.iter().flatten() {
-            let resolve = |nx: i64, ny: i64, outside: &mut Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)>| {
-                if let Some(j) = pixels.iter().flatten().position(|p| p.px as i64 == nx && p.py as i64 == ny) {
-                    pass1_caps[j].clone()
+        for (i, pix) in pixels.iter().flatten().enumerate() {
+            let mut resolve_src = |nx: i64, ny: i64, fallback_coords: &mut Vec<(i64, i64)>| -> CapSrc {
+                if let Some(j) = pixels.iter().flatten().position(|pp| pp.px as i64 == nx && pp.py as i64 == ny) {
+                    CapSrc::Pass1(j)
+                } else if outside_decoded.is_some() {
+                    if let Some(l) = outside_coords[..outside_count].iter().position(|c| *c == (nx, ny)) {
+                        CapSrc::Outside(l)
+                    } else if let Some(k) = fallback_coords.iter().position(|c| *c == (nx, ny)) {
+                        CapSrc::Fallback(k)
+                    } else {
+                        fallback_coords.push((nx, ny));
+                        CapSrc::Fallback(fallback_coords.len() - 1)
+                    }
+                } else if let Some(k) = fallback_coords.iter().position(|c| *c == (nx, ny)) {
+                    CapSrc::Fallback(k)
                 } else {
-                    capture_only_map(ctx, setup, verts, nx, ny, prim_index, front_facing, template, outside)
+                    fallback_coords.push((nx, ny));
+                    CapSrc::Fallback(fallback_coords.len() - 1)
                 }
             };
-            let x_map = resolve(pix.px as i64 + 1, pix.py as i64, &mut outside);
-            let y_map = resolve(pix.px as i64, pix.py as i64 + 1, &mut outside);
-            neighbourhoods.push((x_map, y_map));
+            let xs = resolve_src(pix.px as i64 + 1, pix.py as i64, &mut fallback_coords);
+            let ys = resolve_src(pix.px as i64, pix.py as i64 + 1, &mut fallback_coords);
+            neighbourhoods_src[i] = (xs, ys);
+        }
+    }
+    let mut fallback_owned: Vec<Option<std::rc::Rc<Vec<(CaptureKey, Val)>>>> = vec![None; fallback_coords.len()];
+    if !fallback_coords.is_empty() {
+        let mut outside_cache: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+        for (k, &(nx, ny)) in fallback_coords.iter().enumerate() {
+            fallback_owned[k] = Some(capture_only_map(ctx, setup, verts, nx, ny, prim_index, front_facing, template, &mut outside_cache));
+        }
+    }
+    let mut neighbourhoods: [(&[(CaptureKey, Val)], &[(CaptureKey, Val)]); 4] = [(&[], &[]); 4];
+    if has_deriv {
+        for (i, (xs, ys)) in neighbourhoods_src.iter().enumerate() {
+            let get = |src: &CapSrc| -> &[(CaptureKey, Val)] {
+                match src {
+                    CapSrc::Pass1(j) => &pass1_decoded[*j].captures,
+                    CapSrc::Outside(l) => &outside_decoded.as_ref().unwrap()[*l].captures,
+                    CapSrc::Fallback(k) => fallback_owned[*k].as_ref().unwrap(),
+                }
+            };
+            neighbourhoods[i] = (get(xs), get(ys));
         }
     }
     let outcomes = TILE_BATCH_SCRATCH.with(|scratch| {
@@ -1055,7 +1094,7 @@ fn execute_tile_batch(
             build_packets(scalar_packets);
         } else {
             for (i, (xm, ym)) in neighbourhoods.iter().enumerate() {
-                scalar_jit.fills_deriv_packets(&mut scalar_packets[i * in_slots..(i + 1) * in_slots], Some((xm.as_slice(), ym.as_slice())));
+                scalar_jit.fills_deriv_packets(&mut scalar_packets[i * in_slots..(i + 1) * in_slots], Some((*xm, *ym)));
             }
         }
         batch_in.clear();

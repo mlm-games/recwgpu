@@ -2036,26 +2036,47 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 if let Some(v) = self.batch_uniform_load(arena, h) {
                     return Some(v);
                 }
-                let idx = match &arena[*index] {
-                    Expression::Literal(lit) => literal_usize(lit)?,
-                    _ => return None,
-                };
                 let bv = self.eval(arena, *base)?;
                 if matches!(bv.ty, JType::Pointer(_)) {
+                    let idx = match &arena[*index] {
+                        Expression::Literal(lit) => literal_usize(lit)?,
+                        _ => return None,
+                    };
                     let iv = self.builder.ins().iconst(types::I64, idx as i64);
                     return self.eval_access_pointer(bv, Some(iv), None);
                 }
-                let bt = self.ty_of(arena, *base)?;
-                if matches!(bt, JType::Struct(_)) {
+                if let Expression::Literal(lit) = &arena[*index] {
+                    let idx = literal_usize(lit)?;
+                    let bt = self.ty_of(arena, *base)?;
+                    if matches!(bt, JType::Struct(_)) {
+                        return None;
+                    }
+                    let elem = crate::jit::elem_type(&bt)?;
+                    let offset = idx * elem.lane_count();
+                    let end = offset + elem.lane_count();
+                    if end > bv.lanes.len() {
+                        return None;
+                    }
+                    return Some(JVal { ty: elem, lanes: bv.lanes[offset..end].to_vec() });
+                }
+                let iv = self.eval(arena, *index)?;
+                let ilane = iv.ty.scalar_lane()?;
+                if matches!(ilane, Lane::S64 | Lane::U64 | Lane::F32 | Lane::F64) {
                     return None;
                 }
-                let elem = crate::jit::elem_type(&bt)?;
-                let offset = idx * elem.lane_count();
-                let end = offset + elem.lane_count();
-                if end > bv.lanes.len() {
-                    return None;
+                let mut parts = Vec::with_capacity(4);
+                for px in 0..4u8 {
+                    let bp = self.extract_jval(&bv, px);
+                    let raw = self.builder.ins().extractlane(iv.lanes[0], px);
+                    let idxv = if ilane.is_unsigned_int() {
+                        self.builder.ins().uextend(types::I64, raw)
+                    } else {
+                        self.builder.ins().sextend(types::I64, raw)
+                    };
+                    parts.push(self.access_value(bp, idxv, None)?);
                 }
-                Some(JVal { ty: elem, lanes: bv.lanes[offset..end].to_vec() })
+                let ty = parts[0].ty.clone();
+                Some(self.insert_jval(&ty, &parts))
             }
             Expression::AccessIndex { base, index } => {
                 if let Some(v) = self.batch_uniform_load(arena, h) {
@@ -5519,7 +5540,7 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
                 | Expression::ImageSample { .. }
                 | Expression::Bitcast { .. } => true,
                 Expression::ZeroValue(ty) => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
-                Expression::Access { index, .. } => matches!(&arena[*index], Expression::Literal(_)),
+                Expression::Access { .. } => true,
                 Expression::GlobalVariable(g) => matches!(
                     module.global_variables[*g].space,
                     naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle
