@@ -687,6 +687,15 @@ impl CompiledEntry {
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
     }
 
+    pub fn run_batch4_capture(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
+        let ptr = if self.capture_func_ptr != 0 { self.capture_func_ptr } else { self.batch_func_ptr };
+        if ptr == 0 {
+            return false;
+        }
+        let f: JitFn = unsafe { std::mem::transmute(ptr) };
+        (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
+    }
+
     pub fn outcome_from_packet_batch(&self, out_packet: &[u64]) -> [JitOutcome; 4] {
         fn batch_word(out: &[u64], scalar_slot: usize, px: usize) -> u64 {
             let w = out.get(scalar_slot * 4 + px / 2).copied().unwrap_or(0);
@@ -4719,10 +4728,21 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             .map(|cs| (cs.slot, (cs.ty.lane_count() * 8) as u32))
             .collect();
         let mut acc = self.builder.ins().iconst(types::I32, 1);
-        for (slot, flag_off) in slots {
-            let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
-            let flag = load_lane(&mut self.builder, addr, flag_off, Lane::S32);
-            acc = self.builder.ins().band(acc, flag);
+        if self.batch {
+            for cs in &self.capture_slots {
+                let addr = self.builder.ins().stack_addr(types::I64, cs.slot, 0);
+                let flag_base = (cs.ty.lane_count() * 32) as u32;
+                for px in 0..4u32 {
+                    let flag = load_lane(&mut self.builder, addr, flag_base + px * 4, Lane::S32);
+                    acc = self.builder.ins().band(acc, flag);
+                }
+            }
+        } else {
+            for (slot, flag_off) in slots {
+                let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
+                let flag = load_lane(&mut self.builder, addr, flag_off, Lane::S32);
+                acc = self.builder.ins().band(acc, flag);
+            }
         }
         let cont = self.builder.create_block();
         let zeros = self.zero_result_lanes();
@@ -5745,15 +5765,15 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
         return None;
     }
     let capture_entry_id = jit.declare_function("entry_capture", Linkage::Export, &sig).ok()?;
-    if !batch && !comp.captures.is_empty()
-        && compile_function(&mut comp, &mut jit, capture_entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, true, false).is_none()
+    if !comp.captures.is_empty()
+        && compile_function(&mut comp, &mut jit, capture_entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, true, batch).is_none()
     {
         return None;
     }
     jit.finalize_definitions().ok()?;
     let raw_func_ptr = jit.get_finalized_function(entry_id) as usize;
     let (func_ptr, batch_func_ptr) = if batch { (0, raw_func_ptr) } else { (raw_func_ptr, 0) };
-    let capture_func_ptr = if batch || comp.captures.is_empty() {
+    let capture_func_ptr = if comp.captures.is_empty() {
         0
     } else {
         jit.get_finalized_function(capture_entry_id) as usize

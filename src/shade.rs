@@ -954,7 +954,7 @@ fn execute_tile_batch(
             transpose(scalar_packets, batch_in);
             batch_out.clear();
             batch_out.resize(batch_jit.batch_out_slots(), 0);
-            if batch_jit.run_batch4(batch_in, batch_out) {
+            if batch_jit.run_batch4_capture(batch_in, batch_out) {
                 return None;
             }
             let decoded = batch_jit.outcome_from_packet_batch(batch_out);
