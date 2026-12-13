@@ -903,37 +903,15 @@ fn execute_tile_batch(
     if batch_jit.batch_in_slots() != in_slots * 4 {
         return None;
     }
-    let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
-    let mut neighbourhoods: Vec<(std::rc::Rc<Vec<(CaptureKey, Val)>>, std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::with_capacity(4);
-    for pix in pixels.iter().flatten() {
-        let x_map = capture_only_map(ctx, setup, verts, pix.px as i64 + 1, pix.py as i64, prim_index, front_facing, template, &mut outside);
-        let y_map = capture_only_map(ctx, setup, verts, pix.px as i64, pix.py as i64 + 1, prim_index, front_facing, template, &mut outside);
-        neighbourhoods.push((x_map, y_map));
-    }
+    let has_deriv = batch_jit.deriv_site_count() > 0;
     let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
     let degenerate = area.abs() < 1e-12;
     thread_local! {
         static TILE_BATCH_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>, Vec<u64>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
     }
-    let outcomes = TILE_BATCH_SCRATCH.with(|scratch| {
-        let mut g = scratch.borrow_mut();
-        let (scalar_packets, batch_in, batch_out) = &mut *g;
-        scalar_packets.clear();
-        scalar_packets.resize(in_slots * 4, 0);
-        for (i, pix) in pixels.iter().flatten().enumerate() {
-            let packet = &mut scalar_packets[i * in_slots..(i + 1) * in_slots];
-            if let Some(t) = template {
-                let n = t.words.len().min(packet.len());
-                packet[..n].copy_from_slice(&t.words[..n]);
-            }
-            build_jit_packet(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, degenerate, packet, None, None);
-            let (xm, ym) = &neighbourhoods[i];
-            scalar_jit.fills_deriv_packets(packet, Some((xm.as_slice(), ym.as_slice())));
-        }
-        batch_in.clear();
-        batch_in.resize(batch_jit.batch_in_slots(), 0);
-        let lane_slots = scalar_jit.lane_slots();
-        let (uniform_first, uniform_words) = scalar_jit.uniform_slot_range();
+    let lane_slots = scalar_jit.lane_slots();
+    let (uniform_first, uniform_words) = scalar_jit.uniform_slot_range();
+    let transpose = |scalar_packets: &[u64], batch_in: &mut [u64]| {
         for slot in 0..in_slots {
             if slot < lane_slots {
                 for px in 0..4usize {
@@ -950,6 +928,73 @@ fn execute_tile_batch(
                 }
             }
         }
+    };
+    let build_packets = |scalar_packets: &mut [u64]| {
+        for (i, pix) in pixels.iter().flatten().enumerate() {
+            let packet = &mut scalar_packets[i * in_slots..(i + 1) * in_slots];
+            if let Some(t) = template {
+                let n = t.words.len().min(packet.len());
+                packet[..n].copy_from_slice(&t.words[..n]);
+            }
+            build_jit_packet(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, degenerate, packet, None, None);
+        }
+    };
+    let pass1_caps: Vec<std::rc::Rc<Vec<(CaptureKey, Val)>>> = if has_deriv {
+        let caps = TILE_BATCH_SCRATCH.with(|scratch| {
+            let mut g = scratch.borrow_mut();
+            let (scalar_packets, batch_in, batch_out) = &mut *g;
+            scalar_packets.clear();
+            scalar_packets.resize(in_slots * 4, 0);
+            build_packets(scalar_packets);
+            for i in 0..4 {
+                scalar_jit.fills_deriv_packets(&mut scalar_packets[i * in_slots..(i + 1) * in_slots], None);
+            }
+            batch_in.clear();
+            batch_in.resize(batch_jit.batch_in_slots(), 0);
+            transpose(scalar_packets, batch_in);
+            batch_out.clear();
+            batch_out.resize(batch_jit.batch_out_slots(), 0);
+            if batch_jit.run_batch4(batch_in, batch_out) {
+                return None;
+            }
+            let decoded = batch_jit.outcome_from_packet_batch(batch_out);
+            Some(decoded.into_iter().map(|o| std::rc::Rc::new(o.captures)).collect::<Vec<_>>())
+        })?;
+        caps
+    } else {
+        Vec::new()
+    };
+    let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+    let mut neighbourhoods: Vec<(std::rc::Rc<Vec<(CaptureKey, Val)>>, std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::with_capacity(4);
+    if has_deriv {
+        for pix in pixels.iter().flatten() {
+            let resolve = |nx: i64, ny: i64, outside: &mut Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)>| {
+                if let Some(j) = pixels.iter().flatten().position(|p| p.px as i64 == nx && p.py as i64 == ny) {
+                    pass1_caps[j].clone()
+                } else {
+                    capture_only_map(ctx, setup, verts, nx, ny, prim_index, front_facing, template, outside)
+                }
+            };
+            let x_map = resolve(pix.px as i64 + 1, pix.py as i64, &mut outside);
+            let y_map = resolve(pix.px as i64, pix.py as i64 + 1, &mut outside);
+            neighbourhoods.push((x_map, y_map));
+        }
+    }
+    let outcomes = TILE_BATCH_SCRATCH.with(|scratch| {
+        let mut g = scratch.borrow_mut();
+        let (scalar_packets, batch_in, batch_out) = &mut *g;
+        if !has_deriv {
+            scalar_packets.clear();
+            scalar_packets.resize(in_slots * 4, 0);
+            build_packets(scalar_packets);
+        } else {
+            for (i, (xm, ym)) in neighbourhoods.iter().enumerate() {
+                scalar_jit.fills_deriv_packets(&mut scalar_packets[i * in_slots..(i + 1) * in_slots], Some((xm.as_slice(), ym.as_slice())));
+            }
+        }
+        batch_in.clear();
+        batch_in.resize(batch_jit.batch_in_slots(), 0);
+        transpose(scalar_packets, batch_in);
         batch_out.clear();
         batch_out.resize(batch_jit.batch_out_slots(), 0);
         if batch_jit.run_batch4(batch_in, batch_out) {

@@ -666,6 +666,10 @@ impl CompiledEntry {
         (first, end - first)
     }
 
+    pub fn deriv_site_count(&self) -> usize {
+        self.deriv_sites.len()
+    }
+
     pub fn batch_in_slots(&self) -> usize {
         self.batch_in_slots
     }
