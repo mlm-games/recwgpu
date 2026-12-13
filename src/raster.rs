@@ -2985,15 +2985,18 @@ fn rasterize_triangle_band(
     occlusion_counter: &Arc<AtomicU64>,
     band: Option<(i32, i32)>,
 ) {
-    let mut verts = [tri[0].clone(), tri[1].clone(), tri[2].clone()];
-    let area2_screen = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y)
-        - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
+    let area2_screen = (tri[1].x - tri[0].x) * (tri[2].y - tri[0].y)
+        - (tri[1].y - tri[0].y) * (tri[2].x - tri[0].x);
     if area2_screen == 0.0 {
         return;
     }
-    if area2_screen < 0.0 {
-        verts.swap(1, 2);
-    }
+    let mut owned_verts;
+    let verts: &[ScreenVert; 3] = if area2_screen < 0.0 {
+        owned_verts = [tri[0].clone(), tri[2].clone(), tri[1].clone()];
+        &owned_verts
+    } else {
+        tri
+    };
     let (tw, th) = targets
         .iter()
         .flatten()
@@ -3015,8 +3018,12 @@ fn rasterize_triangle_band(
         return;
     }
     let inv_area = 1.0 / area;
-    let packet_template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &verts, prim_index, front_is_front));
-    let shape = build_shape_params(ctx, &verts);
+    let shape = build_shape_params(ctx, verts);
+    let packet_template = if shape.is_some() {
+        None
+    } else {
+        frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, verts, prim_index, front_is_front))
+    };
     let cheap = shape.is_some() && depth_value_unused(ctx);
     let row_kernel = shape.is_some() && kernel_row_ok(ctx, targets, depth_target);
     let depth_bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
@@ -3035,7 +3042,7 @@ fn rasterize_triangle_band(
         }
         let (py0, x00, _) = spans[0];
         let bary0 = bary_at_pixel(&verts, inv_area, x00, py0);
-        let centre0 = interp_screen(&verts, bary0);
+        let centre0 = interp_screen(verts, bary0);
         let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()) else {
             return;
         };
@@ -3233,7 +3240,7 @@ fn rasterize_triangle_band(
                         continue;
                     }
                     let bary = [l0, l1, l2];
-                    let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(&verts, bary) };
+                    let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(verts, bary) };
                     pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre });
                 }
                 shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref(), depth_bias, shape.as_ref());
@@ -3292,7 +3299,7 @@ fn rasterize_triangle_band(
                 continue;
             }
             let bary = [l0, l1, l2];
-            let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(&verts, bary) };
+            let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(verts, bary) };
             shade_and_write(
                 state, ctx,
                 &verts, bary, &centre,
