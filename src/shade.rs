@@ -1459,6 +1459,14 @@ pub(crate) struct ShapeParams {
     dash_arc_bl: f32,
     dash_ll: f32,
     dash_r: [f32; 4],
+    an_ok: bool,
+    an_ux: f64,
+    an_uy: f64,
+    an_u0: f64,
+    an_vx: f64,
+    an_vy: f64,
+    an_v0: f64,
+    an_w: f64,
 }
 
 fn shape_loc<'a>(v: &'a ScreenVert, loc: u32) -> Option<&'a Val> {
@@ -1588,6 +1596,46 @@ pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Opti
     let dash_lb = 2.0 * half_px[0] - dash_r_br - dash_r_bl;
     let dash_arc_bl = dash_r_bl * 1.5707963;
     let dash_ll = 2.0 * half_px[1] - dash_r_bl - dash_r_tl;
+    let (an_ok, an_ux, an_uy, an_u0, an_vx, an_vy, an_v0, an_w) = {
+        let mut out = (false, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        if kind == SHAPE_RECT
+            && bits & 3 == 0
+            && verts[0].inv_w == 1.0
+            && verts[1].inv_w == 1.0
+            && verts[2].inv_w == 1.0
+            && fwd[1] == 0.0
+            && fwd[2] == 0.0
+            && fwd[0] * fwd[3] > 1e-6
+        {
+            let det = (fwd[0] * fwd[3]) as f64;
+            let sx = [verts[0].x as f64, verts[1].x as f64, verts[2].x as f64];
+            let sy = [verts[0].y as f64, verts[1].y as f64, verts[2].y as f64];
+            let denom = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+            if denom.abs() > 1e-9 {
+                let solve = |v: [f64; 3]| -> (f64, f64, f64) {
+                    let a = ((v[1] - v[0]) * (sy[2] - sy[0]) - (v[2] - v[0]) * (sy[1] - sy[0])) / denom;
+                    let b = ((sx[1] - sx[0]) * (v[2] - v[0]) - (sx[2] - sx[0]) * (v[1] - v[0])) / denom;
+                    (a, b, v[0] - a * sx[0] - b * sy[0])
+                };
+                let (pxa, pxb, pxc) = solve([pos_ndc[0][0] as f64, pos_ndc[1][0] as f64, pos_ndc[2][0] as f64]);
+                let (pya, pyb, pyc) = solve([pos_ndc[0][1] as f64, pos_ndc[1][1] as f64, pos_ndc[2][1] as f64]);
+                let ndx = ndc[0] as f64;
+                let ndy = ndc[1] as f64;
+                let ux = fwd[3] as f64 * pxa * ndx / det;
+                let uy = fwd[3] as f64 * pxb * ndx / det;
+                let u0 = fwd[3] as f64 * (pxc - xywh[0] as f64) * ndx / det;
+                let vx = fwd[0] as f64 * pya * ndy / det;
+                let vy = fwd[0] as f64 * pyb * ndy / det;
+                let v0 = fwd[0] as f64 * (pyc - xywh[1] as f64) * ndy / det;
+                let scale_ref = ux.abs() + vy.abs() + 1.0;
+                if uy.abs() <= 1e-4 * scale_ref && vx.abs() <= 1e-4 * scale_ref && ux.abs() > 1e-12 {
+                    let w = (ux.abs() + vx.abs() + uy.abs() + vy.abs()).max(1e-4);
+                    out = (true, ux, uy, u0, vx, vy, v0, w);
+                }
+            }
+        }
+        out
+    };
     Some(ShapeParams {
         kind,
         color0,
@@ -1622,6 +1670,14 @@ pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Opti
         dash_arc_bl,
         dash_ll,
         dash_r,
+        an_ok,
+        an_ux,
+        an_uy,
+        an_u0,
+        an_vx,
+        an_vy,
+        an_v0,
+        an_w,
     })
 }
 
@@ -2104,6 +2160,65 @@ pub(crate) fn shape_outcome(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32
         frag_depth: None,
         captures: Vec::new(),
     }
+}
+
+pub(crate) fn analytic_rect_span(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, py: i32, x0: i32, x1: i32) -> Option<(i32, i32, FragOutcome)> {
+    if !p.an_ok {
+        return None;
+    }
+    let t = p.an_w + 0.02;
+    let hx_t = p.half_px[0] as f64 - t;
+    let hy_t = p.half_px[1] as f64 - t;
+    if hy_t < 0.0 || hx_t < 0.0 {
+        return None;
+    }
+    let uy = p.an_vy * py as f64 + p.an_v0;
+    let ay = uy.abs();
+    if ay > hy_t {
+        return None;
+    }
+    let (ri_r, ri_l) = if uy >= 0.0 {
+        ((p.radii_c[1] as f64 - t).max(0.0), (p.radii_c[0] as f64 - t).max(0.0))
+    } else {
+        ((p.radii_c[2] as f64 - t).max(0.0), (p.radii_c[3] as f64 - t).max(0.0))
+    };
+    let xmax = |ri: f64| -> f64 {
+        let cy = hy_t - ri;
+        if ay <= cy {
+            hx_t
+        } else {
+            (hx_t - ri) + (ri * ri - (ay - cy) * (ay - cy)).max(0.0).sqrt()
+        }
+    };
+    let slope = p.an_ux;
+    if slope.abs() < 1e-12 {
+        return None;
+    }
+    let base = p.an_uy * py as f64 + p.an_u0;
+    let pa = (-xmax(ri_l) - base) / slope;
+    let pb = (xmax(ri_r) - base) / slope;
+    let (lo0, hi0) = if slope > 0.0 {
+        (pa.ceil() as i32, pb.floor() as i32 + 1)
+    } else {
+        (pb.ceil() as i32, pa.floor() as i32 + 1)
+    };
+    let lo = lo0.max(x0) + 1;
+    let hi = hi0.min(x1) - 1;
+    if hi - lo < 6 {
+        return None;
+    }
+    let mid = (lo + hi) / 2;
+    let sample = shape_outcome(p, verts, crate::raster::bary_at_pixel(verts, inv_area, mid, py), mid as u32, py as u32);
+    if sample.killed || sample.failed {
+        return None;
+    }
+    for px in [lo, hi - 1] {
+        let o = shape_outcome(p, verts, crate::raster::bary_at_pixel(verts, inv_area, px, py), px as u32, py as u32);
+        if o.killed || o.failed || !outcomes_equal(&o, &sample) {
+            return None;
+        }
+    }
+    Some((lo, hi, sample))
 }
 
 pub(crate) fn depth_bias_const(verts: &[ScreenVert; 3], ds: &wgpu::DepthStencilState, format: wgpu::TextureFormat) -> f32 {

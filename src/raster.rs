@@ -3073,7 +3073,8 @@ fn rasterize_triangle_band(
                 probe_cache.clear();
             }
             let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
-            if ctx.frag.interval_ok && x1 - x0 >= 48 {
+            let analytic_fill = shape.as_ref().and_then(|sp| analytic_rect_span(sp, &verts, inv_area, py, x0, x1));
+            if analytic_fill.is_none() && ctx.frag.interval_ok && x1 - x0 >= 48 {
                 if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()) {
                     if !outcome.killed {
                         shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
@@ -3094,6 +3095,14 @@ fn rasterize_triangle_band(
                     shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias, shape.as_ref());
                 }
             };
+            if let Some((alo, ahi, aoutcome)) = analytic_fill {
+                legacy_row(x0, alo, py, &verts);
+                if !aoutcome.killed {
+                    shade_solid_span(ctx, &verts, &aoutcome, alo as u32, ahi as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
+                }
+                legacy_row(ahi, x1, py, &verts);
+                continue;
+            }
             match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref(), shape.as_ref()) {
                 Some(SpanFill::Solid { lo: fill_lo, hi: fill_hi, outcome }) => {
                     legacy_row(x0, fill_lo, py, &verts);
@@ -3145,15 +3154,20 @@ fn rasterize_triangle_band(
                         continue;
                     }
                     let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
-                    let interval_fill = if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                        try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed)
-                    } else {
-                        None
-                    };
-                    if let Some(outcome) = interval_fill {
-                        fills[ri] = Some(SpanFill::Solid { lo: x0, hi: x1, outcome });
-                    } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref(), shape.as_ref()) {
+                    let analytic_fill = shape.as_ref().and_then(|sp| analytic_rect_span(sp, &verts, inv_area, py, x0, x1)).map(|(lo, hi, outcome)| SpanFill::Solid { lo, hi, outcome });
+                    if let Some(fill) = analytic_fill {
                         fills[ri] = Some(fill);
+                    } else {
+                        let interval_fill = if ctx.frag.interval_ok && x1 - x0 >= 48 {
+                            try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed)
+                        } else {
+                            None
+                        };
+                        if let Some(outcome) = interval_fill {
+                            fills[ri] = Some(SpanFill::Solid { lo: x0, hi: x1, outcome });
+                        } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref(), shape.as_ref()) {
+                            fills[ri] = Some(fill);
+                        }
                     }
                 }
             }
@@ -3326,4 +3340,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{build_packet_template, build_shape_params, depth_bias_const, execute_once, execute_tile, frag_setup, kernel_row_ok, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_kernel_row, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, ShapeParams, TilePixel};
+pub(crate) use crate::shade::{analytic_rect_span, build_packet_template, build_shape_params, depth_bias_const, execute_once, execute_tile, frag_setup, kernel_row_ok, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_kernel_row, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, ShapeParams, TilePixel};
