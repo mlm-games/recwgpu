@@ -813,6 +813,7 @@ unsafe extern "C" {
     fn log(x: f64) -> f64;
     fn log2(x: f64) -> f64;
     fn pow(x: f64, y: f64) -> f64;
+    fn powf(x: f32, y: f32) -> f32;
     fn floor(x: f64) -> f64;
     fn ceil(x: f64) -> f64;
     fn round(x: f64) -> f64;
@@ -841,6 +842,7 @@ unsafe extern "C" {
     fn log(x: f64) -> f64;
     fn log2(x: f64) -> f64;
     fn pow(x: f64, y: f64) -> f64;
+    fn powf(x: f32, y: f32) -> f32;
     fn floor(x: f64) -> f64;
     fn ceil(x: f64) -> f64;
     fn round(x: f64) -> f64;
@@ -3133,15 +3135,21 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             }
             Pow => {
                 let bv = b?;
+                let b_lane = bv.ty.scalar_lane()?;
                 let lanes = a
                     .lanes
                     .iter()
                     .zip(bv.lanes.iter())
                     .map(|(x, y)| {
-                        let xf = to_f64(&mut self.builder, *x, a_lane);
-                        let yf = to_f64(&mut self.builder, *y, a_lane);
-                        let r = self.call_lib2("pow", xf, yf);
-                        from_f64(&mut self.builder, r, a_lane)
+                        if a_lane == Lane::F32 {
+                            let yf = convert_lane(&mut self.builder, *y, b_lane, Lane::F32);
+                            self.call_lib2("powf", *x, yf)
+                        } else {
+                            let xf = to_f64(&mut self.builder, *x, a_lane);
+                            let yf = to_f64(&mut self.builder, *y, b_lane);
+                            let r = self.call_lib2("pow", xf, yf);
+                            from_f64(&mut self.builder, r, a_lane)
+                        }
                     })
                     .collect();
                 Some(JVal { ty: a.ty.clone(), lanes })
@@ -4109,6 +4117,7 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         builder.symbol(*name, *f as *const u8);
     }
     builder.symbol("pow", pow as *const u8);
+    builder.symbol("powf", powf as *const u8);
     builder.symbol("atan2", atan2 as *const u8);
     builder.symbol("fmod", fmod as *const u8);
     builder.symbol("ldexp", ldexp as *const u8);
@@ -4136,6 +4145,7 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         declare_lib(&mut jit, &mut libcalls, name, &[types::F64], types::F64)?;
     }
     declare_lib(&mut jit, &mut libcalls, "pow", &[types::F64, types::F64], types::F64)?;
+    declare_lib(&mut jit, &mut libcalls, "powf", &[types::F32, types::F32], types::F32)?;
     declare_lib(&mut jit, &mut libcalls, "atan2", &[types::F64, types::F64], types::F64)?;
     declare_lib(&mut jit, &mut libcalls, "fmod", &[types::F64, types::F64], types::F64)?;
     declare_lib(&mut jit, &mut libcalls, "ldexp", &[types::F64, types::I32], types::F64)?;
