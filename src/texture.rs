@@ -190,6 +190,25 @@ pub fn depth_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, dep
 
 pub fn stencil_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> u8 {
     let Some(level) = tex.level(mip) else { return 0 };
+    {
+        use wgpu::TextureFormat::*;
+        let fast = match tex.format {
+            Stencil8 => Some((1usize, 0usize)),
+            Depth32FloatStencil8 => Some((8usize, 4usize)),
+            Depth24PlusStencil8 => Some((crate::types::texel_bytes(tex.format), 0usize)),
+            _ => None,
+        };
+        if let Some((texel, soff)) = fast {
+            let row_bytes = level.width as usize * texel;
+            let off = layer as usize * row_bytes * level.height as usize + y as usize * row_bytes + x as usize * texel + soff;
+            if let Some((base, len)) = band_acquire_read(level) {
+                let data: &[u8] = unsafe { std::slice::from_raw_parts(base, len) };
+                return data.get(off).copied().unwrap_or(0);
+            }
+            let data = level.data.lock().unwrap();
+            return data.get(off).copied().unwrap_or(0);
+        }
+    }
     let off = texel_offset(tex, mip, x, y, layer);
     if let Some((base, len)) = band_acquire_read(level) {
         let data: &[u8] = unsafe { std::slice::from_raw_parts(base, len) };
