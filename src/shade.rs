@@ -448,8 +448,49 @@ fn build_jit_packet_with(
         *pos += jt.lane_count();
     }
     let mut pos = 0usize;
-    for (arg, ajt) in setup.fentry.function.arguments.iter().zip(jit.arg_tys().iter()) {
-        write_ty(&setup.fmodule, arg.ty, ajt, arg.binding.as_ref(), packet, &mut pos, &actx);
+    if ctx.frag.packet_ops.is_empty() {
+        for (arg, ajt) in setup.fentry.function.arguments.iter().zip(jit.arg_tys().iter()) {
+            write_ty(&setup.fmodule, arg.ty, ajt, arg.binding.as_ref(), packet, &mut pos, &actx);
+        }
+        return;
+    }
+    for op in &ctx.frag.packet_ops {
+        match *op {
+            crate::raster::PacketOp::Varying { location, perspective, flat_interp, lanes } => {
+                let idx = verts[0].clip.varyings.iter().position(|(l, _)| *l == location);
+                if let Some(va) = idx.map(|i| &verts[0].clip.varyings[i].1) {
+                    let vb = varying_at(&verts[1], idx, location).unwrap_or_else(|| verts[1].clip.varying_get(location).unwrap_or(va));
+                    let vc = varying_at(&verts[2], idx, location).unwrap_or_else(|| verts[2].clip.varying_get(location).unwrap_or(va));
+                    let is_flat = degenerate
+                        || flat_interp
+                        || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
+                    let written = write_interp_slots(&mut packet[pos..], va, vb, vc, bary, actx.inv_ws, perspective, is_flat);
+                    pos += written;
+                } else {
+                    pos += lanes;
+                }
+            }
+            crate::raster::PacketOp::Builtin(kind) => {
+                let slots: &[u64] = match kind {
+                    crate::raster::BuiltinSlot::Pos => &pos_slots,
+                    crate::raster::BuiltinSlot::Front => &front_slot,
+                    crate::raster::BuiltinSlot::Prim => &prim_slot,
+                    crate::raster::BuiltinSlot::Zero => &zero_slot,
+                    crate::raster::BuiltinSlot::Mask => &mask_slot,
+                    crate::raster::BuiltinSlot::BaryPersp => &bary_persp,
+                    crate::raster::BuiltinSlot::BaryPlain => &bary_plain,
+                    crate::raster::BuiltinSlot::Point => &point_slot,
+                    crate::raster::BuiltinSlot::LocalId => &local_id_slot,
+                    crate::raster::BuiltinSlot::LocalIdx => &local_idx_slot,
+                };
+                let end = (pos + slots.len()).min(packet.len());
+                packet[pos..end].copy_from_slice(&slots[..end - pos]);
+                pos = end;
+            }
+            crate::raster::PacketOp::Skip(n) => {
+                pos += n;
+            }
+        }
     }
 }
 

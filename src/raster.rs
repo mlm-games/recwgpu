@@ -787,6 +787,82 @@ pub(crate) struct FragPlan {
     pub(crate) jit: Option<Arc<crate::jit::CompiledEntry>>,
     pub(crate) handle_ptrs: Vec<usize>,
     pub(crate) uniform_snapshot: (usize, Vec<u64>),
+    pub(crate) packet_ops: Vec<PacketOp>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BuiltinSlot {
+    Pos,
+    Front,
+    Prim,
+    Zero,
+    Mask,
+    BaryPersp,
+    BaryPlain,
+    Point,
+    LocalId,
+    LocalIdx,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PacketOp {
+    Varying { location: u32, perspective: bool, flat_interp: bool, lanes: usize },
+    Builtin(BuiltinSlot),
+    Skip(usize),
+}
+
+fn build_packet_ops(
+    module: &Module,
+    ty: naga::Handle<naga::ir::Type>,
+    jt: &crate::jit::JType,
+    binding: Option<&Binding>,
+    interp: &[(u32, Option<Interpolation>)],
+    ops: &mut Vec<PacketOp>,
+) {
+    if let Some(b) = binding {
+        match b {
+            Binding::Location { location, .. } => {
+                let interpolation = interp_at(interp, *location);
+                ops.push(PacketOp::Varying {
+                    location: *location,
+                    perspective: !matches!(interpolation, Some(Interpolation::Linear)),
+                    flat_interp: matches!(interpolation, Some(Interpolation::Flat)),
+                    lanes: jt.lane_count(),
+                });
+            }
+            Binding::BuiltIn(builtin) => {
+                let slot = match builtin {
+                    BuiltIn::Position { .. } => Some(BuiltinSlot::Pos),
+                    BuiltIn::FrontFacing => Some(BuiltinSlot::Front),
+                    BuiltIn::PrimitiveIndex => Some(BuiltinSlot::Prim),
+                    BuiltIn::SampleIndex | BuiltIn::ViewIndex => Some(BuiltinSlot::Zero),
+                    BuiltIn::SampleMask => Some(BuiltinSlot::Mask),
+                    BuiltIn::Barycentric { perspective } => Some(if *perspective { BuiltinSlot::BaryPersp } else { BuiltinSlot::BaryPlain }),
+                    BuiltIn::PointCoord => Some(BuiltinSlot::Point),
+                    BuiltIn::LocalInvocationId => Some(BuiltinSlot::LocalId),
+                    BuiltIn::LocalInvocationIndex => Some(BuiltinSlot::LocalIdx),
+                    _ => None,
+                };
+                match slot {
+                    Some(s) => ops.push(PacketOp::Builtin(s)),
+                    None => ops.push(PacketOp::Skip(jt.lane_count())),
+                }
+            }
+            _ => ops.push(PacketOp::Skip(jt.lane_count())),
+        }
+        return;
+    }
+    if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+        if let crate::jit::JType::Struct(jmembers) = jt {
+            if jmembers.len() == members.len() {
+                for (m, jm) in members.iter().zip(jmembers.iter()) {
+                    build_packet_ops(module, m.ty, jm, m.binding.as_ref(), interp, ops);
+                }
+                return;
+            }
+        }
+    }
+    ops.push(PacketOp::Skip(jt.lane_count()));
 }
 
 pub(crate) enum PrimKind {
@@ -1544,6 +1620,16 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         .as_ref()
         .map(|jit| jit.snapshot_uniforms(&fmodule, &shared.bindings))
         .unwrap_or_default();
+    let packet_ops: Vec<PacketOp> = match &frag.jit {
+        Some(jit) => {
+            let mut ops = Vec::new();
+            for (arg, ajt) in entry.function.arguments.iter().zip(jit.arg_tys().iter()) {
+                build_packet_ops(&fmodule, arg.ty, ajt, arg.binding.as_ref(), &interp_map, &mut ops);
+            }
+            ops
+        }
+        None => Vec::new(),
+    };
     FragPlan {
         shared: Some(shared),
         entry: Some((idx, Arc::new(entry.clone()))),
@@ -1558,6 +1644,7 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         jit: frag.jit.clone(),
         handle_ptrs,
         uniform_snapshot,
+        packet_ops,
     }
 }
 
