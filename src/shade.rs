@@ -1247,6 +1247,11 @@ fn stencil_op_result(op: wgpu::StencilOperation, stored: u32, reference: u32) ->
     }
 }
 
+thread_local! {
+    static ROW_OUTCOMES: std::cell::RefCell<Vec<Option<(bool, bool, [f32; 4])>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ROW_MASK: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shade_kernel_row(
     ctx: &DrawCtx,
@@ -1268,7 +1273,8 @@ pub(crate) fn shade_kernel_row(
         return;
     }
     let len = (x1 - x0) as usize;
-    let mut outcomes: Vec<Option<(bool, bool, [f32; 4])>> = Vec::with_capacity(len);
+    let mut outcomes: Vec<Option<(bool, bool, [f32; 4])>> = ROW_OUTCOMES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    outcomes.clear();
     let mut idx = 0usize;
     while idx < len {
         if params.kind == SHAPE_BORDER && idx + 4 <= len {
@@ -1286,7 +1292,9 @@ pub(crate) fn shade_kernel_row(
         }
         idx += 1;
     }
-    let mut mask = vec![false; len];
+    let mut mask = ROW_MASK.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    mask.clear();
+    mask.resize(len, false);
     let ds = ctx.pipeline.depth_stencil.as_ref();
     let stencil_needed = matches!((depth_target, ds), (Some(dt), Some(_)) if tex::is_stencil(dt.tex.format));
     if stencil_needed {
@@ -1336,7 +1344,11 @@ pub(crate) fn shade_kernel_row(
         }
     }
     occlusion_counter.fetch_add(mask.iter().filter(|m| **m).count() as u64, Ordering::Relaxed);
-    let Some(frag) = &ctx.pipeline.fragment else { return };
+    let Some(frag) = &ctx.pipeline.fragment else {
+        ROW_OUTCOMES.with(|c| *c.borrow_mut() = outcomes);
+        ROW_MASK.with(|c| *c.borrow_mut() = mask);
+        return;
+    };
     let table = srgb_byte_table();
     let atable = alpha_byte_table();
     let enc_lin = |x: f32| (tex::linear_to_srgb(x).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1400,6 +1412,8 @@ pub(crate) fn shade_kernel_row(
             }
         });
     }
+    ROW_OUTCOMES.with(|c| *c.borrow_mut() = outcomes);
+    ROW_MASK.with(|c| *c.borrow_mut() = mask);
 }
 
 #[allow(clippy::too_many_arguments)]
