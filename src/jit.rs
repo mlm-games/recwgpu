@@ -471,6 +471,7 @@ pub enum OutputSlot {
 }
 
 pub struct JitOutcome {
+    pub killed: bool,
     pub colors: Vec<(u32, [f32; 4])>,
     pub second: Vec<(u32, [f32; 4])>,
     pub frag_depth: Option<f32>,
@@ -692,7 +693,7 @@ impl CompiledEntry {
             (w >> ((px % 2) * 32)) & 0xffff_ffff
         }
         let mut outcomes: Vec<JitOutcome> = (0..4)
-            .map(|_| JitOutcome { colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() })
+            .map(|_| JitOutcome { killed: false, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() })
             .collect();
         for slot in &self.outputs {
             match slot {
@@ -726,6 +727,9 @@ impl CompiledEntry {
                 outcomes[px].captures.push((spec.key, val));
             }
             cpos += self.capture_lanes[si];
+        }
+        for px in 0..4 {
+            outcomes[px].killed = batch_word(out_packet, self.out_slots, px) != 0;
         }
         match outcomes.try_into() {
             Ok(arr) => arr,
@@ -854,7 +858,7 @@ impl CompiledEntry {
             captures.push((spec.key, v));
             cpos += self.capture_lanes[i];
         }
-        JitOutcome { colors, second, frag_depth, captures }
+        JitOutcome { killed: false, colors, second, frag_depth, captures }
     }
 
     pub fn outputs(&self) -> &[OutputSlot] {
@@ -1248,6 +1252,7 @@ struct FnTranslator<'a, 'm> {
     pred_conds: Vec<JVal>,
     loop_break_stack: Vec<Vec<Value>>,
     pred_ret_slot: Option<StackSlot>,
+    pred_kill_slot: Option<StackSlot>,
     pred_ret_mask_slot: Option<StackSlot>,
 }
 
@@ -4945,6 +4950,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 Some(true)
             }
             Kill => {
+                if self.batch && !self.pred_conds.is_empty() {
+                    let Some(ks) = self.pred_kill_slot else { return None };
+                    let eff = self.effective_cond(1);
+                    let kaddr = self.builder.ins().stack_addr(types::I64, ks, 0);
+                    let old = self.ld(kaddr, 0, Lane::S32);
+                    let joined = self.builder.ins().bor(old, eff.lanes[0]);
+                    self.st(kaddr, 0, Lane::S32, joined);
+                    return Some(false);
+                }
                 let zeros = self.zero_result_lanes();
                 self.jump_exit(1, &zeros);
                 Some(true)
@@ -5423,7 +5437,7 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
         let _ = arena;
         use naga::ir::Statement::*;
         block.iter().all(|stmt| match stmt {
-            Emit(_) | Store { .. } | Return { .. } | Call { .. } => true,
+            Emit(_) | Store { .. } | Return { .. } | Call { .. } | Kill => true,
             Block(b) => block_ok(b, arena),
             If { accept, reject, .. } => block_ok(accept, arena) && block_ok(reject, arena),
             Loop { body, continuing, .. } => block_ok(body, arena) && block_ok(continuing, arena),
@@ -5799,7 +5813,7 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
         capture_func_ptr,
         batch_func_ptr,
         batch_in_slots: if batch { in_slots * 4 } else { 0 },
-        batch_out_slots: if batch { out_slots * 4 } else { 0 },
+        batch_out_slots: if batch { (out_slots + 1) * 4 } else { 0 },
     }))
 }
 
@@ -6012,6 +6026,7 @@ fn compile_function<'m>(
             loop_break_stack: Vec::new(),
             pred_ret_slot: None,
             pred_ret_mask_slot: None,
+            pred_kill_slot: None,
         };
         let result_lanes: Vec<Lane> = info.result_ty.as_ref().map(|t| t.lane_kinds()).unwrap_or_default();
         tr.exit_result_lanes = result_lanes.clone();
@@ -6061,6 +6076,17 @@ fn compile_function<'m>(
             }
             tr.pred_ret_slot = Some(rs);
             tr.pred_ret_mask_slot = Some(ms);
+        }
+        if batch && is_entry {
+            let ks = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                32,
+                4,
+            ));
+            let kaddr = tr.builder.ins().stack_addr(types::I64, ks, 0);
+            let kz = tr.lz(Lane::S32);
+            tr.st(kaddr, 0, Lane::S32, kz);
+            tr.pred_kill_slot = Some(ks);
         }
         if !is_entry {
             tr.uniform_base_bytes = off as i64 + 8;
@@ -6211,6 +6237,13 @@ fn compile_function<'m>(
                     }
                 }
                 coff += cs.ty.lane_count();
+            }
+            if batch {
+                if let Some(ks) = tr.pred_kill_slot {
+                    let kaddr = tr.builder.ins().stack_addr(types::I64, ks, 0);
+                    let mask = tr.ld(kaddr, 0, Lane::S32);
+                    tr.st(out_ptr, (coff * 8) as u32, Lane::S32, mask);
+                }
             }
         }
         tr.builder.ins().return_(&[eparams[0]]);

@@ -1004,7 +1004,7 @@ fn execute_tile_batch(
         let mut result: [Option<FragOutcome>; 4] = [None, None, None, None];
         for (i, o) in decoded.into_iter().enumerate() {
             result[i] = Some(FragOutcome {
-                killed: false,
+                killed: o.killed,
                 failed: false,
                 colors: o.colors,
                 second: o.second,
