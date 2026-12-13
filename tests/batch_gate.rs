@@ -460,3 +460,542 @@ fn batch_brush_matches_scalar() {
     let batched = render_with(&device, &queue, fs, &bind_group, true);
     assert_close(&batched, &scalar, "brush stops");
 }
+
+#[test]
+fn batch_ellipse_pipeline_matches_scalar() {
+    let (_i, _a, device, queue) = device();
+    let fs = r#"
+        struct VSOut {
+            @builtin(position) pos: vec4<f32>,
+            @location(0) color0: vec4<f32>,
+            @location(1) color1: vec4<f32>,
+            @location(2) xywh: vec4<f32>,
+            @location(3) fwd_mat: vec4<f32>,
+            @location(4) grad: vec4<f32>,
+            @location(5) pos_ndc: vec2<f32>,
+            @location(6) @interpolate(flat) bits: u32,
+        };
+        struct Globals { ndc_to_px: vec2<f32>, _pad: vec2<f32> };
+        @group(0) @binding(0) var<uniform> G: Globals;
+        @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+            var o: VSOut;
+            o.pos = vec4<f32>(pos, 0.0, 1.0);
+            o.color0 = vec4<f32>(0.9, 0.5, 0.2, 1.0);
+            o.color1 = vec4<f32>(0.1, 0.2, 0.3, 1.0);
+            o.xywh = vec4<f32>(0.0, 0.0, 0.125, 0.15);
+            o.fwd_mat = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            o.grad = vec4<f32>(0.0);
+            o.pos_ndc = pos;
+            o.bits = 0u;
+            return o;
+        }
+        fn unrotated_rel(pos_ndc: vec2<f32>, xywh: vec4<f32>, fwd_mat: vec4<f32>) -> vec2<f32> {
+            let center = xywh.xy;
+            let rel = pos_ndc - center;
+            let det = max(fwd_mat.x * fwd_mat.w - fwd_mat.y * fwd_mat.z, 1e-6);
+            return vec2<f32>(
+                (fwd_mat.w * rel.x - fwd_mat.y * rel.y) / det,
+                (-fwd_mat.z * rel.x + fwd_mat.x * rel.y) / det,
+            );
+        }
+        fn sdf_ellipse(pos_ndc: vec2<f32>, xywh: vec4<f32>, fwd_mat: vec4<f32>) -> f32 {
+            let radii = 0.5 * xywh.zw;
+            let p = unrotated_rel(pos_ndc, xywh, fwd_mat) / radii;
+            return length(p) - 1.0;
+        }
+        fn local_px(pos_ndc: vec2<f32>, xywh: vec4<f32>, fwd_mat: vec4<f32>, ndc_to_px: vec2<f32>) -> vec2<f32> {
+            let rel = unrotated_rel(pos_ndc, xywh, fwd_mat);
+            return vec2<f32>(rel.x, -rel.y) * ndc_to_px + 0.5 * xywh.zw * ndc_to_px;
+        }
+        fn eval_brush_px(color0: vec4<f32>, color1: vec4<f32>, grad: vec4<f32>, bits: u32, local: vec2<f32>) -> vec4<f32> {
+            if ((bits & 3u) == 0u) {
+                return color0;
+            }
+            return mix(color0, color1, clamp(local.x * 0.01, 0.0, 1.0));
+        }
+        @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+            let d = sdf_ellipse(in.pos_ndc, in.xywh, in.fwd_mat);
+            let w = max(fwidth(d), 1e-5);
+            let alpha_cov = 1.0 - smoothstep(-w, w, d);
+            let local = local_px(in.pos_ndc, in.xywh, in.fwd_mat, G.ndc_to_px);
+            let base = eval_brush_px(in.color0, in.color1, in.grad, in.bits, local);
+            let a = base.a * alpha_cov;
+            return vec4<f32>(base.rgb * a, a);
+        }
+    "#;
+    let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("globals"),
+        size: 32,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&ubuf, 0, bytemuck::cast_slice(&[640.0f32, 400.0, 0.0, 0.0]));
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ellipse-probe"),
+        source: wgpu::ShaderSource::Wgsl(fs.into()),
+    });
+    let probe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multiview_mask: None,
+        cache: None,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &probe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ubuf, offset: 0, size: std::num::NonZero::new(32) }),
+        }],
+    });
+    let render = |force: bool| -> Vec<u8> {
+        if force {
+            unsafe { std::env::set_var("RECWGPU_BATCH_FORCE", "1") };
+        } else {
+            unsafe { std::env::remove_var("RECWGPU_BATCH_FORCE") };
+        }
+        let (w, h) = (64u32, 48u32);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ellipse-pipe"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
+        unsafe { std::env::remove_var("RECWGPU_BATCH_FORCE") };
+        let verts: [f32; 12] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+        let vbuffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("verts"),
+            size: 48,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vbuffer, 0, bytemuck::cast_slice(&verts));
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_vertex_buffer(0, vbuffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        read_texture(&device, &queue, &target, w, h)
+    };
+    let scalar = render(false);
+    let batched = render(true);
+    let mut maxd = 0i32;
+    for i in 0..scalar.len() {
+        maxd = maxd.max((scalar[i] as i32 - batched[i] as i32).abs());
+    }
+    assert!(maxd <= 8, "ellipse pipeline: max byte diff {maxd}");
+}
+
+#[test]
+fn batch_rect_scene_matches_scalar() {
+    use repose_core::{Brush, Color, Px, Rect, Scene, SceneNode};
+    use repose_render_wgpu::offscreen::OffscreenRenderer;
+    let render = |force: bool| -> Vec<u8> {
+        if force {
+            unsafe { std::env::set_var("RECWGPU_BATCH_FORCE", "1") };
+        } else {
+            unsafe { std::env::remove_var("RECWGPU_BATCH_FORCE") };
+        }
+        let instance = recwgpu::new_instance_default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("batch-rect"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .expect("device");
+        let mut off = OffscreenRenderer::from_device_with_adapter(device, queue, &adapter, 64, 48, 1).expect("offscreen");
+        let scene = Scene {
+            clear_color: Color::from_rgba(10, 20, 30, 255),
+            nodes: vec![
+                SceneNode::Rect {
+                    rect: Rect { x: 4.0, y: 4.0, w: 56.0, h: 40.0 },
+                    brush: Brush::Solid(Color::from_rgba(255, 0, 0, 255)),
+                    radius: [Px(6.0); 4],
+                },
+                SceneNode::Rect {
+                    rect: Rect { x: 20.0, y: 12.0, w: 24.0, h: 24.0 },
+                    brush: Brush::Solid(Color::from_rgba(0, 0, 255, 128)),
+                    radius: [Px(0.0); 4],
+                },
+                SceneNode::Rect {
+                    rect: Rect { x: 12.0, y: 72.0 - 68.0, w: 60.0, h: 52.0 },
+                    brush: Brush::Solid(Color::from_rgba(84, 120, 220, 255)),
+                    radius: [Px(16.0); 4],
+                },
+            ],
+        };
+        let px = off.render_rgba(&scene, None).expect("render");
+        unsafe { std::env::remove_var("RECWGPU_BATCH_FORCE") };
+        px
+    };
+    let scalar = render(false);
+    let batched = render(true);
+    let mut maxd = 0i32;
+    let mut at = 0usize;
+    for i in 0..scalar.len() {
+        let d = (scalar[i] as i32 - batched[i] as i32).abs();
+        if d > maxd {
+            maxd = d;
+            at = i;
+        }
+    }
+    assert!(maxd <= 8, "rect scene: max byte diff {maxd} at byte {at} (pixel {}, channel {}) batch={} scalar={}", at / 4, at % 4, batched[at], scalar[at]);
+}
+
+#[test]
+fn batch_fullrect_pipeline_matches_scalar() {
+    let (_i, _a, device, queue) = device();
+    let fs = r#"
+        struct VSOut {
+            @builtin(position) pos: vec4<f32>,
+            @location(0) color0: vec4<f32>,
+            @location(1) color1: vec4<f32>,
+            @location(2) xywh: vec4<f32>,
+            @location(3) radii: vec4<f32>,
+            @location(4) fwd_mat: vec4<f32>,
+            @location(5) grad: vec4<f32>,
+            @location(6) pos_ndc: vec2<f32>,
+            @location(7) @interpolate(flat) bits: u32,
+        };
+        struct Globals { ndc_to_px: vec2<f32>, _pad: vec2<f32> };
+        @group(0) @binding(0) var<uniform> G: Globals;
+        @group(1) @binding(0) var SHAPE_STOPS: texture_2d<f32>;
+        @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+            var o: VSOut;
+            o.pos = vec4<f32>(pos, 0.0, 1.0);
+            o.color0 = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            o.color1 = vec4<f32>(0.0);
+            o.xywh = vec4<f32>(0.0, 0.0, 1.75, 1.6666667);
+            o.radii = vec4<f32>(6.0);
+            o.fwd_mat = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            o.grad = vec4<f32>(0.0);
+            o.pos_ndc = pos;
+            o.bits = 0u;
+            return o;
+        }
+        fn stop_color_at(table: u32, i: u32) -> vec4<f32> {
+            return textureLoad(SHAPE_STOPS, vec2<i32>(i32(i), i32(table)), 0);
+        }
+        fn stop_offset_at(table: u32, i: u32) -> f32 {
+            return textureLoad(SHAPE_STOPS, vec2<i32>(8i + i32(i), i32(table)), 0).r;
+        }
+        fn stop_count(table: u32) -> u32 {
+            return u32(textureLoad(SHAPE_STOPS, vec2<i32>(16, i32(table)), 0).r + 0.5);
+        }
+        fn brush_type_of(bits: u32) -> u32 { return bits & 3u; }
+        fn grad_kind_of(bits: u32) -> u32 { return (bits >> 2u) & 3u; }
+        fn tile_mode_of(bits: u32) -> u32 { return (bits >> 4u) & 3u; }
+        fn apply_tile(t: f32, tile_mode: u32) -> f32 {
+            if tile_mode == 1u { return t - floor(t); }
+            if tile_mode == 2u {
+                let m = t - floor(t * 0.5) * 2.0;
+                return select(m, 2.0 - m, m > 1.0);
+            }
+            return clamp(t, 0.0, 1.0);
+        }
+        fn stop_table_of(bits: u32) -> u32 { return (bits >> 8u) & 0xFFFu; }
+        fn eval_shape_stops(t: f32, table: u32) -> vec4<f32> {
+            let count = stop_count(table);
+            if count == 0u { return vec4<f32>(0.0); }
+            if count == 1u || t <= stop_offset_at(table, 0u) { return stop_color_at(table, 0u); }
+            let last = count - 1u;
+            if t >= stop_offset_at(table, last) { return stop_color_at(table, last); }
+            for (var i = 0u; i < last; i = i + 1u) {
+                if t < stop_offset_at(table, i + 1u) {
+                    let lo = stop_offset_at(table, i);
+                    let span = max(stop_offset_at(table, i + 1u) - lo, 1e-6);
+                    let f = clamp((t - lo) / span, 0.0, 1.0);
+                    return mix(stop_color_at(table, i), stop_color_at(table, i + 1u), f);
+                }
+            }
+            return stop_color_at(table, last);
+        }
+        fn eval_brush_px(color0: vec4<f32>, color1: vec4<f32>, grad: vec4<f32>, bits: u32, local_px: vec2<f32>) -> vec4<f32> {
+            if brush_type_of(bits) == 0u { return color0; }
+            let tile_mode = tile_mode_of(bits);
+            let grad_p0 = grad.xy;
+            let grad_p1 = grad.zw;
+            let kind = grad_kind_of(bits);
+            var t: f32;
+            if kind == 1u {
+                let d = distance(local_px, grad_p0);
+                let radius = max(grad_p1.x, 1e-3);
+                t = d / radius;
+            } else if kind == 2u {
+                let rel = local_px - grad_p0;
+                var frac = atan2(rel.y, rel.x) / 6.2831853;
+                if frac < 0.0 { frac += 1.0; }
+                t = frac;
+            } else {
+                let dir = grad_p1 - grad_p0;
+                let len2 = max(dot(dir, dir), 1e-6);
+                t = dot(local_px - grad_p0, dir) / len2;
+            }
+            t = apply_tile(t, tile_mode);
+            if brush_type_of(bits) == 2u { return eval_shape_stops(t, stop_table_of(bits)); }
+            return mix(color0, color1, t);
+        }
+        fn corner_radius(p: vec2<f32>, r: vec4<f32>) -> f32 {
+            return select(select(r[3], r[2], p.x >= 0.0), select(r[0], r[1], p.x >= 0.0), p.y >= 0.0);
+        }
+        fn sdf_round_box_px(p_px: vec2<f32>, half_px: vec2<f32>, r: vec4<f32>) -> f32 {
+            let ri = corner_radius(p_px, r);
+            let ri_clamped = max(ri, 0.0);
+            let q = abs(p_px) - (half_px - vec2<f32>(ri_clamped, ri_clamped));
+            let outside = max(q, vec2<f32>(0.0));
+            let inside = min(max(q.x, q.y), 0.0);
+            return length(outside) + inside - ri_clamped;
+        }
+        @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+            let center_ndc = in.xywh.xy;
+            let p_px = (in.pos_ndc - center_ndc) * G.ndc_to_px;
+            let half_px = 0.5 * in.xywh.zw * G.ndc_to_px;
+            let det = max(in.fwd_mat.x * in.fwd_mat.w - in.fwd_mat.y * in.fwd_mat.z, 1e-6);
+            let unrotated_px = vec2<f32>(
+                (in.fwd_mat.w * p_px.x - in.fwd_mat.y * p_px.y) / det,
+                (-in.fwd_mat.z * p_px.x + in.fwd_mat.x * p_px.y) / det,
+            );
+            let d = sdf_round_box_px(unrotated_px, half_px, in.radii);
+            let w = max(fwidth(d), 1e-4);
+            let alpha_cov = 1.0 - smoothstep(-w, w, d);
+            let scale_px = vec2<f32>(length(vec2<f32>(in.fwd_mat.x, in.fwd_mat.z)), length(vec2<f32>(in.fwd_mat.y, in.fwd_mat.w)));
+            let local_px = vec2<f32>(unrotated_px.x * scale_px.x, -unrotated_px.y * scale_px.y) + half_px;
+            let base = eval_brush_px(in.color0, in.color1, in.grad, in.bits, local_px);
+            let a = base.a * alpha_cov;
+            return vec4<f32>(base.rgb * a, a);
+        }
+    "#;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("stops"),
+        size: wgpu::Extent3d { width: 17, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        bytemuck::cast_slice(&vec![0f32; 17 * 4]),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(17 * 16), rows_per_image: Some(1) },
+        wgpu::Extent3d { width: 17, height: 1, depth_or_array_layers: 1 },
+    );
+    let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("globals"),
+        size: 32,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&ubuf, 0, bytemuck::cast_slice(&[32.0f32, 24.0, 0.0, 0.0]));
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fullrect-probe"),
+        source: wgpu::ShaderSource::Wgsl(fs.into()),
+    });
+    let probe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multiview_mask: None,
+        cache: None,
+    });
+    let bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &probe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ubuf, offset: 0, size: std::num::NonZero::new(32) }),
+        }],
+    });
+    let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &probe.get_bind_group_layout(1),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tex_view) }],
+    });
+    let render = |force: bool| -> Vec<u8> {
+        if force {
+            unsafe { std::env::set_var("RECWGPU_BATCH_FORCE", "1") };
+        } else {
+            unsafe { std::env::remove_var("RECWGPU_BATCH_FORCE") };
+        }
+        let (w, h) = (64u32, 48u32);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fullrect-pipe"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            multiview_mask: None,
+            cache: None,
+        });
+        unsafe { std::env::remove_var("RECWGPU_BATCH_FORCE") };
+        let verts: [f32; 12] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+        let vbuffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("verts"),
+            size: 48,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vbuffer, 0, bytemuck::cast_slice(&verts));
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg0, &[]);
+            pass.set_bind_group(1, &bg1, &[]);
+            pass.set_vertex_buffer(0, vbuffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        read_texture(&device, &queue, &target, w, h)
+    };
+    let scalar = render(false);
+    let batched = render(true);
+    let mut maxd = 0i32;
+    let mut at = 0usize;
+    for i in 0..scalar.len() {
+        let d = (scalar[i] as i32 - batched[i] as i32).abs();
+        if d > maxd {
+            maxd = d;
+            at = i;
+        }
+    }
+    assert!(maxd <= 8, "fullrect pipeline: max byte diff {maxd} at byte {at} (pixel {}, channel {}) batch={} scalar={}", at / 4, at % 4, batched[at], scalar[at]);
+}

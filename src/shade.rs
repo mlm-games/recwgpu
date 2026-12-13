@@ -933,11 +933,16 @@ fn execute_tile_batch(
         batch_in.clear();
         batch_in.resize(batch_jit.batch_in_slots(), 0);
         let lane_slots = scalar_jit.lane_slots();
+        let (uniform_first, uniform_words) = scalar_jit.uniform_slot_range();
         for slot in 0..in_slots {
             if slot < lane_slots {
                 for px in 0..4usize {
                     let w = scalar_packets[px * in_slots + slot] & 0xffff_ffff;
                     batch_in[slot * 4 + px / 2] |= w << ((px % 2) * 32);
+                }
+            } else if slot >= uniform_first && slot < uniform_first + uniform_words {
+                for px in 0..4usize {
+                    batch_in[uniform_first * 4 + px * uniform_words + (slot - uniform_first)] = scalar_packets[px * in_slots + slot];
                 }
             } else {
                 for px in 0..4usize {
