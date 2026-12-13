@@ -1299,6 +1299,25 @@ pub(crate) fn try_interval_fill(
     execute_once(ctx, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front, template)
 }
 
+pub(crate) fn execute_probe_no_deriv(
+    ctx: &DrawCtx,
+    verts: &[ScreenVert; 3],
+    bary: [f32; 3],
+    centre: &ScreenVert,
+    px: u32,
+    py: u32,
+    prim_index: u32,
+    front_facing: bool,
+    template: Option<&PacketTemplate>,
+) -> Option<FragOutcome> {
+    if ctx.frag.failed {
+        return None;
+    }
+    let setup = frag_setup(ctx)?;
+    let values = std::rc::Rc::new(NeighbourValues { x: None, y: None });
+    Some(execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Tile(values), template))
+}
+
 pub(crate) fn execute_once(
     ctx: &DrawCtx,
     verts: &[ScreenVert; 3],

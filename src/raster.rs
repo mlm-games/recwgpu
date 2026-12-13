@@ -791,6 +791,7 @@ pub(crate) struct FragPlan {
     pub(crate) packet_ops: Vec<PacketOp>,
     pub(crate) builtin_used: u16,
     pub(crate) capture_locations: Vec<u32>,
+    pub(crate) probe_no_deriv: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1680,6 +1681,25 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         }
         mask
     };
+    let probe_no_deriv = frag.jit.is_some()
+        && std::env::var("RECWGPU_APPROX_PROBES").as_deref() == Ok("1")
+        && {
+            let mut ok = true;
+            let mut scan = |arena: &Arena<Expression>| {
+                for (_, e) in arena.iter() {
+                    match e {
+                        Expression::ImageSample { .. } => ok = false,
+                        Expression::Derivative { axis, .. } if *axis != naga::ir::DerivativeAxis::Width => ok = false,
+                        _ => {}
+                    }
+                }
+            };
+            scan(&entry.function.expressions);
+            for (_, f) in fmodule.functions.iter() {
+                scan(&f.expressions);
+            }
+            ok
+        };
     FragPlan {
         shared: Some(shared),
         entry: Some((idx, Arc::new(entry.clone()))),
@@ -1701,6 +1721,7 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
             Some(keys) => capture_needed_locations(&fmodule, idx, keys),
             None => Vec::new(),
         },
+        probe_no_deriv,
     }
 }
 
@@ -2673,8 +2694,9 @@ fn probe_row_span(
     if x1 - x0 < 48 {
         return None;
     }
-    let fill_lo = x0 + 2;
-    let fill_hi = x1 - 2;
+    let inset = if ctx.frag.probe_no_deriv { 4 } else { 2 };
+    let fill_lo = x0 + inset;
+    let fill_hi = x1 - inset;
     let mid = (fill_lo + fill_hi) / 2;
     let q1 = fill_lo + (fill_hi - fill_lo) / 4;
     let q3 = fill_lo + (fill_hi - fill_lo) * 3 / 4;
@@ -2700,7 +2722,11 @@ fn probe_row_span(
                     } else if !ctx.frag.has_deriv || ctx.frag.tile_ok {
                         let bary = bary_at_pixel(verts, inv_area, px, py);
                         let centre = interp_screen(verts, bary);
-                        let o = execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template);
+                        let o = if ctx.frag.probe_no_deriv {
+                            crate::shade::execute_probe_no_deriv(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template)
+                        } else {
+                            execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template)
+                        };
                         if let Some(oc) = &o {
                             cache.push(((px, py), oc.clone()));
                         }
@@ -2792,8 +2818,18 @@ fn probe_row_span(
         let seg_lo = probes[bi];
         let seg_hi = probes[bj] + 1;
         if seg_hi - seg_lo >= 8 {
-            return Some(SpanFill::Solid { lo: seg_lo, hi: seg_hi, outcome: outcomes.into_iter().nth(bi).unwrap() });
+            let outcome = outcomes.into_iter().nth(bi).unwrap();
+            if ctx.frag.probe_no_deriv {
+                if seg_hi - seg_lo >= 12 {
+                    return Some(SpanFill::Solid { lo: seg_lo + 2, hi: seg_hi - 2, outcome });
+                }
+                return None;
+            }
+            return Some(SpanFill::Solid { lo: seg_lo, hi: seg_hi, outcome });
         }
+    }
+    if ctx.frag.probe_no_deriv {
+        return None;
     }
     if let Some(ds) = &ctx.pipeline.depth_stencil {
         let keep = |s: &wgpu::StencilFaceState| {

@@ -999,3 +999,65 @@ fn batch_fullrect_pipeline_matches_scalar() {
     }
     assert!(maxd <= 8, "fullrect pipeline: max byte diff {maxd} at byte {at} (pixel {}, channel {}) batch={} scalar={}", at / 4, at % 4, batched[at], scalar[at]);
 }
+
+#[test]
+fn probe_nd_dash_border_matches_true_probes() {
+    use repose_core::{Brush, Color, Px, Rect, Scene, SceneNode};
+    use repose_render_wgpu::offscreen::OffscreenRenderer;
+    let render = |approx: bool| -> Vec<u8> {
+        if approx {
+            unsafe { std::env::set_var("RECWGPU_APPROX_PROBES", "1") };
+        } else {
+            unsafe { std::env::remove_var("RECWGPU_APPROX_PROBES") };
+        }
+        let instance = recwgpu::new_instance_default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("probe-nd-dash"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .expect("device");
+        let mut off = OffscreenRenderer::from_device_with_adapter(device, queue, &adapter, 64, 48, 1).expect("offscreen");
+        let scene = Scene {
+            clear_color: Color::from_rgba(12, 14, 20, 255),
+            nodes: vec![
+                SceneNode::Rect {
+                    rect: Rect { x: 2.0, y: 2.0, w: 60.0, h: 44.0 },
+                    brush: Brush::Solid(Color::from_rgba(30, 33, 45, 255)),
+                    radius: [Px(8.0); 4],
+                },
+                SceneNode::Border {
+                    rect: Rect { x: 2.0, y: 2.0, w: 60.0, h: 44.0 },
+                    brush: Brush::Solid(Color::from_rgba(230, 120, 40, 255)),
+                    width: Px(2.0),
+                    radius: [Px(8.0); 4],
+                    dash: Some([Px(6.0), Px(4.0)]),
+                },
+            ],
+        };
+        let px = off.render_rgba(&scene, None).expect("render");
+        unsafe { std::env::remove_var("RECWGPU_APPROX_PROBES") };
+        px
+    };
+    let reference = render(false);
+    let approx = render(true);
+    let mut maxd = 0i32;
+    let mut gt16 = 0usize;
+    for i in 0..reference.len() {
+        let d = (reference[i] as i32 - approx[i] as i32).abs();
+        if d > 16 {
+            gt16 += 1;
+        }
+        maxd = maxd.max(d);
+    }
+    eprintln!("probe_nd dash: maxd={maxd} gt16_bytes={} of {}", gt16, reference.len());
+    assert!(maxd <= 160 && gt16 <= 400, "probe_nd dash exceeds documented bounds: maxd={maxd} gt16={gt16}");
+}
