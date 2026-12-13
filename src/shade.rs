@@ -1721,6 +1721,12 @@ fn sdist2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (dx * dx + dy * dy).sqrt() as f32
 }
 
+fn ssmooth_w(w: f32, x: f32, inv: f64) -> f32 {
+    let q = (x as f64 + w as f64) * inv;
+    let tt = if q < 0.0 { 0.0 } else if q > 1.0 { 1.0 } else { q };
+    ((tt * tt) * (3.0 - 2.0 * tt)) as f32
+}
+
 fn ssmooth(e0: f32, e1: f32, x: f32) -> f32 {
     let (e0, e1, x) = (e0 as f64, e1 as f64, x as f64);
     let q = (x - e0) / (e1 - e0);
@@ -1915,7 +1921,7 @@ fn shape_rect_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2])
     let (uny, _) = shape_unrot_half(p, posy);
     let dyv = shape_sdf_round_box(uny, half, &p.radii);
     let w = smx(sfwidth(d, dxv, dyv), 1e-4);
-    let alpha = 1.0 - ssmooth(-w, w, d);
+    let alpha = 1.0 - ssmooth_w(w, d, 1.0 / (2.0 * w as f64));
     let base = shape_eval_brush(p, shape_local(p, un, half));
     shape_premult(base, base[3] * alpha)
 }
@@ -1938,13 +1944,15 @@ fn shape_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 2
     let w0 = smx(sfwidth(d_outer, sdf_o(posx), sdf_o(posy)), 1e-4);
     let w1 = smx(sfwidth(d_inner, sdf_i(posx), sdf_i(posy)), 1e-4);
     let taps = [[-0.25f32, -0.25f32], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]];
+    let inv0 = 1.0 / (2.0 * w0 as f64);
+    let inv1 = 1.0 / (2.0 * w1 as f64);
     let mut ring_sum = 0.0f32;
     for tap in taps {
         let pt = [un[0] + tap[0] * w0, un[1] + tap[1] * w1];
         let d_o = shape_sdf_round_box(pt, half, radii_c);
         let d_i = shape_sdf_round_box(pt, half_inner, r_inner);
-        let c_o = 1.0 - ssmooth(-w0, w0, d_o);
-        let c_i = 1.0 - ssmooth(-w1, w1, d_i);
+        let c_o = 1.0 - ssmooth_w(w0, d_o, inv0);
+        let c_i = 1.0 - ssmooth_w(w1, d_i, inv1);
         ring_sum += smx(c_o - c_i, 0.0);
     }
     let ring = ring_sum * 0.25;
@@ -2011,9 +2019,13 @@ fn shape_border_block(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, p
     }
     let mut w0 = [0.0f32; 4];
     let mut w1 = [0.0f32; 4];
+    let mut inv0 = [0.0f64; 4];
+    let mut inv1 = [0.0f64; 4];
     for l in 0..4 {
         w0[l] = smx(sfwidth(d_o_c[l], d_o_x[l], d_o_y[l]), 1e-4);
         w1[l] = smx(sfwidth(d_i_c[l], d_i_x[l], d_i_y[l]), 1e-4);
+        inv0[l] = 1.0 / (2.0 * w0[l] as f64);
+        inv1[l] = 1.0 / (2.0 * w1[l] as f64);
     }
     let taps = [[-0.25f32, -0.25f32], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]];
     let mut ring_sum = [0.0f32; 4];
@@ -2025,8 +2037,8 @@ fn shape_border_block(p: &ShapeParams, verts: &[ScreenVert; 3], inv_area: f32, p
             let pt = [un[l][0] + tap[0] * w0[l], un[l][1] + tap[1] * w1[l]];
             let d_o = shape_sdf_round_box(pt, half, radii_c);
             let d_i = shape_sdf_round_box(pt, half_inner, r_inner);
-            let c_o = 1.0 - ssmooth(-w0[l], w0[l], d_o);
-            let c_i = 1.0 - ssmooth(-w1[l], w1[l], d_i);
+            let c_o = 1.0 - ssmooth_w(w0[l], d_o, inv0[l]);
+            let c_i = 1.0 - ssmooth_w(w1[l], d_i, inv1[l]);
             ring_sum[l] += smx(c_o - c_i, 0.0);
         }
     }
@@ -2069,7 +2081,7 @@ fn shape_ellipse_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy: [f32; 
     };
     let d = d_of(pos);
     let w = smx(sfwidth(d, d_of(posx), d_of(posy)), 1e-5);
-    let alpha = 1.0 - ssmooth(-w, w, d);
+    let alpha = 1.0 - ssmooth_w(w, d, 1.0 / (2.0 * w as f64));
     let u = shape_ellipse_unrot(p, pos);
     let local = [
         u[0] * p.ndc_to_px[0] + 0.5 * p.xywh[2] * p.ndc_to_px[0],
@@ -2088,7 +2100,7 @@ fn shape_ellipse_border_at(p: &ShapeParams, pos: [f32; 2], posx: [f32; 2], posy:
     let d = d_of(pos);
     let w = smx(slen2(d_of(posx) - d, d_of(posy) - d), 1e-5);
     let half = 0.5 * p.stroke * w;
-    let alpha = 1.0 - ssmooth(-w, w, d.abs() - half);
+    let alpha = 1.0 - ssmooth_w(w, d.abs() - half, 1.0 / (2.0 * w as f64));
     let u = shape_ellipse_unrot(p, pos);
     let local = [
         u[0] * p.ndc_to_px[0] + 0.5 * p.xywh[2] * p.ndc_to_px[0],
@@ -2103,7 +2115,11 @@ fn shape_pos_at(p: &ShapeParams, bary: [f32; 3]) -> [f32; 2] {
         let den = bary[0] + bary[1] + bary[2];
         return [0, 1].map(|c| {
             let num = bary[0] * p.pos_ndc[0][c] + bary[1] * p.pos_ndc[1][c] + bary[2] * p.pos_ndc[2][c];
-            if den != 0.0 { num / den } else { 0.0 }
+            if den != 0.0 {
+                num / den
+            } else {
+                0.0
+            }
         });
     }
     let den = bary[0] * p.quads_inv_ws[0] + bary[1] * p.quads_inv_ws[1] + bary[2] * p.quads_inv_ws[2];
