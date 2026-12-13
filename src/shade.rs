@@ -1393,6 +1393,77 @@ fn blend_write(
     if tex::is_depth(tex.format) || tex::is_stencil(tex.format) {
         return;
     }
+    // Fast sRGB path: premultiplied src-over / additive blended in linear
+    // space with LUT decode/encode, matching the generic path below.
+    if matches!(tex.format, wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb)
+        && target_state.write_mask == wgpu::ColorWrites::ALL
+    {
+        if let Some(blend) = &target_state.blend {
+            let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
+                && blend.color.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::OneMinusSrcAlpha
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            let is_plus = blend.color.src_factor == wgpu::BlendFactor::One
+                && blend.color.dst_factor == wgpu::BlendFactor::One
+                && blend.color.operation == wgpu::BlendOperation::Add
+                && blend.alpha.src_factor == wgpu::BlendFactor::One
+                && blend.alpha.dst_factor == wgpu::BlendFactor::One
+                && blend.alpha.operation == wgpu::BlendOperation::Add;
+            if is_premult || is_plus {
+                fn srgb_byte_table() -> &'static [f32; 256] {
+                    static TABLE: std::sync::OnceLock<Box<[f32; 256]>> = std::sync::OnceLock::new();
+                    TABLE.get_or_init(|| {
+                        let mut t = Box::new([0.0f32; 256]);
+                        for (i, slot) in t.iter_mut().enumerate() {
+                            *slot = tex::srgb_to_linear(i as f32 / 255.0);
+                        }
+                        t
+                    })
+                }
+                let table = srgb_byte_table();
+                let Some(level) = tex.level(target.mip) else { return };
+                let off = tex::texel_offset(tex, target.mip, px, py, target.layer);
+                let bgra = tex.format == wgpu::TextureFormat::Bgra8UnormSrgb;
+                let compute = |dst_px: [u8; 4]| -> [u8; 4] {
+                    let (dr, dg, db, da) = if bgra {
+                        (table[dst_px[2] as usize], table[dst_px[1] as usize], table[dst_px[0] as usize], dst_px[3] as f32 / 255.0)
+                    } else {
+                        (table[dst_px[0] as usize], table[dst_px[1] as usize], table[dst_px[2] as usize], dst_px[3] as f32 / 255.0)
+                    };
+                    let (or_, og, ob, oa) = if is_premult {
+                        let sa = color[3];
+                        let ia = 1.0 - sa;
+                        (color[0] * sa + dr * ia, color[1] * sa + dg * ia, color[2] * sa + db * ia, color[3] + da * ia)
+                    } else {
+                        (color[0] + dr, color[1] + dg, color[2] + db, color[3] + da)
+                    };
+                    let enc = |x: f32| (tex::linear_to_srgb(x).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let enca = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    if bgra {
+                        [enc(ob), enc(og), enc(or_), enca(oa)]
+                    } else {
+                        [enc(or_), enc(og), enc(ob), enca(oa)]
+                    }
+                };
+                if let Some((base, len)) = tex::band_acquire_write(level, py) {
+                    if off + 4 <= len {
+                        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
+                        let dst_px: [u8; 4] = data[off..off + 4].try_into().unwrap();
+                        data[off..off + 4].copy_from_slice(&compute(dst_px));
+                    }
+                    return;
+                }
+                let mut data = level.data.lock().unwrap();
+                if off + 4 <= data.len() {
+                    let dst_px: [u8; 4] = data[off..off + 4].try_into().unwrap();
+                    data[off..off + 4].copy_from_slice(&compute(dst_px));
+                }
+                return;
+            }
+        }
+    }
     // Fast u8 paths (non-sRGB unorm only): premultiplied src-over and additive.
     if matches!(tex.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm)
         && target_state.write_mask == wgpu::ColorWrites::ALL
