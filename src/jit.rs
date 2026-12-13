@@ -5601,6 +5601,100 @@ mod vector_spike_tests {
     }
 
     #[test]
+    fn batch4_smoke_shader_matches_scalar() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.p = pos; return o;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                let d = length(in.p * vec2<f32>(32.0, 24.0)) - 8.0;
+                let w = fwidth(d);
+                let a = 1.0 - smoothstep(-w, w, d);
+                return vec4<f32>(1.0 * a, 0.0, 0.0, a);
+            }
+        "#;
+        let module = naga::front::wgsl::parse_str(SRC).expect("parse wgsl");
+        let entry_idx = module
+            .entry_points
+            .iter()
+            .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == "fs_main")
+            .expect("fragment entry");
+        let deriv_operand = module.entry_points[entry_idx]
+            .function
+            .expressions
+            .iter()
+            .find_map(|(_, e)| match e {
+                naga::ir::Expression::Derivative { expr, .. } => Some(expr.index()),
+                _ => None,
+            })
+            .expect("derivative operand");
+        let capture_keys: std::collections::HashSet<(u8, usize, usize)> =
+            std::collections::HashSet::from([(0u8, entry_idx, deriv_operand)]);
+        let scalar = crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
+        let batch = crate::jit::compile_entry_batch(&module, entry_idx, &capture_keys).expect("batch compile");
+        let ps: [(f32, f32); 4] = [(0.0, 0.0), (0.03125, 0.0), (0.0, 0.0416667), (0.03125, 0.0416667)];
+        let d_of = |p: (f32, f32)| -> f32 {
+            let x = p.0 * 32.0;
+            let y = p.1 * 24.0;
+            (x * x + y * y).sqrt() - 8.0
+        };
+        let mut scalar_out = Vec::new();
+        for &p in &ps {
+            let arg = Val::Struct(vec![
+                Val::Vec(vec![Val::F32(p.0), Val::F32(p.1), Val::F32(0.0), Val::F32(1.0)]),
+                Val::Vec(vec![Val::F32(p.0), Val::F32(p.1)]),
+            ]);
+            let dx = d_of((p.0 + 0.03125, p.1));
+            let dy = d_of((p.0, p.1 + 0.0416667));
+            let xm = vec![((0u8, entry_idx, deriv_operand), Val::F32(dx))];
+            let ym = vec![((0u8, entry_idx, deriv_operand), Val::F32(dy))];
+            let (result, killed, _) = scalar.invoke(&[arg], Some((&xm, &ym)));
+            assert!(!killed);
+            let elems = result.expect("scalar result").flat_scalars();
+            scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
+        }
+        // batch packet: lanes [pos(4), p(2), deriv_x, deriv_y, presence, use_neighbour]
+        let mut in_packet = vec![0u64; batch.batch_in_slots()];
+        let mut pack_lane = |in_packet: &mut [u64], lane: usize, values: [f32; 4]| {
+            for (px, v) in values.iter().enumerate() {
+                in_packet[lane * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+            }
+        };
+        for (px, &p) in ps.iter().enumerate() {
+            let vals = [p.0, p.1, 0.0, 1.0, p.0, p.1];
+            for (lane, v) in vals.iter().enumerate() {
+                in_packet[lane * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+            }
+            let _ = pack_lane;
+        }
+        let dxs: [f32; 4] = std::array::from_fn(|i| d_of((ps[i].0 + 0.03125, ps[i].1)));
+        let dys: [f32; 4] = std::array::from_fn(|i| d_of((ps[i].0, ps[i].1 + 0.0416667)));
+        for (px, v) in dxs.iter().enumerate() {
+            in_packet[6 * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+        }
+        for (px, v) in dys.iter().enumerate() {
+            in_packet[7 * 2 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
+        }
+        for slot in [8usize, 9] {
+            in_packet[slot * 2] = 0x0000_0001_0000_0001;
+            in_packet[slot * 2 + 1] = 0x0000_0001_0000_0001;
+        }
+        let mut out_packet = vec![0u64; batch.batch_out_slots()];
+        let killed = batch.run_batch4(&in_packet, &mut out_packet);
+        assert!(!killed);
+        let outcomes = batch.outcome_from_packet_batch(&out_packet);
+        for px in 0..4 {
+            let got = outcomes[px].colors[0].1;
+            for i in 0..4 {
+                let want = scalar_out[px][i];
+                let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
+                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+            }
+        }
+    }
+
+    #[test]
     fn batch4_matches_scalar() {
         const SRC: &str = r#"
             struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32> };
