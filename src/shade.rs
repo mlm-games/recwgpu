@@ -1334,7 +1334,12 @@ pub(crate) fn solid_span_depth_ok(ctx: &DrawCtx, depth_target: Option<&TargetInf
                 && s.depth_fail_op == wgpu::StencilOperation::Keep
         };
         if !(keep(&ds.stencil.front) && keep(&ds.stencil.back)) {
-            return false;
+            // Non-Keep ops are span-safe only when the compare always passes
+            // (so pass_op applies uniformly) and depth never writes.
+            let always = ds.stencil.front.compare == wgpu::CompareFunction::Always && ds.stencil.back.compare == wgpu::CompareFunction::Always;
+            if !always || ds.depth_write_enabled.unwrap_or(false) {
+                return false;
+            }
         }
         if ds.stencil.front.compare != ds.stencil.back.compare {
             return false;
@@ -1647,6 +1652,7 @@ pub(crate) fn shade_solid_span(
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
     occlusion_counter: &Arc<AtomicU64>,
+    front_facing: bool,
 ) {
     if outcome.killed || outcome.failed || x1 <= x0 {
         return;
@@ -1671,6 +1677,18 @@ pub(crate) fn shade_solid_span(
         }
     }
     occlusion_counter.fetch_add(runs.iter().map(|(a, b)| (*b - *a) as u64).sum(), Ordering::Relaxed);
+    if let (Some(dt), Some(ds)) = (depth_target, pipeline.depth_stencil.as_ref()) {
+        if tex::is_stencil(dt.tex.format) {
+            let face = if front_facing { &ds.stencil.front } else { &ds.stencil.back };
+            if face.pass_op != wgpu::StencilOperation::Keep {
+                let refr = ctx.stencil_reference;
+                let write_mask = ds.stencil.write_mask;
+                for &(rx0, rx1) in &runs {
+                    apply_stencil_op_span(dt, refr, write_mask, face.pass_op, rx0, rx1, py);
+                }
+            }
+        }
+    }
     let Some(frag) = &pipeline.fragment else { return };
     // Transparent-zero outcome under premultiplied/plus blending leaves
     // the destination untouched: skip the span blend entirely.
@@ -1771,6 +1789,33 @@ fn depth_stencil_test(
         tex::depth_write(tex, mip, px, py, layer, biased);
     }
     true
+}
+
+fn apply_stencil_op_span(target: &TargetInfo, reference: u32, write_mask: u32, op: wgpu::StencilOperation, x0: u32, x1: u32, py: u32) {
+    use wgpu::StencilOperation::*;
+    let (texel, soff) = match target.tex.format {
+        wgpu::TextureFormat::Stencil8 => (1usize, 0usize),
+        wgpu::TextureFormat::Depth32FloatStencil8 => (8, 4),
+        wgpu::TextureFormat::Depth24PlusStencil8 => (4, 0),
+        _ => return,
+    };
+    with_texel_segment(target, x0, x1, py, |seg| {
+        for chunk in seg.chunks_exact_mut(texel) {
+            let stored = chunk[soff] as u32;
+            let result = match op {
+                Keep => stored,
+                Zero => 0,
+                Replace => reference,
+                IncrementWrap => stored.wrapping_add(1) & 0xff,
+                DecrementWrap => stored.wrapping_sub(1) & 0xff,
+                IncrementClamp => (stored + 1).min(0xff),
+                DecrementClamp => stored.saturating_sub(1),
+                Invert => (!stored) & 0xff,
+            };
+            let combined = (stored & !write_mask) | (result & write_mask);
+            chunk[soff] = combined as u8;
+        }
+    });
 }
 
 fn apply_stencil_op(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, op: wgpu::StencilOperation, stored: u32, reference: u32, write_mask: u32) {

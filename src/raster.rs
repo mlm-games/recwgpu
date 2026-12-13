@@ -1309,7 +1309,21 @@ fn compute_probe_span(module: &Module) -> bool {
     for (_, f) in module.functions.iter() {
         scan(&f.expressions);
     }
-    has_saturate
+    if has_saturate {
+        return true;
+    }
+    fn block_has_kill(block: &naga::ir::Block) -> bool {
+        use naga::ir::Statement as St;
+        block.iter().any(|stmt| match stmt {
+            St::Kill => true,
+            St::Block(b) => block_has_kill(b),
+            St::If { accept, reject, .. } => block_has_kill(accept) || block_has_kill(reject),
+            St::Loop { body, continuing, .. } => block_has_kill(body) || block_has_kill(continuing),
+            St::Switch { cases, .. } => cases.iter().any(|c| block_has_kill(&c.body)),
+            _ => false,
+        })
+    }
+    module.entry_points.iter().any(|e| block_has_kill(&e.function.body)) || module.functions.iter().any(|(_, f)| block_has_kill(&f.body))
 }
 
 pub(crate) fn analyze_fragment(
@@ -2781,6 +2795,16 @@ fn probe_row_span(
             return Some(SpanFill::Solid { lo: seg_lo, hi: seg_hi, outcome: outcomes.into_iter().nth(bi).unwrap() });
         }
     }
+    if let Some(ds) = &ctx.pipeline.depth_stencil {
+        let keep = |s: &wgpu::StencilFaceState| {
+            s.fail_op == wgpu::StencilOperation::Keep
+                && s.pass_op == wgpu::StencilOperation::Keep
+                && s.depth_fail_op == wgpu::StencilOperation::Keep
+        };
+        if !(keep(&ds.stencil.front) && keep(&ds.stencil.back)) {
+            return None;
+        }
+    }
     static AFFINE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *AFFINE_DISABLED.get_or_init(|| std::env::var("RECWGPU_DISABLE_AFFINE").as_deref() == Ok("1")) {
         return None;
@@ -2889,7 +2913,7 @@ fn rasterize_triangle_band(
             return;
         }
         for (py, x0, x1) in spans {
-            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
         }
         return;
     }
@@ -2906,7 +2930,7 @@ fn rasterize_triangle_band(
                 if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed) {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
-                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
                         }
                     }
                     return;
@@ -2922,7 +2946,7 @@ fn rasterize_triangle_band(
             if ctx.frag.interval_ok && x1 - x0 >= 48 {
                 if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref()) {
                     if !outcome.killed {
-                        shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+                        shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
                     }
                     continue;
                 }
@@ -2938,7 +2962,7 @@ fn rasterize_triangle_band(
                 Some(SpanFill::Solid { lo: fill_lo, hi: fill_hi, outcome }) => {
                     legacy_row(x0, fill_lo, py, &verts);
                     if !outcome.killed {
-                        shade_solid_span(ctx, &verts, &outcome, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter);
+                        shade_solid_span(ctx, &verts, &outcome, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
                     }
                     legacy_row(fill_hi, x1, py, &verts);
                 }
@@ -2967,7 +2991,7 @@ fn rasterize_triangle_band(
                 if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed) {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
-                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
+                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
                         }
                     }
                     return;
@@ -3032,7 +3056,7 @@ fn rasterize_triangle_band(
                         if outcome.killed {
                             continue;
                         }
-                        shade_solid_span(ctx, &verts, &outcome, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter);
+                        shade_solid_span(ctx, &verts, &outcome, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter, front_is_front);
                     }
                     Some(SpanFill::Affine { lo: flo, hi: fhi, xa, xb, a, b }) => {
                         shade_affine_span(ctx, &verts, &a, &b, xa, xb, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter);
