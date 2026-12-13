@@ -2246,7 +2246,14 @@ fn shape_compute(p: &ShapeParams, verts: &[ScreenVert; 3], bary: [f32; 3], px: u
             [g[0] * p.color0[0] * a, g[1] * p.color0[1] * a, g[2] * p.color0[2] * a, a]
         } else {
             let gamma = p.text_gamma;
-            let cov = sclamp(g[0], 0.0, 1.0).powf(gamma);
+            let clamped = sclamp(g[0], 0.0, 1.0);
+            let cov = if clamped == 0.0 {
+                0.0
+            } else if clamped == 1.0 {
+                1.0
+            } else {
+                clamped.powf(gamma)
+            };
             let a = cov * p.color0[3];
             [p.color0[0] * a, p.color0[1] * a, p.color0[2] * a, a]
         };
@@ -2616,6 +2623,20 @@ fn with_texel_segment<F: FnOnce(&mut [u8])>(target: &TargetInfo, x0: u32, x1: u3
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fill_span_pattern(seg: &mut [u8], px: [u8; 4]) {
+    let mut pat = [0u8; 16];
+    for c in pat.chunks_exact_mut(4) {
+        c.copy_from_slice(&px);
+    }
+    let mut chunks = seg.chunks_exact_mut(16);
+    for c in &mut chunks {
+        c.copy_from_slice(&pat);
+    }
+    for c in chunks.into_remainder().chunks_exact_mut(4) {
+        c.copy_from_slice(&px);
+    }
+}
+
 fn blend_span_write(
     target: &TargetInfo,
     target_state: &wgpu::ColorTargetState,
@@ -2652,11 +2673,7 @@ fn blend_span_write(
                 } else {
                     [enc_lin(color[0]), enc_lin(color[1]), enc_lin(color[2]), enca(color[3])]
                 };
-                with_texel_segment(target, x0, x1, py, |seg| {
-                    for chunk in seg.chunks_exact_mut(4) {
-                        chunk.copy_from_slice(&src_px);
-                    }
-                });
+                with_texel_segment(target, x0, x1, py, |seg| fill_span_pattern(seg, src_px));
                 return;
             }
             Some(blend) => {
@@ -2678,11 +2695,7 @@ fn blend_span_write(
                     } else {
                         [enc_lin(color[0]), enc_lin(color[1]), enc_lin(color[2]), 255]
                     };
-                    with_texel_segment(target, x0, x1, py, |seg| {
-                        for chunk in seg.chunks_exact_mut(4) {
-                            chunk.copy_from_slice(&src_px);
-                        }
-                    });
+                    with_texel_segment(target, x0, x1, py, |seg| fill_span_pattern(seg, src_px));
                     return;
                 }
                 if is_premult || is_plus {
@@ -2735,11 +2748,7 @@ fn blend_span_write(
     };
     match &target_state.blend {
         None => {
-            with_texel_segment(target, x0, x1, py, |seg| {
-                for chunk in seg.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&src_px);
-                }
-            });
+            with_texel_segment(target, x0, x1, py, |seg| fill_span_pattern(seg, src_px));
         }
         Some(blend) => {
             let is_premult = blend.color.src_factor == wgpu::BlendFactor::SrcAlpha
@@ -2758,9 +2767,7 @@ fn blend_span_write(
                 let mode = if is_premult { crate::blend::U8Blend::SrcOverPremult } else { crate::blend::U8Blend::Plus };
                 with_texel_segment(target, x0, x1, py, |seg| {
                     let mut src_chunk = [0u8; 256];
-                    for chunk in src_chunk.chunks_exact_mut(4) {
-                        chunk.copy_from_slice(&src_px);
-                    }
+                    fill_span_pattern(&mut src_chunk, src_px);
                     for dst_chunk in seg.chunks_mut(256) {
                         let n = dst_chunk.len();
                         crate::blend::blend_span(dst_chunk, &src_chunk[..n], mode);
