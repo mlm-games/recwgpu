@@ -328,6 +328,26 @@ impl<'a> JitArgCtx<'a> {
     }
 }
 
+pub(crate) struct PacketTemplate {
+    words: Vec<u64>,
+    constant_end: Vec<usize>,
+}
+
+pub(crate) fn build_packet_template(ctx: &DrawCtx, setup: &FragSetup, verts: &[ScreenVert; 3], prim_index: u32, front_facing: bool) -> Option<PacketTemplate> {
+    let jit = ctx.frag.jit.as_ref()?;
+    if ctx.frag.packet_ops.is_empty() {
+        return None;
+    }
+    let mut words = vec![0u64; jit.total_in_slots()];
+    let mut constant_end: Vec<usize> = Vec::with_capacity(ctx.frag.packet_ops.len());
+    let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
+    build_jit_packet(ctx, setup, verts, [1.0, 0.0, 0.0], &verts[0], 0, 0, prim_index, front_facing, area.abs() < 1e-12, &mut words, None, Some(&mut constant_end));
+    if constant_end.len() != ctx.frag.packet_ops.len() {
+        return None;
+    }
+    Some(PacketTemplate { words, constant_end })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_jit_packet(
     ctx: &DrawCtx,
@@ -341,12 +361,20 @@ fn build_jit_packet(
     front_facing: bool,
     degenerate: bool,
     packet: &mut [u64],
+    template: Option<&PacketTemplate>,
+    record: Option<&mut Vec<usize>>,
 ) {
     let _jit = ctx.frag.jit.as_ref().expect("jit present");
-    build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate);
-    if let Some(jit) = &ctx.frag.jit {
-        jit.write_uniform_snapshot(packet, ctx.frag.uniform_snapshot.0, &ctx.frag.uniform_snapshot.1);
-        jit.write_handles(packet, &ctx.frag.handle_ptrs);
+    if let Some(t) = template {
+        let n = t.words.len().min(packet.len());
+        packet[..n].copy_from_slice(&t.words[..n]);
+    }
+    build_jit_packet_with(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, packet, degenerate, template, record);
+    if template.is_none() {
+        if let Some(jit) = &ctx.frag.jit {
+            jit.write_uniform_snapshot(packet, ctx.frag.uniform_snapshot.0, &ctx.frag.uniform_snapshot.1);
+            jit.write_handles(packet, &ctx.frag.handle_ptrs);
+        }
     }
 }
 
@@ -363,6 +391,8 @@ fn build_jit_packet_with(
     front_facing: bool,
     packet: &mut [u64],
     degenerate: bool,
+    template: Option<&PacketTemplate>,
+    mut record: Option<&mut Vec<usize>>,
 ) {
     let jit = ctx.frag.jit.as_ref().expect("jit present");
     let used = ctx.frag.builtin_used;
@@ -467,7 +497,14 @@ fn build_jit_packet_with(
         }
         return;
     }
-    for op in &ctx.frag.packet_ops {
+    for (oi, op) in ctx.frag.packet_ops.iter().enumerate() {
+        if let Some(t) = template {
+            if t.constant_end[oi] != usize::MAX {
+                pos = t.constant_end[oi];
+                continue;
+            }
+        }
+        let mut record_end = usize::MAX;
         match *op {
             crate::raster::PacketOp::Varying { location, perspective, flat_interp, lanes } => {
                 let idx = verts[0].clip.varyings.iter().position(|(l, _)| *l == location);
@@ -479,8 +516,12 @@ fn build_jit_packet_with(
                         || matches!(va, Val::I32(_) | Val::U32(_) | Val::I64(_) | Val::U64(_) | Val::Bool(_));
                     let written = write_interp_slots(&mut packet[pos..], va, vb, vc, bary, actx.inv_ws, perspective, is_flat);
                     pos += written;
+                    if is_flat || (val_eq(va, vb) && val_eq(va, vc)) {
+                        record_end = pos;
+                    }
                 } else {
                     pos += lanes;
+                    record_end = pos;
                 }
             }
             crate::raster::PacketOp::Builtin(kind) => {
@@ -499,10 +540,17 @@ fn build_jit_packet_with(
                 let end = (pos + slots.len()).min(packet.len());
                 packet[pos..end].copy_from_slice(&slots[..end - pos]);
                 pos = end;
+                if matches!(kind, crate::raster::BuiltinSlot::Front | crate::raster::BuiltinSlot::Prim | crate::raster::BuiltinSlot::Zero | crate::raster::BuiltinSlot::Mask | crate::raster::BuiltinSlot::Point) {
+                    record_end = pos;
+                }
             }
             crate::raster::PacketOp::Skip(n) => {
                 pos += n;
+                record_end = pos;
             }
+        }
+        if let Some(rec) = record.as_mut() {
+            rec.push(record_end);
         }
     }
 }
@@ -523,6 +571,7 @@ fn execute_fragment(
     prim_index: u32,
     front_facing: bool,
     mode: &ExecMode,
+    template: Option<&PacketTemplate>,
 ) -> FragOutcome {
     let fmodule = &setup.fmodule;
     let fentry = &setup.fentry;
@@ -591,7 +640,7 @@ fn execute_fragment(
             let (inp, outp) = &mut *g;
             inp.clear();
             inp.resize(jit.total_in_slots(), 0);
-            build_jit_packet(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, area_for_interp < 1e-12, inp);
+            build_jit_packet(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, area_for_interp < 1e-12, inp, template, None);
             match mode {
                 ExecMode::Tile(values) => {
                     let empty: Vec<(CaptureKey, Val)> = Vec::new();
@@ -618,10 +667,10 @@ fn execute_fragment(
     }
     if matches!(mode, ExecMode::Legacy) && ctx.frag.jit.is_some() && ctx.frag.has_deriv && area_for_interp >= 1e-12 && ctx.frag.tile_ok {
         let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
-        let x_map = capture_only_map(ctx, setup, verts, px as i64 + 1, py as i64, prim_index, front_facing, &mut outside);
-        let y_map = capture_only_map(ctx, setup, verts, px as i64, py as i64 + 1, prim_index, front_facing, &mut outside);
+        let x_map = capture_only_map(ctx, setup, verts, px as i64 + 1, py as i64, prim_index, front_facing, template, &mut outside);
+        let y_map = capture_only_map(ctx, setup, verts, px as i64, py as i64 + 1, prim_index, front_facing, template, &mut outside);
         let values = std::rc::Rc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
-        return execute_fragment(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Tile(values));
+        return execute_fragment(ctx, setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Tile(values), template);
     }
     let jit_attempt: Option<(Option<Val>, bool, Vec<(CaptureKey, Val)>)> = None;
     let legacy_neighbour = if jit_attempt.is_none() && matches!(mode, ExecMode::Legacy) && ctx.frag.has_deriv && area_for_interp >= 1e-12 {
@@ -768,6 +817,7 @@ pub(crate) fn shade_and_write(
     depth_target: Option<&TargetInfo>,
     occlusion_counter: &Arc<AtomicU64>,
     front_facing: bool,
+    template: Option<&PacketTemplate>,
 ) {
     let scissor = ctx.scissor;
     if px < scissor.0 || py < scissor.1 || px >= scissor.0 + scissor.2 || py >= scissor.1 + scissor.3 {
@@ -790,7 +840,7 @@ pub(crate) fn shade_and_write(
         return;
     }
     let Some(setup) = frag_setup(ctx) else { return };
-    let outcome = execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy);
+    let outcome = execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy, template);
     write_fragment(ctx, verts, &outcome, px, py, centre.depth01, front_facing, targets, depth_target, occlusion_counter);
 }
 
@@ -810,6 +860,7 @@ fn capture_only_map(
     py: i64,
     prim_index: u32,
     front_facing: bool,
+    template: Option<&PacketTemplate>,
     outside: &mut Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)>,
 ) -> std::rc::Rc<Vec<(CaptureKey, Val)>> {
     if let Some((_, found)) = outside.iter().find(|(k, _)| *k == (px, py)) {
@@ -825,7 +876,7 @@ fn capture_only_map(
         ndc: [0.0, 0.0],
         clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
     };
-    let outcome = execute_fragment(ctx, setup, verts, bary, &centre, px.max(0) as u32, py.max(0) as u32, prim_index, front_facing, &ExecMode::CaptureOnly);
+    let outcome = execute_fragment(ctx, setup, verts, bary, &centre, px.max(0) as u32, py.max(0) as u32, prim_index, front_facing, &ExecMode::CaptureOnly, template);
     let map = std::rc::Rc::new(outcome.captures);
     outside.push(((px, py), map.clone()));
     map
@@ -839,6 +890,7 @@ pub(crate) fn execute_tile(
     pixels: &[Option<TilePixel>; 4],
     prim_index: u32,
     front_facing: bool,
+    template: Option<&PacketTemplate>,
 ) -> [Option<FragOutcome>; 4] {
     let mut outcomes: [Option<FragOutcome>; 4] = [None, None, None, None];
     let mut caps: [Option<std::rc::Rc<Vec<(CaptureKey, Val)>>>; 4] = [None, None, None, None];
@@ -857,12 +909,12 @@ pub(crate) fn execute_tile(
             }
             let mx = pix.px as i64 + (mate_dx - dx);
             let my = pix.py as i64 + (mate_dy - dy);
-            capture_only_map(ctx, setup, verts, mx, my, prim_index, front_facing, outside)
+            capture_only_map(ctx, setup, verts, mx, my, prim_index, front_facing, template, outside)
         };
         let x_map = resolve(dx + 1, dy, &mut outside);
         let y_map = resolve(dx, dy + 1, &mut outside);
         let values = std::rc::Rc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
-        let mut outcome = execute_fragment(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, &ExecMode::Tile(values));
+        let mut outcome = execute_fragment(ctx, setup, verts, pix.bary, &pix.centre, pix.px, pix.py, prim_index, front_facing, &ExecMode::Tile(values), template);
         if idx != 0 {
             caps[idx] = Some(std::rc::Rc::new(std::mem::take(&mut outcome.captures)));
         }
@@ -881,9 +933,10 @@ pub(crate) fn shade_quad_tile(
     targets: &[Option<TargetInfo>],
     depth_target: Option<&TargetInfo>,
     occlusion_counter: &Arc<AtomicU64>,
+    template: Option<&PacketTemplate>,
 ) {
     let Some(setup) = frag_setup(ctx) else { return };
-    let outcomes = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_facing);
+    let outcomes = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_facing, template);
     for idx in 0..4 {
         let Some(pix) = pixels[idx].as_ref() else { continue };
         if let Some(outcome) = outcomes[idx].as_ref() {
@@ -945,6 +998,7 @@ pub(crate) fn try_interval_fill(
     exec_py: i32,
     prim_index: u32,
     front_is_front: bool,
+    template: Option<&PacketTemplate>,
 ) -> Option<FragOutcome> {
     let setup = frag_setup(ctx)?;
     let varying_slices: [&[(u32, Val)]; 3] = [
@@ -973,8 +1027,8 @@ pub(crate) fn try_interval_fill(
     }
     if ctx.frag.jit.is_some() {
         let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
-        let x_map = capture_only_map(ctx, &setup, verts, exec_px as i64 + 1, exec_py as i64, prim_index, front_is_front, &mut outside);
-        let y_map = capture_only_map(ctx, &setup, verts, exec_px as i64, exec_py as i64 + 1, prim_index, front_is_front, &mut outside);
+        let x_map = capture_only_map(ctx, &setup, verts, exec_px as i64 + 1, exec_py as i64, prim_index, front_is_front, template, &mut outside);
+        let y_map = capture_only_map(ctx, &setup, verts, exec_px as i64, exec_py as i64 + 1, prim_index, front_is_front, template, &mut outside);
         let values = std::rc::Rc::new(NeighbourValues { x: Some(x_map), y: Some(y_map) });
         let (bary, _) = bary_at(verts, exec_px as f32 + 0.5, exec_py as f32 + 0.5);
         let (_, _, depth, den) = centre_at(verts, bary);
@@ -986,7 +1040,7 @@ pub(crate) fn try_interval_fill(
             ndc: [0.0, 0.0],
             clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
         };
-        return Some(execute_fragment(ctx, &setup, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front, &ExecMode::Tile(values)));
+        return Some(execute_fragment(ctx, &setup, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front, &ExecMode::Tile(values), template));
     }
     let (bary, _) = bary_at(verts, exec_px as f32 + 0.5, exec_py as f32 + 0.5);
     let (_, _, depth, den) = centre_at(verts, bary);
@@ -998,7 +1052,7 @@ pub(crate) fn try_interval_fill(
         ndc: [0.0, 0.0],
         clip: crate::raster::ClipVert { pos: verts[0].clip.pos, varyings: crate::raster::empty_varyings() },
     };
-    execute_once(ctx, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front)
+    execute_once(ctx, verts, bary, &centre, exec_px as u32, exec_py as u32, prim_index, front_is_front, template)
 }
 
 pub(crate) fn execute_once(
@@ -1010,12 +1064,13 @@ pub(crate) fn execute_once(
     py: u32,
     prim_index: u32,
     front_facing: bool,
+    template: Option<&PacketTemplate>,
 ) -> Option<FragOutcome> {
     if ctx.frag.failed {
         return None;
     }
     let setup = frag_setup(ctx)?;
-    Some(execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy))
+    Some(execute_fragment(ctx, &setup, verts, bary, centre, px, py, prim_index, front_facing, &ExecMode::Legacy, template))
 }
 
 pub(crate) fn solid_span_depth_ok(ctx: &DrawCtx, depth_target: Option<&TargetInfo>) -> bool {

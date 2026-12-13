@@ -1184,15 +1184,18 @@ fn rasterize_one(
                 }
             }
             let arr = [sv.clone(), sv.clone(), sv.clone()];
+            let template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &arr, prim.prim_index, true));
             shade_and_write(
                 state, ctx,
                 &arr, [1.0, 0.0, 0.0], sv,
-                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true,
+                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true, template.as_ref(),
             );
         }
         PrimKind::Line(sa, sb) => {
             let a = &sa.clip;
             let b = &sb.clip;
+            let line_arr = [sa.clone(), sb.clone(), sa.clone()];
+            let template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &line_arr, prim.prim_index, false));
             let n = ((sa.x - sb.x).abs().max((sa.y - sb.y).abs()).ceil() as i32).max(1);
             for i in 0..=n {
                 let t = i as f32 / n as f32;
@@ -1212,7 +1215,7 @@ fn rasterize_one(
                 shade_and_write(
                     state, ctx,
                     &arr, [1.0 - t, t, 0.0], &s,
-                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false,
+                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false, template.as_ref(),
                 );
             }
         }
@@ -2346,6 +2349,7 @@ fn probe_row_span(
     prim_index: u32,
     front_is_front: bool,
     cache: &mut Vec<((i32, i32), FragOutcome)>,
+    template: Option<&PacketTemplate>,
 ) -> Option<(i32, i32, FragOutcome)> {
     if x1 - x0 < 48 {
         return None;
@@ -2380,7 +2384,7 @@ fn probe_row_span(
                             let bary = bary_at_pixel(verts, inv_area, px + dx, py + dy);
                             pixels[i] = Some(TilePixel { px: (px + dx) as u32, py: (py + dy) as u32, bary, centre: interp_screen(verts, bary) });
                         }
-                        let outs = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front);
+                        let outs = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front, template);
                         for (oi, o) in outs.iter().enumerate() {
                             if let (Some(o), Some(tp)) = (o, &pixels[oi]) {
                                 cache.push(((tp.px as i32, tp.py as i32), o.clone()));
@@ -2423,7 +2427,7 @@ fn probe_row_span(
         for &px in &probes {
             let bary = bary_at_pixel(verts, inv_area, px, py);
             let centre = interp_screen(verts, bary);
-            match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front) {
+            match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template) {
                 Some(o) => {
                     if o.killed {
                         any_killed = true;
@@ -2492,6 +2496,7 @@ fn rasterize_triangle_band(
         return;
     }
     let inv_area = 1.0 / area;
+    let packet_template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &verts, prim_index, front_is_front));
     if ctx.frag.solid && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
         let mut spans: Vec<(i32, i32, i32)> = Vec::new();
         for py in min_y..max_y {
@@ -2505,7 +2510,7 @@ fn rasterize_triangle_band(
         let (py0, x00, _) = spans[0];
         let bary0 = bary_at_pixel(&verts, inv_area, x00, py0);
         let centre0 = interp_screen(&verts, bary0);
-        let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front) else {
+        let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front, packet_template.as_ref()) else {
             return;
         };
         if outcome.killed || outcome.failed {
@@ -2526,7 +2531,7 @@ fn rasterize_triangle_band(
                 }
             }
             if let Some((fpy, fx0)) = first {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front).filter(|o| !o.killed) {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed) {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
                             shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
@@ -2543,7 +2548,7 @@ fn rasterize_triangle_band(
             }
             let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
             if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front) {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref()) {
                     if !outcome.killed {
                         shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
                     }
@@ -2554,10 +2559,10 @@ fn rasterize_triangle_band(
                 for px in rx0..rx1 {
                     let bary = bary_at_pixel(rverts, inv_area, px, rpy);
                     let centre = interp_screen(rverts, bary);
-                    shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front);
+                    shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref());
                 }
             };
-            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache) {
+            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref()) {
                 Some((fill_lo, fill_hi, outcome)) => {
                     legacy_row(x0, fill_lo, py, &verts);
                     if !outcome.killed {
@@ -2582,7 +2587,7 @@ fn rasterize_triangle_band(
                 }
             }
             if let Some((fpy, fx0)) = first {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front).filter(|o| !o.killed) {
+                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed) {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
                             shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter);
@@ -2604,13 +2609,13 @@ fn rasterize_triangle_band(
                     }
                     let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
                     let interval_fill = if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                        try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front).filter(|o| !o.killed)
+                        try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref()).filter(|o| !o.killed)
                     } else {
                         None
                     };
                     if let Some(outcome) = interval_fill {
                         fills[ri] = Some((x0, x1, outcome));
-                    } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache) {
+                    } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref()) {
                         fills[ri] = Some(fill);
                     }
                 }
@@ -2640,7 +2645,7 @@ fn rasterize_triangle_band(
                     let bary = [l0, l1, l2];
                     pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre: interp_screen(&verts, bary) });
                 }
-                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter);
+                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref());
                 tx += 2;
             }
             for (ri, fill) in fills.into_iter().enumerate() {
@@ -2670,7 +2675,7 @@ fn rasterize_triangle_band(
             shade_and_write(
                 state, ctx,
                 &verts, bary, &centre,
-                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front,
+                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(),
             );
         }
     }
@@ -2696,4 +2701,4 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     }
 }
 
-pub(crate) use crate::shade::{execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, TilePixel};
+pub(crate) use crate::shade::{build_packet_template, execute_once, execute_tile, frag_setup, outcomes_equal, present_surface, shade_and_write, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, TilePixel};
