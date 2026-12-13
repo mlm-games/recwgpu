@@ -1254,7 +1254,21 @@ fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
                 let layer_stride = plane_layout(t.tex.format, wgpu::TextureAspect::All, level.width, level.height).storage_layer_stride;
                 let start = t.layer as usize * layer_stride;
                 let end = (start + layer_stride).min(data.len());
-                if start < data.len() {
+                if start < data.len() && bytes.len() == 4 {
+                    let px: [u8; 4] = bytes.try_into().unwrap();
+                    let seg = &mut data[start..end];
+                    let mut pat = [0u8; 16];
+                    for c in pat.chunks_exact_mut(4) {
+                        c.copy_from_slice(&px);
+                    }
+                    let mut chunks = seg.chunks_exact_mut(16);
+                    for c in &mut chunks {
+                        c.copy_from_slice(&pat);
+                    }
+                    for c in chunks.into_remainder().chunks_exact_mut(4) {
+                        c.copy_from_slice(&px);
+                    }
+                } else if start < data.len() {
                     for chunk in data[start..end].chunks_exact_mut(bytes.len()) {
                         chunk.copy_from_slice(&bytes);
                     }
