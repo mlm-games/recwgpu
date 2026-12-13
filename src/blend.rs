@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 
-use fearless_simd::{dispatch, Level, Simd, prelude::*, u8x32};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
 use fearless_simd_macros::simd;
 use vello_common::simd::Splat4thExt;
 use vello_common::util::{normalized_mul_u8, saturating_narrow, widen};

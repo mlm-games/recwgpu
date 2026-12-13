@@ -17,7 +17,11 @@ fn render_scene(threads: usize) -> Vec<u8> {
     let (w, h) = (128u32, 96u32);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -41,11 +45,13 @@ fn render_scene(threads: usize) -> Vec<u8> {
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("pipe"),
-        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        })),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            }),
+        ),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
@@ -54,8 +60,16 @@ fn render_scene(threads: usize) -> Vec<u8> {
                 array_stride: 24,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
-                    wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 },
-                    wgpu::VertexAttribute { shader_location: 1, offset: 8, format: wgpu::VertexFormat::Float32x4 },
+                    wgpu::VertexAttribute {
+                        shader_location: 0,
+                        offset: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        shader_location: 1,
+                        offset: 8,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
                 ],
             })],
         },
@@ -69,9 +83,16 @@ fn render_scene(threads: usize) -> Vec<u8> {
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
         depth_stencil: None,
-        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });
@@ -79,10 +100,7 @@ fn render_scene(threads: usize) -> Vec<u8> {
     // 10x10 grid of quads (200 triangles) + 1 tall translucent overlay quad.
     let mut verts: Vec<f32> = Vec::new();
     let mut push_quad = |x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 4]| {
-        let quad = [
-            (x0, y0), (x1, y0), (x1, y1),
-            (x0, y0), (x1, y1), (x0, y1),
-        ];
+        let quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)];
         for (x, y) in quad {
             verts.extend_from_slice(&[x, y]);
             verts.extend_from_slice(&c);
@@ -121,7 +139,8 @@ fn render_scene(threads: usize) -> Vec<u8> {
     queue.write_buffer(&vbuffer, 0, bytemuck::cast_slice(&verts));
 
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -130,7 +149,12 @@ fn render_scene(threads: usize) -> Vec<u8> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -153,7 +177,8 @@ fn render_scene(threads: usize) -> Vec<u8> {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &target,
@@ -163,9 +188,17 @@ fn render_scene(threads: usize) -> Vec<u8> {
         },
         wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([encoder.finish()]);
     let slice = buffer.slice(..);
@@ -173,7 +206,10 @@ fn render_scene(threads: usize) -> Vec<u8> {
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = sender.send(r);
     });
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     receiver.recv().unwrap().unwrap();
     let data = slice.get_mapped_range().unwrap();
     let out = data.to_vec();
@@ -192,7 +228,10 @@ fn parallel_bands_match_sequential() {
         .zip(parallel.iter())
         .filter(|(a, b)| a != b)
         .count();
-    assert_eq!(diffs, 0, "parallel bands must be pixel-identical to sequential");
+    assert_eq!(
+        diffs, 0,
+        "parallel bands must be pixel-identical to sequential"
+    );
     // sanity: centre pixel is overlay-blended (not pure clear, not pure overlay grey)
     let i = ((48 * 128 + 64) * 4) as usize;
     let c = &sequential[i..i + 4];

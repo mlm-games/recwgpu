@@ -1,7 +1,17 @@
-fn render_with(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, block: &[u8; 16], float_target: bool) -> Vec<u8> {
+fn render_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    block: &[u8; 16],
+    float_target: bool,
+) -> Vec<u8> {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bc"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -11,15 +21,36 @@ fn render_with(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Texture
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         block,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
-        wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
     );
-    let target_format = if float_target { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::Rgba8Unorm };
+    let target_format = if float_target {
+        wgpu::TextureFormat::Rgba32Float
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -51,16 +82,32 @@ fn render_with(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Texture
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("pipe"),
         layout: None,
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format: target_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
         depth_stencil: None,
-        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });
@@ -82,12 +129,19 @@ fn render_with(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Texture
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tex_view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&tex_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
         ],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -95,7 +149,10 @@ fn render_with(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Texture
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -116,12 +173,25 @@ fn render_with(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Texture
         mapped_at_creation: false,
     });
     encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(4) },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(4),
+            },
         },
-        wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([encoder.finish()]);
     let slice = readback.slice(..);
@@ -129,7 +199,10 @@ fn render_with(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Texture
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     rx.recv().expect("map").expect("map ok");
     let data = slice.get_mapped_range().unwrap();
     let mut out = Vec::new();
@@ -168,7 +241,10 @@ fn real_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         apply_limit_buckets: false,
     }))
     .ok()?;
-    if !adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+    if !adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
         eprintln!("real adapter lacks TEXTURE_COMPRESSION_BC, skipping");
         return None;
     }
@@ -192,7 +268,17 @@ fn force_prefix(block: &mut [u8; 16], format: wgpu::TextureFormat, mode: u32) {
     match format {
         wgpu::TextureFormat::Bc7RgbaUnorm => {
             for i in 0..8 {
-                set_bit(block, i, if i == mode as usize { 1 } else if (i as u32) < mode { 0 } else { (block[i / 8] >> (i % 8)) & 1 });
+                set_bit(
+                    block,
+                    i,
+                    if i == mode as usize {
+                        1
+                    } else if (i as u32) < mode {
+                        0
+                    } else {
+                        (block[i / 8] >> (i % 8)) & 1
+                    },
+                );
             }
         }
         _ => {
@@ -214,7 +300,11 @@ fn force_prefix(block: &mut [u8; 16], format: wgpu::TextureFormat, mode: u32) {
             };
             let nbits = if mode < 2 { 2 } else { 5 };
             for i in 0..5 {
-                let v = if (i as u32) < nbits { ((prefix5 >> i) & 1) as u8 } else { 0 };
+                let v = if (i as u32) < nbits {
+                    ((prefix5 >> i) & 1) as u8
+                } else {
+                    0
+                };
                 set_bit(block, i, v);
             }
         }
@@ -222,10 +312,21 @@ fn force_prefix(block: &mut [u8; 16], format: wgpu::TextureFormat, mode: u32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn test_format(format: wgpu::TextureFormat, float_target: bool, modes: &[u32], Compare: fn(&[u8], &[u8]) -> bool) {
+fn test_format(
+    format: wgpu::TextureFormat,
+    float_target: bool,
+    modes: &[u32],
+    Compare: fn(&[u8], &[u8]) -> bool,
+) {
     let (rdev, rqueue) = recwgpu_device();
-    let Some((gdev, gqueue)) = real_device() else { return };
-    let seed_xor = match format { wgpu::TextureFormat::Bc7RgbaUnorm => 0x1111u32, wgpu::TextureFormat::Bc6hRgbUfloat => 0x2222u32, _ => 0x3333u32 };
+    let Some((gdev, gqueue)) = real_device() else {
+        return;
+    };
+    let seed_xor = match format {
+        wgpu::TextureFormat::Bc7RgbaUnorm => 0x1111u32,
+        wgpu::TextureFormat::Bc6hRgbUfloat => 0x2222u32,
+        _ => 0x3333u32,
+    };
     let mut state = 0x1234_5678u32 ^ seed_xor.wrapping_mul(0x9e37_79b9);
     let mut next_block = |state: &mut u32| {
         let mut b = [0u8; 16];
@@ -258,40 +359,54 @@ fn test_format(format: wgpu::TextureFormat, float_target: bool, modes: &[u32], C
 
 #[test]
 fn bc7_matches_gpu() {
-    test_format(wgpu::TextureFormat::Bc7RgbaUnorm, false, &[0, 1, 2, 3, 4, 5, 6, 7], |a, b| a == b);
+    test_format(
+        wgpu::TextureFormat::Bc7RgbaUnorm,
+        false,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        |a, b| a == b,
+    );
 }
 
 #[test]
 fn bc6h_unsigned_matches_gpu() {
-    test_format(wgpu::TextureFormat::Bc6hRgbUfloat, true, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], |a, b| {
-        if a.len() != b.len() {
-            return false;
-        }
-        for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-            let fx = f32::from_le_bytes(x.try_into().unwrap());
-            let fy = f32::from_le_bytes(y.try_into().unwrap());
-            if fx.to_bits() != fy.to_bits() && (fx - fy).abs() > 1e-6 {
+    test_format(
+        wgpu::TextureFormat::Bc6hRgbUfloat,
+        true,
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        |a, b| {
+            if a.len() != b.len() {
                 return false;
             }
-        }
-        true
-    });
+            for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                let fx = f32::from_le_bytes(x.try_into().unwrap());
+                let fy = f32::from_le_bytes(y.try_into().unwrap());
+                if fx.to_bits() != fy.to_bits() && (fx - fy).abs() > 1e-6 {
+                    return false;
+                }
+            }
+            true
+        },
+    );
 }
 
 #[test]
 fn bc6h_signed_matches_gpu() {
-    test_format(wgpu::TextureFormat::Bc6hRgbFloat, true, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], |a, b| {
-        if a.len() != b.len() {
-            return false;
-        }
-        for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-            let fx = f32::from_le_bytes(x.try_into().unwrap());
-            let fy = f32::from_le_bytes(y.try_into().unwrap());
-            if fx.to_bits() != fy.to_bits() && (fx - fy).abs() > 1e-6 {
+    test_format(
+        wgpu::TextureFormat::Bc6hRgbFloat,
+        true,
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        |a, b| {
+            if a.len() != b.len() {
                 return false;
             }
-        }
-        true
-    });
+            for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                let fx = f32::from_le_bytes(x.try_into().unwrap());
+                let fy = f32::from_le_bytes(y.try_into().unwrap());
+                if fx.to_bits() != fy.to_bits() && (fx - fy).abs() > 1e-6 {
+                    return false;
+                }
+            }
+            true
+        },
+    );
 }
-

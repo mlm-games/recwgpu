@@ -16,7 +16,9 @@ fn register_font() {
         let bytes = provider
             .drain_font_data()
             .into_iter()
-            .find(|blob| repose_text::font_family_name(blob.as_ref()).as_deref() == Some("Open Sans"))
+            .find(|blob| {
+                repose_text::font_family_name(blob.as_ref()).as_deref() == Some("Open Sans")
+            })
             .expect("bundled Open Sans");
         assert!(repose_text::register_font_as(bytes.as_ref(), FONT));
     });
@@ -31,7 +33,14 @@ fn showcase_scene() -> Scene {
         (state >> 8) as f32 / 16777216.0
     };
     let mut nodes: Vec<SceneNode> = Vec::new();
-    let text = |nodes: &mut Vec<SceneNode>, x: f32, y: f32, w: f32, h: f32, s: &str, color: Color, size: f32| {
+    let text = |nodes: &mut Vec<SceneNode>,
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                s: &str,
+                color: Color,
+                size: f32| {
         if skip_text {
             return;
         }
@@ -48,24 +57,60 @@ fn showcase_scene() -> Scene {
     };
     // app bar
     nodes.push(SceneNode::Rect {
-        rect: Rect { x: 0.0, y: 0.0, w: W as f32, h: 56.0 },
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            w: W as f32,
+            h: 56.0,
+        },
         brush: Brush::Solid(Color::from_rgba(24, 26, 34, 255)),
         radius: [Px(0.0); 4],
     });
-    text(&mut nodes, 96.0, 14.0, 400.0, 28.0, "Repose Showcase", Color::from_rgba(240, 242, 248, 255), 22.0);
-    text(&mut nodes, 1050.0, 18.0, 200.0, 20.0, "recwgpu CPU", Color::from_rgba(160, 200, 255, 255), 15.0);
+    text(
+        &mut nodes,
+        96.0,
+        14.0,
+        400.0,
+        28.0,
+        "Repose Showcase",
+        Color::from_rgba(240, 242, 248, 255),
+        22.0,
+    );
+    text(
+        &mut nodes,
+        1050.0,
+        18.0,
+        200.0,
+        20.0,
+        "recwgpu CPU",
+        Color::from_rgba(160, 200, 255, 255),
+        15.0,
+    );
     // navigation rail
     nodes.push(SceneNode::Rect {
-        rect: Rect { x: 0.0, y: 56.0, w: 84.0, h: H as f32 - 56.0 },
+        rect: Rect {
+            x: 0.0,
+            y: 56.0,
+            w: 84.0,
+            h: H as f32 - 56.0,
+        },
         brush: Brush::Solid(Color::from_rgba(18, 20, 27, 255)),
         radius: [Px(0.0); 4],
     });
-    let labels = ["Home", "Material", "Layout", "Text", "Lists", "Canvas", "Motion", "Docking", "Windows", "Settings"];
+    let labels = [
+        "Home", "Material", "Layout", "Text", "Lists", "Canvas", "Motion", "Docking", "Windows",
+        "Settings",
+    ];
     for (i, label) in labels.iter().enumerate() {
         let y = 72.0 + i as f32 * 64.0;
         let active = i == 0;
         nodes.push(SceneNode::Rect {
-            rect: Rect { x: 12.0, y, w: 60.0, h: 52.0 },
+            rect: Rect {
+                x: 12.0,
+                y,
+                w: 60.0,
+                h: 52.0,
+            },
             brush: Brush::Solid(if active {
                 Color::from_rgba(84, 120, 220, 255)
             } else {
@@ -74,10 +119,24 @@ fn showcase_scene() -> Scene {
             radius: [Px(16.0); 4],
         });
         nodes.push(SceneNode::Ellipse {
-            rect: Rect { x: 32.0, y: y + 6.0, w: 20.0, h: 20.0 },
+            rect: Rect {
+                x: 32.0,
+                y: y + 6.0,
+                w: 20.0,
+                h: 20.0,
+            },
             brush: Brush::Solid(Color::from_rgba(235, 238, 245, 255)),
         });
-        text(&mut nodes, 8.0, y + 30.0, 68.0, 16.0, label, Color::from_rgba(210, 214, 224, 255), 12.0);
+        text(
+            &mut nodes,
+            8.0,
+            y + 30.0,
+            68.0,
+            16.0,
+            label,
+            Color::from_rgba(210, 214, 224, 255),
+            12.0,
+        );
     }
     // content cards grid with a clipped scroll region on the right
     let card_xs = [104.0, 380.0, 656.0];
@@ -93,59 +152,148 @@ fn showcase_scene() -> Scene {
                 255,
             );
             nodes.push(SceneNode::Rect {
-                rect: Rect { x, y, w: 256.0, h: 148.0 },
+                rect: Rect {
+                    x,
+                    y,
+                    w: 256.0,
+                    h: 148.0,
+                },
                 brush: Brush::Solid(Color::from_rgba(30, 33, 45, 255)),
                 radius: [Px(16.0); 4],
             });
             nodes.push(SceneNode::Border {
-                rect: Rect { x, y, w: 256.0, h: 148.0 },
+                rect: Rect {
+                    x,
+                    y,
+                    w: 256.0,
+                    h: 148.0,
+                },
                 brush: Brush::Solid(fill),
                 width: Px(2.0),
                 radius: [Px(16.0); 4],
                 dash: None,
             });
             nodes.push(SceneNode::Ellipse {
-                rect: Rect { x: x + 16.0, y: y + 14.0, w: 40.0, h: 40.0 },
+                rect: Rect {
+                    x: x + 16.0,
+                    y: y + 14.0,
+                    w: 40.0,
+                    h: 40.0,
+                },
                 brush: Brush::Solid(fill),
             });
-            text(&mut nodes, x + 68.0, y + 16.0, 170.0, 24.0, &format!("Card {}-{}", row, col), Color::from_rgba(238, 240, 246, 255), 18.0);
-            text(&mut nodes, x + 68.0, y + 42.0, 170.0, 18.0, "Material 3 surface", Color::from_rgba(170, 176, 192, 255), 13.0);
-            text(&mut nodes, x + 16.0, y + 70.0, 224.0, 40.0, "Rounded rects, borders, ellipses and text rendered through the CPU backend.", Color::from_rgba(190, 196, 210, 255), 13.0);
+            text(
+                &mut nodes,
+                x + 68.0,
+                y + 16.0,
+                170.0,
+                24.0,
+                &format!("Card {}-{}", row, col),
+                Color::from_rgba(238, 240, 246, 255),
+                18.0,
+            );
+            text(
+                &mut nodes,
+                x + 68.0,
+                y + 42.0,
+                170.0,
+                18.0,
+                "Material 3 surface",
+                Color::from_rgba(170, 176, 192, 255),
+                13.0,
+            );
+            text(
+                &mut nodes,
+                x + 16.0,
+                y + 70.0,
+                224.0,
+                40.0,
+                "Rounded rects, borders, ellipses and text rendered through the CPU backend.",
+                Color::from_rgba(190, 196, 210, 255),
+                13.0,
+            );
             nodes.push(SceneNode::Rect {
-                rect: Rect { x: x + 16.0, y: y + 116.0, w: 96.0, h: 24.0 },
+                rect: Rect {
+                    x: x + 16.0,
+                    y: y + 116.0,
+                    w: 96.0,
+                    h: 24.0,
+                },
                 brush: Brush::Solid(fill),
                 radius: [Px(12.0); 4],
             });
-            text(&mut nodes, x + 26.0, y + 120.0, 80.0, 16.0, "Open", Color::from_rgba(255, 255, 255, 255), 13.0);
+            text(
+                &mut nodes,
+                x + 26.0,
+                y + 120.0,
+                80.0,
+                16.0,
+                "Open",
+                Color::from_rgba(255, 255, 255, 255),
+                13.0,
+            );
         }
     }
     // clipped region with offset content (scroll viewport)
     if !skip_clip {
         nodes.push(SceneNode::PushClip {
-        rect: Rect { x: 936.0, y: 76.0, w: 320.0, h: 504.0 },
-        radius: [Px(16.0); 4],
+            rect: Rect {
+                x: 936.0,
+                y: 76.0,
+                w: 320.0,
+                h: 504.0,
+            },
+            radius: [Px(16.0); 4],
             op: repose_core::ClipOp::Intersect,
         });
     }
     for i in 0..12 {
         let y = 40.0 + i as f32 * 52.0;
         nodes.push(SceneNode::Rect {
-            rect: Rect { x: 936.0, y, w: 320.0, h: 40.0 },
+            rect: Rect {
+                x: 936.0,
+                y,
+                w: 320.0,
+                h: 40.0,
+            },
             brush: Brush::Solid(Color::from_rgba((50 + i * 14) as u8, 64, 110, 255)),
             radius: [Px(10.0); 4],
         });
-        text(&mut nodes, 952.0, y + 10.0, 260.0, 20.0, &format!("List item {i}"), Color::from_rgba(240, 242, 248, 255), 15.0);
+        text(
+            &mut nodes,
+            952.0,
+            y + 10.0,
+            260.0,
+            20.0,
+            &format!("List item {i}"),
+            Color::from_rgba(240, 242, 248, 255),
+            15.0,
+        );
     }
     if !skip_clip {
         nodes.push(SceneNode::PopClip);
     }
     // footer
     nodes.push(SceneNode::Rect {
-        rect: Rect { x: 84.0, y: H as f32 - 44.0, w: W as f32 - 84.0, h: 44.0 },
+        rect: Rect {
+            x: 84.0,
+            y: H as f32 - 44.0,
+            w: W as f32 - 84.0,
+            h: 44.0,
+        },
         brush: Brush::Solid(Color::from_rgba(24, 26, 34, 255)),
         radius: [Px(0.0); 4],
     });
-    text(&mut nodes, 104.0, H as f32 - 34.0, 600.0, 20.0, "Sustained offscreen render through recwgpu (CPU backend)", Color::from_rgba(170, 176, 192, 255), 14.0);
+    text(
+        &mut nodes,
+        104.0,
+        H as f32 - 34.0,
+        600.0,
+        20.0,
+        "Sustained offscreen render through recwgpu (CPU backend)",
+        Color::from_rgba(170, 176, 192, 255),
+        14.0,
+    );
     Scene {
         clear_color: Color::from_rgba(12, 14, 20, 255),
         nodes,
@@ -154,8 +302,14 @@ fn showcase_scene() -> Scene {
 
 fn main() {
     register_font();
-    let threads: usize = std::env::var("SHOWCASE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let frames: usize = std::env::var("SHOWCASE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    let threads: usize = std::env::var("SHOWCASE_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let frames: usize = std::env::var("SHOWCASE_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
     let real = std::env::var("SHOWCASE_REAL").is_ok();
     let instance = if real {
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
@@ -179,11 +333,22 @@ fn main() {
         ..Default::default()
     }))
     .expect("recwgpu device");
-    let surf_w: u32 = std::env::var("SHOWCASE_W").ok().and_then(|v| v.parse().ok()).unwrap_or(W);
-    let surf_h: u32 = std::env::var("SHOWCASE_H").ok().and_then(|v| v.parse().ok()).unwrap_or(H);
-    let mut off = OffscreenRenderer::from_device_with_adapter(device, queue, &adapter, surf_w, surf_h, 1).expect("offscreen");
+    let surf_w: u32 = std::env::var("SHOWCASE_W")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(W);
+    let surf_h: u32 = std::env::var("SHOWCASE_H")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(H);
+    let mut off =
+        OffscreenRenderer::from_device_with_adapter(device, queue, &adapter, surf_w, surf_h, 1)
+            .expect("offscreen");
     let mut scene = showcase_scene();
-    if let Some(n) = std::env::var("SHOWCASE_NODES").ok().and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(n) = std::env::var("SHOWCASE_NODES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
         scene.nodes.truncate(n);
     }
     eprintln!("scene built: {} nodes", scene.nodes.len());
@@ -191,7 +356,10 @@ fn main() {
         eprintln!("warmup frame {warm} start");
         let t = Instant::now();
         let _ = off.render_rgba(&scene, None).expect("warmup render");
-        eprintln!("warmup frame {warm} done in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        eprintln!(
+            "warmup frame {warm} done in {:.1} ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
     }
     let mut times: Vec<f64> = Vec::with_capacity(frames);
     let mut last = Vec::new();
@@ -203,13 +371,29 @@ fn main() {
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let avg = times.iter().sum::<f64>() / times.len() as f64;
     let p95 = times[(times.len() as f64 * 0.95) as usize].min(*times.last().unwrap());
-    let distinct: std::collections::HashSet<[u8; 4]> = last.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    let distinct: std::collections::HashSet<[u8; 4]> = last
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
     println!("scene: {W}x{H} showcase-like Repose scene, {frames} frames (threads={threads})");
-    println!("repose showcase (recwgpu offscreen): avg {avg:.2} ms/frame, p95 {p95:.2} ms, min {:.2} ms, max {:.2} ms ({:.1} fps avg)", times[0], times[times.len() - 1], 1000.0 / avg);
-    println!("last frame: {} distinct colors, {} bytes", distinct.len(), last.len());
+    println!(
+        "repose showcase (recwgpu offscreen): avg {avg:.2} ms/frame, p95 {p95:.2} ms, min {:.2} ms, max {:.2} ms ({:.1} fps avg)",
+        times[0],
+        times[times.len() - 1],
+        1000.0 / avg
+    );
+    println!(
+        "last frame: {} distinct colors, {} bytes",
+        distinct.len(),
+        last.len()
+    );
     if let Ok(path) = std::env::var("SHOWCASE_DUMP") {
         std::fs::write(&path, &last).expect("dump frame");
         println!("dumped frame to {path}");
     }
-    assert!(distinct.len() > 100, "scene appears blank: only {} distinct colors", distinct.len());
+    assert!(
+        distinct.len() > 100,
+        "scene appears blank: only {} distinct colors",
+        distinct.len()
+    );
 }

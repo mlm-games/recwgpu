@@ -19,14 +19,19 @@ fn make_scene() -> Scene {
     .expect("adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("queries-device"),
-        required_features: wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        required_features: wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
         required_limits: wgpu::Limits::default(),
         ..Default::default()
     }))
     .expect("device");
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
-        size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -61,7 +66,11 @@ fn make_scene() -> Scene {
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 8,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+                attributes: &[wgpu::VertexAttribute {
+                    shader_location: 0,
+                    offset: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                }],
             })],
         },
         fragment: Some(wgpu::FragmentState {
@@ -74,9 +83,16 @@ fn make_scene() -> Scene {
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
         depth_stencil: None,
-        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });
@@ -92,28 +108,14 @@ fn make_scene() -> Scene {
     };
     // 10x10 px block at top-left-ish: NDC x -1..-0.375 (px 0..10), y 0.375..1 (py 0..10)
     let small: [f32; 12] = [
-        -1.0, 1.0,
-        -0.375, 1.0,
-        -0.375, 0.375,
-        -1.0, 1.0,
-        -0.375, 0.375,
-        -1.0, 0.375,
+        -1.0, 1.0, -0.375, 1.0, -0.375, 0.375, -1.0, 1.0, -0.375, 0.375, -1.0, 0.375,
     ];
     // 16x16 px block: NDC x -1..0 (px 0..16), y 0..1 (py 0..16)
     let big: [f32; 12] = [
-        -1.0, 1.0,
-        0.0, 1.0,
-        0.0, 0.0,
-        -1.0, 1.0,
-        0.0, 0.0,
-        -1.0, 0.0,
+        -1.0, 1.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, -1.0, 0.0,
     ];
     // single triangle covering pixel centers with x + y <= 15 (136 px)
-    let tri: [f32; 6] = [
-        -1.0, 1.0,
-        0.0, 1.0,
-        -1.0, 0.0,
-    ];
+    let tri: [f32; 6] = [-1.0, 1.0, 0.0, 1.0, -1.0, 0.0];
     let quad_small = mk(&small);
     let quad_big = mk(&big);
     let tri_segment = mk(&tri);
@@ -137,7 +139,9 @@ fn read_queries(scene: &Scene, qs: &wgpu::QuerySet, count: u32) -> Vec<u64> {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = scene.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder = scene
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     encoder.resolve_query_set(qs, 0..count, &buf, 0);
     scene.queue.submit([encoder.finish()]);
     let slice = buf.slice(..);
@@ -145,7 +149,10 @@ fn read_queries(scene: &Scene, qs: &wgpu::QuerySet, count: u32) -> Vec<u64> {
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    let _ = scene.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = scene.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     rx.recv().expect("map").expect("map ok");
     let data = slice.get_mapped_range().unwrap();
     let mut out = Vec::new();
@@ -164,8 +171,12 @@ fn timestamps_are_monotonic() {
         ty: wgpu::QueryType::Timestamp,
         count: 4,
     });
-    let view = scene.target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = scene.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let view = scene
+        .target
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = scene
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -174,7 +185,12 @@ fn timestamps_are_monotonic() {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -207,7 +223,10 @@ fn timestamps_are_monotonic() {
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    let _ = scene.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = scene.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     rx.recv().expect("map").expect("map ok");
     let data = slice.get_mapped_range().unwrap();
     let mut values = Vec::new();
@@ -231,8 +250,12 @@ fn occlusion_begin_end_segment() {
         ty: wgpu::QueryType::Occlusion,
         count: 1,
     });
-    let view = scene.target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = scene.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let view = scene
+        .target
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = scene
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -241,7 +264,12 @@ fn occlusion_begin_end_segment() {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -262,5 +290,9 @@ fn occlusion_begin_end_segment() {
     }
     scene.queue.submit([encoder.finish()]);
     let values = read_queries(&scene, &occ, 1);
-    assert_eq!(values, vec![136], "occlusion should count only the segment triangle draw");
+    assert_eq!(
+        values,
+        vec![136],
+        "occlusion should count only the segment triangle draw"
+    );
 }

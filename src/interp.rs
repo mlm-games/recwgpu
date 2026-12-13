@@ -3,12 +3,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use naga::ir::{
-    AddressSpace, ArraySize, BinaryOperator, DerivativeAxis, Expression,
-    Function, ImageQuery, MathFunction, RelationalFunction, ScalarKind,
-    Statement, TypeInner, UnaryOperator, VectorSize,
-};
 use naga::Handle;
+use naga::ir::{
+    AddressSpace, ArraySize, BinaryOperator, DerivativeAxis, Expression, Function, ImageQuery,
+    MathFunction, RelationalFunction, ScalarKind, Statement, TypeInner, UnaryOperator, VectorSize,
+};
 use naga::{Arena, Module};
 
 use crate::types::*;
@@ -77,13 +76,21 @@ fn type_layout_inner(module: &Module, inner: &TypeInner, space: Space) -> (usize
             vec_align(*size, scalar.width as u32, space),
             vec_size(*size, scalar.width as u32),
         ),
-        TypeInner::Matrix { columns, rows, scalar } => {
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
             let col_align = vec_align(*rows, scalar.width as u32, space);
             let col_size = vec_size(*rows, scalar.width as u32);
             let stride = round_up(col_size, col_align);
             (col_align, stride * (*columns as usize))
         }
-        TypeInner::Array { base, size, stride: _ } => {
+        TypeInner::Array {
+            base,
+            size,
+            stride: _,
+        } => {
             let (ealign, _) = type_layout(module, *base, space);
             let stride = array_stride(module, *base, space);
             let align = match space {
@@ -119,11 +126,7 @@ pub fn array_stride(module: &Module, elem: Handle<naga::ir::Type>, space: Space)
     }
 }
 
-pub fn matrix_col_stride(
-    rows: VectorSize,
-    scalar: naga::ir::Scalar,
-    space: Space,
-) -> usize {
+pub fn matrix_col_stride(rows: VectorSize, scalar: naga::ir::Scalar, space: Space) -> usize {
     let align = vec_align(rows, scalar.width as u32, space);
     round_up(vec_size(rows, scalar.width as u32), align)
 }
@@ -157,7 +160,10 @@ pub fn pointee_handle(module: &Module, h: Handle<naga::ir::Type>) -> Handle<naga
 #[derive(Clone, Debug)]
 pub enum PtrTy {
     Handle(Handle<naga::ir::Type>),
-    ValuePointer { size: Option<VectorSize>, scalar: naga::ir::Scalar },
+    ValuePointer {
+        size: Option<VectorSize>,
+        scalar: naga::ir::Scalar,
+    },
 }
 
 impl PtrTy {
@@ -270,9 +276,18 @@ impl Val {
             Val::I32(_) | Val::I64(_) => ScalarKind::Sint,
             Val::U32(_) | Val::U64(_) => ScalarKind::Uint,
             Val::F32(_) | Val::F64(_) => ScalarKind::Float,
-            Val::Vec(v) => v.first().map(|x| x.scalar_kind()).unwrap_or(ScalarKind::Float),
-            Val::Mat { elems, .. } => elems.first().map(|x| x.scalar_kind()).unwrap_or(ScalarKind::Float),
-            Val::Arr(v) | Val::Struct(v) => v.first().map(|x| x.scalar_kind()).unwrap_or(ScalarKind::Float),
+            Val::Vec(v) => v
+                .first()
+                .map(|x| x.scalar_kind())
+                .unwrap_or(ScalarKind::Float),
+            Val::Mat { elems, .. } => elems
+                .first()
+                .map(|x| x.scalar_kind())
+                .unwrap_or(ScalarKind::Float),
+            Val::Arr(v) | Val::Struct(v) => v
+                .first()
+                .map(|x| x.scalar_kind())
+                .unwrap_or(ScalarKind::Float),
             _ => ScalarKind::Float,
         }
     }
@@ -312,7 +327,13 @@ impl Val {
             Val::U32(v) => *v as f64,
             Val::I64(v) => *v as f64,
             Val::U64(v) => *v as f64,
-            Val::Bool(b) => if *b { 1.0 } else { 0.0 },
+            Val::Bool(b) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             Val::Vec(v) => v.first().map(|x| x.as_f64()).unwrap_or(0.0),
             Val::Mat { elems, .. } => elems.first().map(|x| x.as_f64()).unwrap_or(0.0),
             _ => 0.0,
@@ -436,14 +457,27 @@ fn elems_of(v: &Val, n: usize) -> Vec<Val> {
 
 pub fn map2(a: &Val, b: &Val, f: &dyn Fn(&Val, &Val) -> Val) -> Val {
     match (a, b) {
-        (Val::Vec(x), Val::Vec(y)) => Val::Vec(x.iter().zip(y.iter()).map(|(p, q)| map2(p, q, f)).collect()),
-        (Val::Mat { cols, rows, elems: x }, Val::Mat { elems: y, .. }) => Val::Mat {
+        (Val::Vec(x), Val::Vec(y)) => {
+            Val::Vec(x.iter().zip(y.iter()).map(|(p, q)| map2(p, q, f)).collect())
+        }
+        (
+            Val::Mat {
+                cols,
+                rows,
+                elems: x,
+            },
+            Val::Mat { elems: y, .. },
+        ) => Val::Mat {
             cols: *cols,
             rows: *rows,
             elems: x.iter().zip(y.iter()).map(|(p, q)| map2(p, q, f)).collect(),
         },
-        (Val::Arr(x), Val::Arr(y)) => Val::Arr(x.iter().zip(y.iter()).map(|(p, q)| map2(p, q, f)).collect()),
-        (Val::Struct(x), Val::Struct(y)) => Val::Struct(x.iter().zip(y.iter()).map(|(p, q)| map2(p, q, f)).collect()),
+        (Val::Arr(x), Val::Arr(y)) => {
+            Val::Arr(x.iter().zip(y.iter()).map(|(p, q)| map2(p, q, f)).collect())
+        }
+        (Val::Struct(x), Val::Struct(y)) => {
+            Val::Struct(x.iter().zip(y.iter()).map(|(p, q)| map2(p, q, f)).collect())
+        }
         _ => {
             let n = shape_len(a).max(shape_len(b));
             if n == 0 {
@@ -451,9 +485,17 @@ pub fn map2(a: &Val, b: &Val, f: &dyn Fn(&Val, &Val) -> Val) -> Val {
             }
             let ae = elems_of(a, n);
             let be = elems_of(b, n);
-            let elems: Vec<Val> = ae.iter().zip(be.iter()).map(|(p, q)| map2(p, q, f)).collect();
+            let elems: Vec<Val> = ae
+                .iter()
+                .zip(be.iter())
+                .map(|(p, q)| map2(p, q, f))
+                .collect();
             match a {
-                Val::Mat { cols, rows, .. } => Val::Mat { cols: *cols, rows: *rows, elems },
+                Val::Mat { cols, rows, .. } => Val::Mat {
+                    cols: *cols,
+                    rows: *rows,
+                    elems,
+                },
                 Val::Arr(_) => Val::Arr(elems),
                 Val::Struct(_) => Val::Struct(elems),
                 _ => Val::Vec(elems),
@@ -465,12 +507,29 @@ pub fn map2(a: &Val, b: &Val, f: &dyn Fn(&Val, &Val) -> Val) -> Val {
 pub fn map3(a: &Val, b: &Val, c: &Val, f: &dyn Fn(&Val, &Val, &Val) -> Val) -> Val {
     match (a, b, c) {
         (Val::Vec(x), Val::Vec(y), Val::Vec(z)) => Val::Vec(
-            x.iter().zip(y.iter()).zip(z.iter()).map(|((p, q), r)| map3(p, q, r, f)).collect(),
+            x.iter()
+                .zip(y.iter())
+                .zip(z.iter())
+                .map(|((p, q), r)| map3(p, q, r, f))
+                .collect(),
         ),
-        (Val::Mat { cols, rows, elems: x }, Val::Mat { elems: y, .. }, Val::Mat { elems: z, .. }) => Val::Mat {
+        (
+            Val::Mat {
+                cols,
+                rows,
+                elems: x,
+            },
+            Val::Mat { elems: y, .. },
+            Val::Mat { elems: z, .. },
+        ) => Val::Mat {
             cols: *cols,
             rows: *rows,
-            elems: x.iter().zip(y.iter()).zip(z.iter()).map(|((p, q), r)| map3(p, q, r, f)).collect(),
+            elems: x
+                .iter()
+                .zip(y.iter())
+                .zip(z.iter())
+                .map(|((p, q), r)| map3(p, q, r, f))
+                .collect(),
         },
         _ => {
             let n = shape_len(a).max(shape_len(b)).max(shape_len(c));
@@ -487,7 +546,11 @@ pub fn map3(a: &Val, b: &Val, c: &Val, f: &dyn Fn(&Val, &Val, &Val) -> Val) -> V
                 .map(|((p, q), r)| map3(p, q, r, f))
                 .collect();
             match a {
-                Val::Mat { cols, rows, .. } => Val::Mat { cols: *cols, rows: *rows, elems },
+                Val::Mat { cols, rows, .. } => Val::Mat {
+                    cols: *cols,
+                    rows: *rows,
+                    elems,
+                },
                 Val::Arr(_) => Val::Arr(elems),
                 Val::Struct(_) => Val::Struct(elems),
                 _ => Val::Vec(elems),
@@ -527,7 +590,13 @@ impl Bindings {
                 if let Some(bgl) = layout.bind_group_layouts.get(*gi as usize) {
                     let mut rank = 0usize;
                     for e in &bgl.entries {
-                        let dynamic = matches!(&e.ty, wgpu::BindingType::Buffer { has_dynamic_offset: true, .. });
+                        let dynamic = matches!(
+                            &e.ty,
+                            wgpu::BindingType::Buffer {
+                                has_dynamic_offset: true,
+                                ..
+                            }
+                        );
                         if dynamic {
                             dyn_rank.insert(e.binding, rank);
                             rank += 1;
@@ -538,7 +607,11 @@ impl Bindings {
             let mut entries = HashMap::new();
             for (binding, res) in &body.entries {
                 let effective = match res {
-                    BoundResource::Buffer { buffer, offset, size } => {
+                    BoundResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } => {
                         let dyn_off = dyn_rank
                             .get(binding)
                             .and_then(|r| offsets.get(*r).copied())
@@ -665,7 +738,10 @@ impl Runner {
         self.next_frame.set(1);
     }
 
-    pub fn with_workgroup(shared: Arc<ExecShared>, wg: Arc<Mutex<HashMap<usize, Arc<Mutex<Vec<u8>>>>>>) -> Runner {
+    pub fn with_workgroup(
+        shared: Arc<ExecShared>,
+        wg: Arc<Mutex<HashMap<usize, Arc<Mutex<Vec<u8>>>>>>,
+    ) -> Runner {
         let mut r = Runner::new(shared);
         r.workgroup = wg;
         r
@@ -699,7 +775,12 @@ impl Runner {
         self.run_entry_idx(entry, 0, args)
     }
 
-    pub fn run_entry_idx(&self, entry: &naga::ir::EntryPoint, entry_index: usize, args: Vec<Val>) -> (Option<Val>, bool) {
+    pub fn run_entry_idx(
+        &self,
+        entry: &naga::ir::EntryPoint,
+        entry_index: usize,
+        args: Vec<Val>,
+    ) -> (Option<Val>, bool) {
         let func_key = FuncKey::Entry(entry_index);
         match self.run_function(func_key, &entry.function, args) {
             Flow::Return(v) => (v, false),
@@ -743,7 +824,14 @@ impl Runner {
             if let Some(init) = local.init {
                 let v = self.eval(Some(frame_id), &func.expressions, init);
                 let backing = Backing::Bytes(bytes.clone());
-                encode_value(module, Declar::Handle(pointee), &v, &backing, 0, Space::Function);
+                encode_value(
+                    module,
+                    Declar::Handle(pointee),
+                    &v,
+                    &backing,
+                    0,
+                    Space::Function,
+                );
             }
         }
         let flow = self.exec_block(frame_id, func, &func.body);
@@ -773,7 +861,11 @@ impl Runner {
                 Flow::Normal
             }
             Statement::Block(b) => self.exec_block(frame_id, func, b),
-            Statement::If { condition, accept, reject } => {
+            Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
                 let c = self.eval(Some(frame_id), arena, *condition);
                 if c.as_bool() {
                     self.exec_block(frame_id, func, accept)
@@ -814,29 +906,34 @@ impl Runner {
                 }
                 Flow::Normal
             }
-            Statement::Loop { body, continuing, break_if } => { loop {
-                self.clear_cache(frame_id);
-                let flow = self.exec_block(frame_id, func, body);
-                match flow {
-                    Flow::Break => break,
-                    Flow::Return(_) | Flow::Kill => return flow,
-                    _ => {}
-                }
-                let cflow = self.exec_block(frame_id, func, continuing);
-                match cflow {
-                    Flow::Break => break,
-                    Flow::Return(_) | Flow::Kill => return cflow,
-                    _ => {}
-                }
-                if let Some(cond) = break_if {
-                    let v = self.eval(Some(frame_id), arena, *cond);
-                    if v.as_bool() {
-                        break;
+            Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                loop {
+                    self.clear_cache(frame_id);
+                    let flow = self.exec_block(frame_id, func, body);
+                    match flow {
+                        Flow::Break => break,
+                        Flow::Return(_) | Flow::Kill => return flow,
+                        _ => {}
+                    }
+                    let cflow = self.exec_block(frame_id, func, continuing);
+                    match cflow {
+                        Flow::Break => break,
+                        Flow::Return(_) | Flow::Kill => return cflow,
+                        _ => {}
+                    }
+                    if let Some(cond) = break_if {
+                        let v = self.eval(Some(frame_id), arena, *cond);
+                        if v.as_bool() {
+                            break;
+                        }
                     }
                 }
+                Flow::Normal
             }
-            Flow::Normal
-            },
             Statement::Break => Flow::Break,
             Statement::Continue => Flow::Continue,
             Statement::Return { value } => {
@@ -860,22 +957,36 @@ impl Runner {
                 self.clear_cache(frame_id);
                 Flow::Normal
             }
-            Statement::ImageStore { image, coordinate, array_index, value } => {
+            Statement::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } => {
                 let img = self.eval(Some(frame_id), arena, *image);
                 let coord = self.eval(Some(frame_id), arena, *coordinate);
-                let layer = array_index.map(|h| self.eval(Some(frame_id), arena, h).as_i64() as i32);
+                let layer =
+                    array_index.map(|h| self.eval(Some(frame_id), arena, h).as_i64() as i32);
                 let v = self.eval(Some(frame_id), arena, *value);
                 crate::texture::image_store(&img, &coord, layer, &v, &self.shared);
                 self.clear_cache(frame_id);
                 Flow::Normal
             }
-            Statement::Atomic { pointer, fun, value, result } => {
+            Statement::Atomic {
+                pointer,
+                fun,
+                value,
+                result,
+            } => {
                 let ptr = match self.eval(Some(frame_id), arena, *pointer) {
                     Val::Ptr(p) => p,
                     other => {
                         log::warn!("recwgpu interp: atomic on non-pointer {other:?}, skipping");
                         if let Some(rh) = result {
-                            self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.atomic_results.insert(rh.index(), Val::U32(0)));
+                            self.frames
+                                .borrow_mut()
+                                .get_mut(&frame_id)
+                                .map(|f| f.atomic_results.insert(rh.index(), Val::U32(0)));
                         }
                         self.clear_cache(frame_id);
                         return Flow::Normal;
@@ -888,15 +999,25 @@ impl Runner {
                         naga::ir::AtomicFunction::Exchange { compare: Some(_) } => old,
                         _ => old,
                     };
-                    self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.atomic_results.insert(rh.index(), stored));
+                    self.frames
+                        .borrow_mut()
+                        .get_mut(&frame_id)
+                        .map(|f| f.atomic_results.insert(rh.index(), stored));
                 }
                 self.clear_cache(frame_id);
                 Flow::Normal
             }
-            Statement::ImageAtomic { image, coordinate, array_index, fun, value } => {
+            Statement::ImageAtomic {
+                image,
+                coordinate,
+                array_index,
+                fun,
+                value,
+            } => {
                 let img = self.eval(Some(frame_id), arena, *image);
                 let coord = self.eval(Some(frame_id), arena, *coordinate);
-                let layer = array_index.map(|h| self.eval(Some(frame_id), arena, h).as_i64() as i32);
+                let layer =
+                    array_index.map(|h| self.eval(Some(frame_id), arena, h).as_i64() as i32);
                 let v = self.eval(Some(frame_id), arena, *value);
                 crate::texture::image_atomic(&img, &coord, layer, *fun, &v);
                 self.clear_cache(frame_id);
@@ -907,17 +1028,30 @@ impl Runner {
                     Val::Ptr(p) => p,
                     other => {
                         log::warn!("recwgpu interp: workgroupUniformLoad of non-pointer {other:?}");
-                        self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.wg_load_results.insert(result.index(), Val::U32(0)));
+                        self.frames
+                            .borrow_mut()
+                            .get_mut(&frame_id)
+                            .map(|f| f.wg_load_results.insert(result.index(), Val::U32(0)));
                         return Flow::Normal;
                     }
                 };
                 let pointee = ptr_pointee(&module, &ptr.ty);
                 let v = decode_value(&module, pointee, &ptr.backing, ptr.offset, ptr.space);
-                self.frames.borrow_mut().get_mut(&frame_id).map(|f| f.wg_load_results.insert(result.index(), v));
+                self.frames
+                    .borrow_mut()
+                    .get_mut(&frame_id)
+                    .map(|f| f.wg_load_results.insert(result.index(), v));
                 Flow::Normal
             }
-            Statement::Call { function, arguments, result } => {
-                let args: Vec<Val> = arguments.iter().map(|h| self.eval(Some(frame_id), arena, *h)).collect();
+            Statement::Call {
+                function,
+                arguments,
+                result,
+            } => {
+                let args: Vec<Val> = arguments
+                    .iter()
+                    .map(|h| self.eval(Some(frame_id), arena, *h))
+                    .collect();
                 let callee = &module.functions[*function];
                 let flow = self.run_function(FuncKey::Func(function.index()), callee, args);
                 let ret = match flow {
@@ -943,12 +1077,27 @@ impl Runner {
         }
     }
 
-    fn atomic_rmw(&self, ptr: &PtrVal, fun: naga::ir::AtomicFunction, val: &Val, arena: &Arena<Expression>, frame_id: u32, ) -> Val {
+    fn atomic_rmw(
+        &self,
+        ptr: &PtrVal,
+        fun: naga::ir::AtomicFunction,
+        val: &Val,
+        arena: &Arena<Expression>,
+        frame_id: u32,
+    ) -> Val {
         let module = &self.shared.module;
         let pointee = ptr_pointee(module, &ptr.ty);
         let old = decode_value(module, pointee, &ptr.backing, ptr.offset, ptr.space);
-        let (new_val, result) = atomic_apply(&old, &val, fun, |h| self.eval(Some(frame_id), arena, h));
-        encode_value(module, pointee, &new_val, &ptr.backing, ptr.offset, ptr.space);
+        let (new_val, result) =
+            atomic_apply(&old, &val, fun, |h| self.eval(Some(frame_id), arena, h));
+        encode_value(
+            module,
+            pointee,
+            &new_val,
+            &ptr.backing,
+            ptr.offset,
+            ptr.space,
+        );
         result
     }
 
@@ -986,11 +1135,20 @@ impl Runner {
         }
     }
 
-    pub fn eval(&self, frame_id: Option<u32>, arena: &Arena<Expression>, h: Handle<Expression>) -> Val {
+    pub fn eval(
+        &self,
+        frame_id: Option<u32>,
+        arena: &Arena<Expression>,
+        h: Handle<Expression>,
+    ) -> Val {
         if let Some(fid) = frame_id {
             let hit = {
                 let frames = self.frames.borrow();
-                frames.get(&fid).and_then(|frame| frame.cache.get(h.index())).cloned().flatten()
+                frames
+                    .get(&fid)
+                    .and_then(|frame| frame.cache.get(h.index()))
+                    .cloned()
+                    .flatten()
             };
             if let Some(v) = hit {
                 self.record_captures(fid, h, &v);
@@ -1010,7 +1168,12 @@ impl Runner {
         v
     }
 
-    fn eval_inner(&self, frame_id: Option<u32>, arena: &Arena<Expression>, h: Handle<Expression>) -> Val {
+    fn eval_inner(
+        &self,
+        frame_id: Option<u32>,
+        arena: &Arena<Expression>,
+        h: Handle<Expression>,
+    ) -> Val {
         let module = self.shared.module.clone();
         let expr = &arena[h];
         match expr {
@@ -1023,7 +1186,11 @@ impl Runner {
                 let ov = &module.overrides[*o];
                 if let Some(name) = &ov.name {
                     if let Some(v) = self.shared.overrides.get(name) {
-                        return scalar_convert(&Val::F64(*v), ov.ty_kind(&module), ov.ty_width(&module));
+                        return scalar_convert(
+                            &Val::F64(*v),
+                            ov.ty_kind(&module),
+                            ov.ty_width(&module),
+                        );
                     }
                 }
                 match ov.init {
@@ -1033,14 +1200,19 @@ impl Runner {
             }
             Expression::ZeroValue(ty) => zero_val(&module, *ty),
             Expression::Compose { ty, components } => {
-                let vals: Vec<Val> = components.iter().map(|c| self.eval(frame_id, arena, *c)).collect();
+                let vals: Vec<Val> = components
+                    .iter()
+                    .map(|c| self.eval(frame_id, arena, *c))
+                    .collect();
                 compose_val(&module, *ty, vals)
             }
             Expression::Access { base, index } => {
                 let idx = self.eval(frame_id, arena, *index).as_i64() as usize;
                 self.access(frame_id, arena, *base, idx, false)
             }
-            Expression::AccessIndex { base, index } => self.access(frame_id, arena, *base, *index as usize, true),
+            Expression::AccessIndex { base, index } => {
+                self.access(frame_id, arena, *base, *index as usize, true)
+            }
             Expression::Splat { size, value } => {
                 let v = self.eval(frame_id, arena, *value);
                 let n = match size {
@@ -1050,7 +1222,11 @@ impl Runner {
                 };
                 Val::Vec(vec![v; n])
             }
-            Expression::Swizzle { size, vector, pattern } => {
+            Expression::Swizzle {
+                size,
+                vector,
+                pattern,
+            } => {
                 let v = self.eval(frame_id, arena, *vector);
                 let elems = v.flat_scalars();
                 let n = match size {
@@ -1071,7 +1247,9 @@ impl Runner {
                 Val::Vec(out)
             }
             Expression::FunctionArgument(i) => {
-                let Some(fid) = frame_id else { return Val::U32(0) };
+                let Some(fid) = frame_id else {
+                    return Val::U32(0);
+                };
                 self.frames
                     .borrow()
                     .get(&fid)
@@ -1080,7 +1258,9 @@ impl Runner {
             }
             Expression::GlobalVariable(g) => self.global_value(*g),
             Expression::LocalVariable(l) => {
-                let Some(fid) = frame_id else { return Val::U32(0) };
+                let Some(fid) = frame_id else {
+                    return Val::U32(0);
+                };
                 let (bytes, func_key) = {
                     let frames = self.frames.borrow();
                     let frame = &frames[&fid];
@@ -1106,13 +1286,25 @@ impl Runner {
                 let pointee = ptr_pointee(&module, &ptr.ty);
                 decode_value(&module, pointee, &ptr.backing, ptr.offset, ptr.space)
             }
-            Expression::ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            Expression::ImageSample {
+                image,
+                sampler,
+                gather,
+                coordinate,
+                array_index,
+                offset,
+                level,
+                depth_ref,
+                clamp_to_edge,
+            } => {
                 let img = self.eval(frame_id, arena, *image);
                 let samp = self.eval(frame_id, arena, *sampler);
                 let coord = self.eval(frame_id, arena, *coordinate);
                 let layer = array_index.map(|hh| self.eval(frame_id, arena, hh).as_i64() as i32);
                 let bias = match level {
-                    naga::ir::SampleLevel::Bias(bh) => Some(self.eval(frame_id, arena, *bh).as_f32()),
+                    naga::ir::SampleLevel::Bias(bh) => {
+                        Some(self.eval(frame_id, arena, *bh).as_f32())
+                    }
                     _ => None,
                 };
                 let grad = match level {
@@ -1124,20 +1316,46 @@ impl Runner {
                 };
                 let depth = depth_ref.map(|hh| self.eval(frame_id, arena, hh).as_f32());
                 let offset_val = offset.map(|hh| self.eval(frame_id, arena, hh));
-                crate::texture::image_sample(self, frame_id, arena, *coordinate, &img, &samp, *gather, &coord, layer, offset_val.as_ref(), level, bias, grad.as_ref(), depth, *clamp_to_edge)
+                crate::texture::image_sample(
+                    self,
+                    frame_id,
+                    arena,
+                    *coordinate,
+                    &img,
+                    &samp,
+                    *gather,
+                    &coord,
+                    layer,
+                    offset_val.as_ref(),
+                    level,
+                    bias,
+                    grad.as_ref(),
+                    depth,
+                    *clamp_to_edge,
+                )
             }
-            Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+            Expression::ImageLoad {
+                image,
+                coordinate,
+                array_index,
+                sample,
+                level,
+            } => {
                 let img = self.eval(frame_id, arena, *image);
                 let coord = self.eval(frame_id, arena, *coordinate);
                 let layer = array_index.map(|hh| self.eval(frame_id, arena, hh).as_i64() as i32);
-                let level_v = level.map(|hh| self.eval(frame_id, arena, hh).as_u64() as u32).unwrap_or(0);
+                let level_v = level
+                    .map(|hh| self.eval(frame_id, arena, hh).as_u64() as u32)
+                    .unwrap_or(0);
                 let sample_v = sample.map(|hh| self.eval(frame_id, arena, hh).as_u64() as u32);
                 crate::texture::image_load(&img, &coord, layer, level_v, sample_v)
             }
             Expression::ImageQuery { image, query } => {
                 let img = self.eval(frame_id, arena, *image);
                 let level_v = match query {
-                    ImageQuery::Size { level: Some(lh) } => Some(self.eval(frame_id, arena, *lh).as_u64() as u32),
+                    ImageQuery::Size { level: Some(lh) } => {
+                        Some(self.eval(frame_id, arena, *lh).as_u64() as u32)
+                    }
                     _ => None,
                 };
                 crate::texture::image_query(&img, *query, level_v)
@@ -1151,27 +1369,43 @@ impl Runner {
                 let b = self.eval(frame_id, arena, *right);
                 binary_op(*op, &a, &b)
             }
-            Expression::Select { condition, accept, reject } => {
+            Expression::Select {
+                condition,
+                accept,
+                reject,
+            } => {
                 let c = self.eval(frame_id, arena, *condition);
                 let a = self.eval(frame_id, arena, *accept);
                 let b = self.eval(frame_id, arena, *reject);
                 select_op(&c, &a, &b)
             }
-            Expression::Derivative { axis, ctrl: _, expr } => {
+            Expression::Derivative {
+                axis,
+                ctrl: _,
+                expr,
+            } => {
                 let _ = ctrl_unused();
                 let cur = self.eval(frame_id, arena, *expr);
                 match axis {
                     DerivativeAxis::X => {
-                        let nb = self.neighbour_value(frame_id, arena, *expr, DerivativeAxis::X).unwrap_or_else(|| cur.clone());
+                        let nb = self
+                            .neighbour_value(frame_id, arena, *expr, DerivativeAxis::X)
+                            .unwrap_or_else(|| cur.clone());
                         map2(&nb, &cur, &|x, y| sub_scalar(x, y))
                     }
                     DerivativeAxis::Y => {
-                        let nb = self.neighbour_value(frame_id, arena, *expr, DerivativeAxis::Y).unwrap_or_else(|| cur.clone());
+                        let nb = self
+                            .neighbour_value(frame_id, arena, *expr, DerivativeAxis::Y)
+                            .unwrap_or_else(|| cur.clone());
                         map2(&nb, &cur, &|x, y| sub_scalar(x, y))
                     }
                     DerivativeAxis::Width => {
-                        let nx = self.neighbour_value(frame_id, arena, *expr, DerivativeAxis::X).unwrap_or_else(|| cur.clone());
-                        let ny = self.neighbour_value(frame_id, arena, *expr, DerivativeAxis::Y).unwrap_or_else(|| cur.clone());
+                        let nx = self
+                            .neighbour_value(frame_id, arena, *expr, DerivativeAxis::X)
+                            .unwrap_or_else(|| cur.clone());
+                        let ny = self
+                            .neighbour_value(frame_id, arena, *expr, DerivativeAxis::Y)
+                            .unwrap_or_else(|| cur.clone());
                         map3(&nx, &cur, &ny, &|x, c, y| {
                             let dx = sub_scalar(x, c);
                             let dy = sub_scalar(y, c);
@@ -1184,7 +1418,13 @@ impl Runner {
                 let v = self.eval(frame_id, arena, *argument);
                 relational_op(*fun, &v)
             }
-            Expression::Math { fun, arg, arg1, arg2, arg3 } => {
+            Expression::Math {
+                fun,
+                arg,
+                arg1,
+                arg2,
+                arg3,
+            } => {
                 let a = self.eval(frame_id, arena, *arg);
                 let b = arg1.map(|hh| self.eval(frame_id, arena, hh));
                 let c = arg2.map(|hh| self.eval(frame_id, arena, hh));
@@ -1200,7 +1440,9 @@ impl Runner {
                 bitcast_op(&module, *ty, &v)
             }
             Expression::CallResult(f) => {
-                let Some(fid) = frame_id else { return Val::U32(0) };
+                let Some(fid) = frame_id else {
+                    return Val::U32(0);
+                };
                 self.frames
                     .borrow()
                     .get(&fid)
@@ -1208,7 +1450,9 @@ impl Runner {
                     .unwrap_or(Val::U32(0))
             }
             Expression::AtomicResult { .. } => {
-                let Some(fid) = frame_id else { return Val::U32(0) };
+                let Some(fid) = frame_id else {
+                    return Val::U32(0);
+                };
                 self.frames
                     .borrow()
                     .get(&fid)
@@ -1216,7 +1460,9 @@ impl Runner {
                     .unwrap_or(Val::U32(0))
             }
             Expression::WorkGroupUniformLoadResult { .. } => {
-                let Some(fid) = frame_id else { return Val::U32(0) };
+                let Some(fid) = frame_id else {
+                    return Val::U32(0);
+                };
                 self.frames
                     .borrow()
                     .get(&fid)
@@ -1246,7 +1492,13 @@ impl Runner {
         }
     }
 
-    pub(crate) fn neighbour_value(&self, frame_id: Option<u32>, arena: &Arena<Expression>, expr: Handle<Expression>, axis: DerivativeAxis) -> Option<Val> {
+    pub(crate) fn neighbour_value(
+        &self,
+        frame_id: Option<u32>,
+        arena: &Arena<Expression>,
+        expr: Handle<Expression>,
+        axis: DerivativeAxis,
+    ) -> Option<Val> {
         if let Some(values) = &self.neighbour_values {
             let fid = frame_id?;
             let cur_func_key = self.frames.borrow().get(&fid)?.func_key;
@@ -1255,7 +1507,9 @@ impl Runner {
                 DerivativeAxis::X | DerivativeAxis::Width => &values.x,
                 DerivativeAxis::Y => &values.y,
             };
-            return map.as_ref().and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()));
+            return map
+                .as_ref()
+                .and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()));
         }
         let neighbour = self.neighbour.clone()?;
         if self.in_neighbour {
@@ -1284,13 +1538,24 @@ impl Runner {
         out
     }
 
-    fn access(&self, frame_id: Option<u32>, arena: &Arena<Expression>, base: Handle<Expression>, index: usize, _is_index: bool) -> Val {
+    fn access(
+        &self,
+        frame_id: Option<u32>,
+        arena: &Arena<Expression>,
+        base: Handle<Expression>,
+        index: usize,
+        _is_index: bool,
+    ) -> Val {
         let module = self.shared.module.clone();
         let base_v = self.eval(frame_id, arena, base);
         match base_v {
             Val::Ptr(ptr) => {
                 let (new_offset, new_ty) = ptr_access(&module, &ptr, index, _is_index);
-                Val::Ptr(PtrVal { offset: new_offset, ty: new_ty, ..ptr })
+                Val::Ptr(PtrVal {
+                    offset: new_offset,
+                    ty: new_ty,
+                    ..ptr
+                })
             }
             Val::Vec(elems) => elems.get(index).cloned().unwrap_or(Val::U32(0)),
             Val::Mat { elems, rows, .. } => {
@@ -1317,7 +1582,9 @@ impl Runner {
             AddressSpace::Handle => {
                 let dummy_for_type = |module: &Module, ty: Handle<naga::ir::Type>| -> Val {
                     match &module.types[ty].inner {
-                        naga::ir::TypeInner::Sampler { .. } => Val::Sampler(crate::texture::dummy_sampler()),
+                        naga::ir::TypeInner::Sampler { .. } => {
+                            Val::Sampler(crate::texture::dummy_sampler())
+                        }
                         _ => Val::Texture(crate::texture::dummy_texture_view()),
                     }
                 };
@@ -1383,7 +1650,14 @@ impl Runner {
                 let bytes = self.private_bytes(g.index(), size);
                 if let Some(init) = global.init {
                     let v = self.eval(None, &module.global_expressions, init);
-                    encode_value(&module, Declar::Handle(pointee), &v, &Backing::Bytes(bytes.clone()), 0, Space::Function);
+                    encode_value(
+                        &module,
+                        Declar::Handle(pointee),
+                        &v,
+                        &Backing::Bytes(bytes.clone()),
+                        0,
+                        Space::Function,
+                    );
                 }
                 Val::Ptr(PtrVal {
                     backing: Backing::Bytes(bytes),
@@ -1403,7 +1677,10 @@ impl Runner {
                 Val::U32(0)
             }
             _ => {
-                log::warn!("recwgpu interp: unsupported address space {:?}", global.space);
+                log::warn!(
+                    "recwgpu interp: unsupported address space {:?}",
+                    global.space
+                );
                 Val::U32(0)
             }
         }
@@ -1413,7 +1690,9 @@ impl Runner {
 fn warn_once_missing_binding() {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        log::warn!("recwgpu interp: shader binding not set for this draw; using zero/dummy resource");
+        log::warn!(
+            "recwgpu interp: shader binding not set for this draw; using zero/dummy resource"
+        );
     }
 }
 
@@ -1425,7 +1704,13 @@ pub struct NeighbourArgs {
 }
 
 impl Neighbour {
-    pub fn new(shared: Arc<ExecShared>, entry_index: usize, entry_addr: usize, args_x: Vec<Val>, args_y: Vec<Val>) -> Neighbour {
+    pub fn new(
+        shared: Arc<ExecShared>,
+        entry_index: usize,
+        entry_addr: usize,
+        args_x: Vec<Val>,
+        args_y: Vec<Val>,
+    ) -> Neighbour {
         Neighbour {
             shared,
             entry_index,
@@ -1465,7 +1750,10 @@ pub fn ptr_pointee(_module: &Module, ty: &PtrTy) -> Declar {
 #[derive(Clone, Copy, Debug)]
 pub enum Declar {
     Handle(Handle<naga::ir::Type>),
-    ValuePointer { size: Option<VectorSize>, scalar: naga::ir::Scalar },
+    ValuePointer {
+        size: Option<VectorSize>,
+        scalar: naga::ir::Scalar,
+    },
 }
 
 impl Declar {
@@ -1490,26 +1778,49 @@ pub fn layout_of(module: &Module, d: Declar, space: Space) -> (usize, usize) {
     }
 }
 
-pub fn decode_value(module: &Module, d: Declar, backing: &Backing, offset: usize, space: Space) -> Val {
+pub fn decode_value(
+    module: &Module,
+    d: Declar,
+    backing: &Backing,
+    offset: usize,
+    space: Space,
+) -> Val {
     match d {
         Declar::ValuePointer { size, scalar } => match size {
             None => decode_scalar(backing, offset, scalar),
             Some(s) => {
-                let n = match s { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 };
+                let n = match s {
+                    VectorSize::Bi => 2,
+                    VectorSize::Tri => 3,
+                    VectorSize::Quad => 4,
+                };
                 let w = scalar.width as usize;
-                Val::Vec((0..n).map(|i| decode_scalar_at(backing, offset + i * w, scalar)).collect())
+                Val::Vec(
+                    (0..n)
+                        .map(|i| decode_scalar_at(backing, offset + i * w, scalar))
+                        .collect(),
+                )
             }
         },
         Declar::Handle(h) => decode_handle(module, h, backing, offset, space),
     }
 }
 
-fn decode_handle(module: &Module, h: Handle<naga::ir::Type>, backing: &Backing, offset: usize, space: Space) -> Val {
+fn decode_handle(
+    module: &Module,
+    h: Handle<naga::ir::Type>,
+    backing: &Backing,
+    offset: usize,
+    space: Space,
+) -> Val {
     match &module.types[h].inner {
         TypeInner::Pointer { base, .. } => decode_handle(module, *base, backing, offset, space),
         TypeInner::ValuePointer { size, scalar, .. } => decode_value(
             module,
-            Declar::ValuePointer { size: *size, scalar: *scalar },
+            Declar::ValuePointer {
+                size: *size,
+                scalar: *scalar,
+            },
             backing,
             offset,
             space,
@@ -1517,21 +1828,45 @@ fn decode_handle(module: &Module, h: Handle<naga::ir::Type>, backing: &Backing, 
         TypeInner::Scalar(s) => decode_scalar_at(backing, offset, *s),
         TypeInner::Atomic(s) => decode_scalar_at(backing, offset, *s),
         TypeInner::Vector { size, scalar } => {
-            let n = match size { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 };
+            let n = match size {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
             let w = scalar.width as usize;
-            Val::Vec((0..n).map(|i| decode_scalar_at(backing, offset + i * w, *scalar)).collect())
+            Val::Vec(
+                (0..n)
+                    .map(|i| decode_scalar_at(backing, offset + i * w, *scalar))
+                    .collect(),
+            )
         }
-        TypeInner::Matrix { columns, rows, scalar } => {
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
             let stride = matrix_col_stride(*rows, *scalar, space);
-            let rn = match rows { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 };
+            let rn = match rows {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
             let w = scalar.width as usize;
             let mut elems = Vec::new();
             for c in 0..*columns as usize {
                 for r in 0..rn {
-                    elems.push(decode_scalar_at(backing, offset + c * stride + r * w, *scalar));
+                    elems.push(decode_scalar_at(
+                        backing,
+                        offset + c * stride + r * w,
+                        *scalar,
+                    ));
                 }
             }
-            Val::Mat { cols: *columns as u8, rows: rn as u8, elems }
+            Val::Mat {
+                cols: *columns as u8,
+                rows: rn as u8,
+                elems,
+            }
         }
         TypeInner::Array { base, size, .. } => {
             let stride = array_stride(module, *base, space);
@@ -1540,7 +1875,11 @@ fn decode_handle(module: &Module, h: Handle<naga::ir::Type>, backing: &Backing, 
                 ArraySize::Dynamic => backing.len().saturating_sub(offset) / stride.max(1),
                 ArraySize::Pending(_) => 0,
             };
-            Val::Arr((0..count).map(|i| decode_handle(module, *base, backing, offset + i * stride, space)).collect())
+            Val::Arr(
+                (0..count)
+                    .map(|i| decode_handle(module, *base, backing, offset + i * stride, space))
+                    .collect(),
+            )
         }
         TypeInner::Struct { members, .. } => {
             let offsets = struct_member_offsets(module, h, space);
@@ -1559,7 +1898,14 @@ fn decode_handle(module: &Module, h: Handle<naga::ir::Type>, backing: &Backing, 
     }
 }
 
-pub fn encode_value(module: &Module, d: Declar, v: &Val, backing: &Backing, offset: usize, space: Space) {
+pub fn encode_value(
+    module: &Module,
+    d: Declar,
+    v: &Val,
+    backing: &Backing,
+    offset: usize,
+    space: Space,
+) {
     match d {
         Declar::ValuePointer { size, scalar } => match size {
             None => encode_scalar(backing, offset, &v.clone(), scalar),
@@ -1576,12 +1922,22 @@ pub fn encode_value(module: &Module, d: Declar, v: &Val, backing: &Backing, offs
     }
 }
 
-fn encode_handle(module: &Module, h: Handle<naga::ir::Type>, v: &Val, backing: &Backing, offset: usize, space: Space) {
+fn encode_handle(
+    module: &Module,
+    h: Handle<naga::ir::Type>,
+    v: &Val,
+    backing: &Backing,
+    offset: usize,
+    space: Space,
+) {
     match &module.types[h].inner {
         TypeInner::Pointer { base, .. } => encode_handle(module, *base, v, backing, offset, space),
         TypeInner::ValuePointer { size, scalar, .. } => encode_value(
             module,
-            Declar::ValuePointer { size: *size, scalar: *scalar },
+            Declar::ValuePointer {
+                size: *size,
+                scalar: *scalar,
+            },
             v,
             backing,
             offset,
@@ -1596,9 +1952,17 @@ fn encode_handle(module: &Module, h: Handle<naga::ir::Type>, v: &Val, backing: &
                 encode_scalar(backing, offset + i * w, e, *scalar);
             }
         }
-        TypeInner::Matrix { columns, rows, scalar } => {
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
             let stride = matrix_col_stride(*rows, *scalar, space);
-            let rn = match rows { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 };
+            let rn = match rows {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
             let w = scalar.width as usize;
             let elems = v.flat_scalars();
             for c in 0..*columns as usize {
@@ -1628,7 +1992,14 @@ fn encode_handle(module: &Module, h: Handle<naga::ir::Type>, v: &Val, backing: &
             };
             for (i, m) in members.iter().enumerate() {
                 if i < fields.len() {
-                    encode_handle(module, m.ty, &fields[i], backing, offset + offsets[i], space);
+                    encode_handle(
+                        module,
+                        m.ty,
+                        &fields[i],
+                        backing,
+                        offset + offsets[i],
+                        space,
+                    );
                 }
             }
         }
@@ -1649,7 +2020,9 @@ fn decode_scalar_at(backing: &Backing, offset: usize, s: naga::ir::Scalar) -> Va
     match (s.kind, s.width) {
         (ScalarKind::Float, 8) => Val::F64(f64::from_le_bytes(buf[..8].try_into().unwrap())),
         (ScalarKind::Float, 4) => Val::F32(f32::from_le_bytes(buf[..4].try_into().unwrap())),
-        (ScalarKind::Float, 2) => Val::F32(half_to_f32(u16::from_le_bytes(buf[..2].try_into().unwrap()))),
+        (ScalarKind::Float, 2) => Val::F32(half_to_f32(u16::from_le_bytes(
+            buf[..2].try_into().unwrap(),
+        ))),
         (ScalarKind::Sint, 8) => Val::I64(i64::from_le_bytes(buf[..8].try_into().unwrap())),
         (ScalarKind::Sint, 4) => Val::I32(i32::from_le_bytes(buf[..4].try_into().unwrap())),
         (ScalarKind::Sint, 2) => Val::I32(i16::from_le_bytes(buf[..2].try_into().unwrap()) as i32),
@@ -1699,7 +2072,11 @@ pub fn half_to_f32(h: u16) -> f32 {
     }
     if exp == 31 {
         return if frac == 0 {
-            if sign == 1 { f32::NEG_INFINITY } else { f32::INFINITY }
+            if sign == 1 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            }
         } else {
             f32::NAN
         };
@@ -1732,7 +2109,11 @@ pub fn f32_to_half(v: f32) -> u16 {
         let out = m >> shift;
         let rem = m & ((1u32 << shift) - 1);
         let halfway = 1u32 << (shift - 1);
-        let rounded = if rem > halfway || (rem == halfway && (out & 1) == 1) { out + 1 } else { out };
+        let rounded = if rem > halfway || (rem == halfway && (out & 1) == 1) {
+            out + 1
+        } else {
+            out
+        };
         return sign | rounded as u16;
     }
     sign | ((e as u16) << 10) | ((frac >> 13) as u16)
@@ -1741,7 +2122,10 @@ pub fn f32_to_half(v: f32) -> u16 {
 pub fn ptr_access(module: &Module, ptr: &PtrVal, index: usize, is_index: bool) -> (usize, PtrTy) {
     let d = ptr_pointee(module, &ptr.ty);
     match d {
-        Declar::ValuePointer { scalar, .. } => (ptr.offset + index * scalar.width as usize, PtrTy::ValuePointer { size: None, scalar }),
+        Declar::ValuePointer { scalar, .. } => (
+            ptr.offset + index * scalar.width as usize,
+            PtrTy::ValuePointer { size: None, scalar },
+        ),
         Declar::Handle(h) => match &module.types[h].inner {
             TypeInner::Array { base, .. } => {
                 let stride = array_stride(module, *base, ptr.space);
@@ -1749,24 +2133,41 @@ pub fn ptr_access(module: &Module, ptr: &PtrVal, index: usize, is_index: bool) -
             }
             TypeInner::Vector { scalar, .. } => (
                 ptr.offset + index * scalar.width as usize,
-                PtrTy::ValuePointer { size: None, scalar: *scalar },
+                PtrTy::ValuePointer {
+                    size: None,
+                    scalar: *scalar,
+                },
             ),
             TypeInner::Matrix { rows, scalar, .. } => {
                 let stride = matrix_col_stride(*rows, *scalar, ptr.space);
                 (
                     ptr.offset + index * stride,
-                    PtrTy::ValuePointer { size: Some(*rows), scalar: *scalar },
+                    PtrTy::ValuePointer {
+                        size: Some(*rows),
+                        scalar: *scalar,
+                    },
                 )
             }
             TypeInner::Struct { .. } => {
-                assert!(is_index, "recwgpu interp: struct access must use AccessIndex");
+                assert!(
+                    is_index,
+                    "recwgpu interp: struct access must use AccessIndex"
+                );
                 let offsets = struct_member_offsets(module, h, ptr.space);
-                let TypeInner::Struct { members, .. } = &module.types[h].inner else { unreachable!() };
-                (ptr.offset + offsets[index], PtrTy::Handle(members[index].ty))
+                let TypeInner::Struct { members, .. } = &module.types[h].inner else {
+                    unreachable!()
+                };
+                (
+                    ptr.offset + offsets[index],
+                    PtrTy::Handle(members[index].ty),
+                )
             }
             TypeInner::Scalar(s) => (
                 ptr.offset + index * s.width as usize,
-                PtrTy::ValuePointer { size: None, scalar: *s },
+                PtrTy::ValuePointer {
+                    size: None,
+                    scalar: *s,
+                },
             ),
             _ => (ptr.offset, ptr.ty.clone()),
         },
@@ -1779,20 +2180,40 @@ pub fn zero_val(module: &Module, h: Handle<naga::ir::Type>) -> Val {
         TypeInner::ValuePointer { size, scalar, .. } => match size {
             None => zero_scalar(*scalar),
             Some(s) => {
-                let n = match s { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 };
+                let n = match s {
+                    VectorSize::Bi => 2,
+                    VectorSize::Tri => 3,
+                    VectorSize::Quad => 4,
+                };
                 Val::Vec(vec![zero_scalar(*scalar); n])
             }
         },
         TypeInner::Scalar(s) => zero_scalar(*s),
         TypeInner::Atomic(s) => zero_scalar(*s),
         TypeInner::Vector { size, scalar } => {
-            let n = match size { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 };
+            let n = match size {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
             Val::Vec(vec![zero_scalar(*scalar); n])
         }
-        TypeInner::Matrix { columns, rows, scalar } => {
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
             let cn = *columns as usize;
-            let rn = match rows { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 };
-            Val::Mat { cols: cn as u8, rows: rn as u8, elems: vec![zero_scalar(*scalar); cn * rn] }
+            let rn = match rows {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
+            Val::Mat {
+                cols: cn as u8,
+                rows: rn as u8,
+                elems: vec![zero_scalar(*scalar); cn * rn],
+            }
         }
         TypeInner::Array { base, size, .. } => {
             let count = match size {
@@ -1801,7 +2222,9 @@ pub fn zero_val(module: &Module, h: Handle<naga::ir::Type>) -> Val {
             };
             Val::Arr((0..count).map(|_| zero_val(module, *base)).collect())
         }
-        TypeInner::Struct { members, .. } => Val::Struct(members.iter().map(|m| zero_val(module, m.ty)).collect()),
+        TypeInner::Struct { members, .. } => {
+            Val::Struct(members.iter().map(|m| zero_val(module, m.ty)).collect())
+        }
         _ => Val::U32(0),
     }
 }
@@ -1847,7 +2270,11 @@ pub fn compose_val(module: &Module, ty: Handle<naga::ir::Type>, vals: Vec<Val>) 
             let elems: Vec<Val> = vals.iter().flat_map(|v| v.flat_scalars()).collect();
             Val::Mat {
                 cols: *columns as u8,
-                rows: match rows { VectorSize::Bi => 2, VectorSize::Tri => 3, VectorSize::Quad => 4 } as u8,
+                rows: match rows {
+                    VectorSize::Bi => 2,
+                    VectorSize::Tri => 3,
+                    VectorSize::Quad => 4,
+                } as u8,
                 elems,
             }
         }
@@ -1893,21 +2320,42 @@ fn abs_scalar(a: &Val) -> Val {
 
 pub fn binary_op(op: BinaryOperator, a: &Val, b: &Val) -> Val {
     if op == BinaryOperator::Multiply {
-        if let Val::Mat { cols: ac, rows: ar, elems: ae } = a {
+        if let Val::Mat {
+            cols: ac,
+            rows: ar,
+            elems: ae,
+        } = a
+        {
             match b {
-                Val::Mat { cols: bc, rows: br, elems: be } => {
+                Val::Mat {
+                    cols: bc,
+                    rows: br,
+                    elems: be,
+                } => {
                     if *ar == *bc {
                         let mut out = vec![Val::F32(0.0); (*ac as usize) * (*br as usize)];
                         for c in 0..*bc as usize {
                             for r in 0..*ar as usize {
                                 let mut acc = Val::F32(0.0);
                                 for k in 0..*ac as usize {
-                                    acc = binary_op(BinaryOperator::Add, &acc, &binary_op(BinaryOperator::Multiply, &ae[c * (*ar as usize) + k], &be[k * (*br as usize) + r]));
+                                    acc = binary_op(
+                                        BinaryOperator::Add,
+                                        &acc,
+                                        &binary_op(
+                                            BinaryOperator::Multiply,
+                                            &ae[c * (*ar as usize) + k],
+                                            &be[k * (*br as usize) + r],
+                                        ),
+                                    );
                                 }
                                 out[c * (*ar as usize) + r] = acc;
                             }
                         }
-                        return Val::Mat { cols: *bc, rows: *ar, elems: out };
+                        return Val::Mat {
+                            cols: *bc,
+                            rows: *ar,
+                            elems: out,
+                        };
                     }
                 }
                 Val::Vec(ve) => {
@@ -1916,7 +2364,15 @@ pub fn binary_op(op: BinaryOperator, a: &Val, b: &Val) -> Val {
                         for r in 0..*ar as usize {
                             let mut acc = Val::F32(0.0);
                             for c in 0..*ac as usize {
-                                acc = binary_op(BinaryOperator::Add, &acc, &binary_op(BinaryOperator::Multiply, &ae[c * (*ar as usize) + r], &ve[c]));
+                                acc = binary_op(
+                                    BinaryOperator::Add,
+                                    &acc,
+                                    &binary_op(
+                                        BinaryOperator::Multiply,
+                                        &ae[c * (*ar as usize) + r],
+                                        &ve[c],
+                                    ),
+                                );
                             }
                             out.push(acc);
                         }
@@ -1926,14 +2382,27 @@ pub fn binary_op(op: BinaryOperator, a: &Val, b: &Val) -> Val {
                 _ => {}
             }
         }
-        if let Val::Mat { cols: bc, rows: br, elems: be } = b {
+        if let Val::Mat {
+            cols: bc,
+            rows: br,
+            elems: be,
+        } = b
+        {
             if let Val::Vec(ve) = a {
                 if *br as usize == ve.len() {
                     let mut out = Vec::new();
                     for c in 0..*bc as usize {
                         let mut acc = Val::F32(0.0);
                         for r in 0..*br as usize {
-                            acc = binary_op(BinaryOperator::Add, &acc, &binary_op(BinaryOperator::Multiply, &ve[r], &be[c * (*br as usize) + r]));
+                            acc = binary_op(
+                                BinaryOperator::Add,
+                                &acc,
+                                &binary_op(
+                                    BinaryOperator::Multiply,
+                                    &ve[r],
+                                    &be[c * (*br as usize) + r],
+                                ),
+                            );
                         }
                         out.push(acc);
                     }
@@ -1948,7 +2417,12 @@ pub fn binary_op(op: BinaryOperator, a: &Val, b: &Val) -> Val {
 
 fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
     use BinaryOperator::*;
-    if x.scalar_kind() == ScalarKind::Bool || matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual | LogicalAnd | LogicalOr) && x.scalar_kind() == ScalarKind::Bool {
+    if x.scalar_kind() == ScalarKind::Bool
+        || matches!(
+            op,
+            Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual | LogicalAnd | LogicalOr
+        ) && x.scalar_kind() == ScalarKind::Bool
+    {
         let a = x.as_bool();
         let b = y.as_bool();
         return Val::Bool(match op {
@@ -1962,18 +2436,41 @@ fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
     }
     match op {
         Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
-            let cmp = if x.scalar_kind() == ScalarKind::Float || y.scalar_kind() == ScalarKind::Float {
+            let cmp = if x.scalar_kind() == ScalarKind::Float
+                || y.scalar_kind() == ScalarKind::Float
+            {
                 let a = x.as_f64();
                 let b = y.as_f64();
-                match op { Equal => a == b, NotEqual => a != b, Less => a < b, LessEqual => a <= b, Greater => a > b, _ => a >= b }
+                match op {
+                    Equal => a == b,
+                    NotEqual => a != b,
+                    Less => a < b,
+                    LessEqual => a <= b,
+                    Greater => a > b,
+                    _ => a >= b,
+                }
             } else if x.scalar_kind() == ScalarKind::Uint || y.scalar_kind() == ScalarKind::Uint {
                 let a = x.as_u64();
                 let b = y.as_u64();
-                match op { Equal => a == b, NotEqual => a != b, Less => a < b, LessEqual => a <= b, Greater => a > b, _ => a >= b }
+                match op {
+                    Equal => a == b,
+                    NotEqual => a != b,
+                    Less => a < b,
+                    LessEqual => a <= b,
+                    Greater => a > b,
+                    _ => a >= b,
+                }
             } else {
                 let a = x.as_i64();
                 let b = y.as_i64();
-                match op { Equal => a == b, NotEqual => a != b, Less => a < b, LessEqual => a <= b, Greater => a > b, _ => a >= b }
+                match op {
+                    Equal => a == b,
+                    NotEqual => a != b,
+                    Less => a < b,
+                    LessEqual => a <= b,
+                    Greater => a > b,
+                    _ => a >= b,
+                }
             };
             Val::Bool(cmp)
         }
@@ -2003,11 +2500,23 @@ fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
             if matches!(x, Val::F64(_)) || matches!(y, Val::F64(_)) {
                 let a = x.as_f64();
                 let b = y.as_f64();
-                Val::F64(match op { Add => a + b, Subtract => a - b, Multiply => a * b, Divide => a / b, _ => a % b })
+                Val::F64(match op {
+                    Add => a + b,
+                    Subtract => a - b,
+                    Multiply => a * b,
+                    Divide => a / b,
+                    _ => a % b,
+                })
             } else if matches!(x, Val::F32(_)) || matches!(y, Val::F32(_)) {
                 let a = x.as_f32();
                 let b = y.as_f32();
-                Val::F32(match op { Add => a + b, Subtract => a - b, Multiply => a * b, Divide => a / b, _ => a % b })
+                Val::F32(match op {
+                    Add => a + b,
+                    Subtract => a - b,
+                    Multiply => a * b,
+                    Divide => a / b,
+                    _ => a % b,
+                })
             } else if matches!(x, Val::U64(_)) || matches!(y, Val::U64(_)) {
                 let a = x.as_u64();
                 let b = y.as_u64();
@@ -2015,8 +2524,20 @@ fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
                     Add => a.wrapping_add(b),
                     Subtract => a.wrapping_sub(b),
                     Multiply => a.wrapping_mul(b),
-                    Divide => if b == 0 { 0 } else { a / b },
-                    _ => if b == 0 { 0 } else { a % b },
+                    Divide => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a / b
+                        }
+                    }
+                    _ => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a % b
+                        }
+                    }
                 })
             } else if matches!(x, Val::I64(_)) || matches!(y, Val::I64(_)) {
                 let a = x.as_i64();
@@ -2025,8 +2546,20 @@ fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
                     Add => a.wrapping_add(b),
                     Subtract => a.wrapping_sub(b),
                     Multiply => a.wrapping_mul(b),
-                    Divide => if b == 0 { 0 } else { a / b },
-                    _ => if b == 0 { 0 } else { a % b },
+                    Divide => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a / b
+                        }
+                    }
+                    _ => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a % b
+                        }
+                    }
                 })
             } else if x.scalar_kind() == ScalarKind::Uint || y.scalar_kind() == ScalarKind::Uint {
                 let a = x.as_u64() as u32;
@@ -2035,8 +2568,20 @@ fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
                     Add => a.wrapping_add(b),
                     Subtract => a.wrapping_sub(b),
                     Multiply => a.wrapping_mul(b),
-                    Divide => if b == 0 { 0 } else { a / b },
-                    _ => if b == 0 { 0 } else { a % b },
+                    Divide => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a / b
+                        }
+                    }
+                    _ => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a % b
+                        }
+                    }
                 })
             } else {
                 let a = x.as_i64() as i32;
@@ -2045,8 +2590,20 @@ fn scalar_binary(op: BinaryOperator, x: &Val, y: &Val) -> Val {
                     Add => a.wrapping_add(b),
                     Subtract => a.wrapping_sub(b),
                     Multiply => a.wrapping_mul(b),
-                    Divide => if b == 0 { 0 } else { a / b },
-                    _ => if b == 0 { 0 } else { a % b },
+                    Divide => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a / b
+                        }
+                    }
+                    _ => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a % b
+                        }
+                    }
                 })
             }
         }
@@ -2061,15 +2618,31 @@ pub fn select_op(cond: &Val, a: &Val, b: &Val) -> Val {
             let vals: Vec<Val> = cs
                 .iter()
                 .enumerate()
-                .map(|(i, c)| if c.as_bool() { ae[i].clone() } else { be[i].clone() })
+                .map(|(i, c)| {
+                    if c.as_bool() {
+                        ae[i].clone()
+                    } else {
+                        be[i].clone()
+                    }
+                })
                 .collect();
             match a {
                 Val::Vec(_) => Val::Vec(vals),
-                Val::Mat { cols, rows, .. } => Val::Mat { cols: *cols, rows: *rows, elems: vals },
+                Val::Mat { cols, rows, .. } => Val::Mat {
+                    cols: *cols,
+                    rows: *rows,
+                    elems: vals,
+                },
                 _ => vals.into_iter().next().unwrap_or(Val::Bool(false)),
             }
         }
-        _ => if cond.as_bool() { a.clone() } else { b.clone() },
+        _ => {
+            if cond.as_bool() {
+                a.clone()
+            } else {
+                b.clone()
+            }
+        }
     }
 }
 
@@ -2083,7 +2656,14 @@ pub fn relational_op(fun: RelationalFunction, v: &Val) -> Val {
     }
 }
 
-pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: Option<&Val>, module: &Module) -> Val {
+pub fn math_op(
+    fun: MathFunction,
+    a: &Val,
+    b: Option<&Val>,
+    c: Option<&Val>,
+    d: Option<&Val>,
+    module: &Module,
+) -> Val {
     use MathFunction::*;
     let zero = || Val::F32(0.0);
     let b_missing = b.is_none();
@@ -2099,7 +2679,11 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
             let be = b.unwrap().flat_scalars();
             let mut acc = Val::F32(0.0);
             for (x, y) in ae.iter().zip(be.iter()) {
-                acc = binary_op(BinaryOperator::Add, &acc, &binary_op(BinaryOperator::Multiply, x, y));
+                acc = binary_op(
+                    BinaryOperator::Add,
+                    &acc,
+                    &binary_op(BinaryOperator::Multiply, x, y),
+                );
             }
             acc
         }
@@ -2111,7 +2695,11 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
             for i in 0..4 {
                 let xb = ((xv >> (i * 8)) & 0xff) as u8;
                 let yb = ((yv >> (i * 8)) & 0xff) as u8;
-                let (x, y) = if signed { (xb as i8 as i32, yb as i8 as i32) } else { (xb as i32, yb as i32) };
+                let (x, y) = if signed {
+                    (xb as i8 as i32, yb as i8 as i32)
+                } else {
+                    (xb as i32, yb as i32)
+                };
                 acc += x * y;
             }
             Val::I32(acc)
@@ -2120,66 +2708,157 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
             let x = pad3(a.flat_scalars());
             let y = pad3(b.unwrap().flat_scalars());
             Val::Vec(vec![
-                binary_op(BinaryOperator::Subtract, &binary_op(BinaryOperator::Multiply, &x[1], &y[2]), &binary_op(BinaryOperator::Multiply, &x[2], &y[1])),
-                binary_op(BinaryOperator::Subtract, &binary_op(BinaryOperator::Multiply, &x[2], &y[0]), &binary_op(BinaryOperator::Multiply, &x[0], &y[2])),
-                binary_op(BinaryOperator::Subtract, &binary_op(BinaryOperator::Multiply, &x[0], &y[1]), &binary_op(BinaryOperator::Multiply, &x[1], &y[0])),
+                binary_op(
+                    BinaryOperator::Subtract,
+                    &binary_op(BinaryOperator::Multiply, &x[1], &y[2]),
+                    &binary_op(BinaryOperator::Multiply, &x[2], &y[1]),
+                ),
+                binary_op(
+                    BinaryOperator::Subtract,
+                    &binary_op(BinaryOperator::Multiply, &x[2], &y[0]),
+                    &binary_op(BinaryOperator::Multiply, &x[0], &y[2]),
+                ),
+                binary_op(
+                    BinaryOperator::Subtract,
+                    &binary_op(BinaryOperator::Multiply, &x[0], &y[1]),
+                    &binary_op(BinaryOperator::Multiply, &x[1], &y[0]),
+                ),
             ])
         }
         Length => {
             let e = a.flat_scalars();
             let mut acc = 0f64;
-            for x in &e { let v = x.as_f64(); acc += v * v; }
+            for x in &e {
+                let v = x.as_f64();
+                acc += v * v;
+            }
             let inst = e.first().cloned().unwrap_or(zero());
-            scalar_convert(&Val::F64(acc.sqrt()), inst.scalar_kind(), inst.scalar_width())
+            scalar_convert(
+                &Val::F64(acc.sqrt()),
+                inst.scalar_kind(),
+                inst.scalar_width(),
+            )
         }
         Distance => {
             let ae = a.flat_scalars();
             let be = b.unwrap().flat_scalars();
             let mut acc = 0f64;
-            for (x, y) in ae.iter().zip(be.iter()) { let dd = x.as_f64() - y.as_f64(); acc += dd * dd; }
+            for (x, y) in ae.iter().zip(be.iter()) {
+                let dd = x.as_f64() - y.as_f64();
+                acc += dd * dd;
+            }
             let inst = ae.first().cloned().unwrap_or_else(zero);
-            scalar_convert(&Val::F64(acc.sqrt()), inst.scalar_kind(), inst.scalar_width())
+            scalar_convert(
+                &Val::F64(acc.sqrt()),
+                inst.scalar_kind(),
+                inst.scalar_width(),
+            )
         }
         Normalize => {
             let e = a.flat_scalars();
             let mut acc = 0f64;
-            for x in &e { let v = x.as_f64(); acc += v * v; }
+            for x in &e {
+                let v = x.as_f64();
+                acc += v * v;
+            }
             let len = acc.sqrt();
-            if len == 0.0 { a.clone() } else { map1(a, &|x| scalar_convert(&Val::F64(x.as_f64() / len), x.scalar_kind(), x.scalar_width())) }
+            if len == 0.0 {
+                a.clone()
+            } else {
+                map1(a, &|x| {
+                    scalar_convert(
+                        &Val::F64(x.as_f64() / len),
+                        x.scalar_kind(),
+                        x.scalar_width(),
+                    )
+                })
+            }
         }
         FaceForward => {
             let n = a.flat_scalars();
             let incident = b.unwrap().flat_scalars();
-            let ni = n.iter().zip(incident.iter()).map(|(x, y)| x.as_f64() * y.as_f64()).sum::<f64>();
-            if ni < 0.0 { a.clone() } else { map1(a, &|s| scalar_convert(&Val::F64(-s.as_f64()), s.scalar_kind(), s.scalar_width())) }
+            let ni = n
+                .iter()
+                .zip(incident.iter())
+                .map(|(x, y)| x.as_f64() * y.as_f64())
+                .sum::<f64>();
+            if ni < 0.0 {
+                a.clone()
+            } else {
+                map1(a, &|s| {
+                    scalar_convert(&Val::F64(-s.as_f64()), s.scalar_kind(), s.scalar_width())
+                })
+            }
         }
         Reflect => {
             let i = a.flat_scalars();
             let mut n = b.unwrap().flat_scalars();
             n.resize(i.len(), Val::F32(0.0));
-            let dot: f64 = i.iter().zip(n.iter()).map(|(x, y)| x.as_f64() * y.as_f64()).sum();
-            Val::Vec(i.iter().enumerate().map(|(idx, x)| scalar_convert(&Val::F64(x.as_f64() - 2.0 * dot * n[idx].as_f64()), x.scalar_kind(), x.scalar_width())).collect())
+            let dot: f64 = i
+                .iter()
+                .zip(n.iter())
+                .map(|(x, y)| x.as_f64() * y.as_f64())
+                .sum();
+            Val::Vec(
+                i.iter()
+                    .enumerate()
+                    .map(|(idx, x)| {
+                        scalar_convert(
+                            &Val::F64(x.as_f64() - 2.0 * dot * n[idx].as_f64()),
+                            x.scalar_kind(),
+                            x.scalar_width(),
+                        )
+                    })
+                    .collect(),
+            )
         }
         Refract => {
             let i = a.flat_scalars();
             let mut n = b.unwrap().flat_scalars();
             n.resize(i.len(), Val::F32(0.0));
             let eta = c.map(|v| v.as_f64()).unwrap_or(1.0);
-            let dot: f64 = i.iter().zip(n.iter()).map(|(x, y)| x.as_f64() * y.as_f64()).sum();
+            let dot: f64 = i
+                .iter()
+                .zip(n.iter())
+                .map(|(x, y)| x.as_f64() * y.as_f64())
+                .sum();
             let k = 1.0 - eta * eta * (1.0 - dot * dot);
             if k < 0.0 {
-                Val::Vec(i.iter().map(|x| scalar_convert(&Val::F64(0.0), x.scalar_kind(), x.scalar_width())).collect())
+                Val::Vec(
+                    i.iter()
+                        .map(|x| scalar_convert(&Val::F64(0.0), x.scalar_kind(), x.scalar_width()))
+                        .collect(),
+                )
             } else {
                 let f = eta * dot + k.sqrt();
-                Val::Vec(i.iter().enumerate().map(|(idx, x)| scalar_convert(&Val::F64(eta * x.as_f64() - f * n[idx].as_f64()), x.scalar_kind(), x.scalar_width())).collect())
+                Val::Vec(
+                    i.iter()
+                        .enumerate()
+                        .map(|(idx, x)| {
+                            scalar_convert(
+                                &Val::F64(eta * x.as_f64() - f * n[idx].as_f64()),
+                                x.scalar_kind(),
+                                x.scalar_width(),
+                            )
+                        })
+                        .collect(),
+                )
             }
         }
         Outer => {
             let xe = a.flat_scalars();
             let ye = b.unwrap().flat_scalars();
             let mut elems = Vec::new();
-            for xv in &xe { for yv in &ye { elems.push(binary_op(BinaryOperator::Multiply, xv, yv)); } }
-            Val::Mat { cols: ye.len() as u8, rows: xe.len() as u8, elems }
+            for xv in &xe {
+                for yv in &ye {
+                    elems.push(binary_op(BinaryOperator::Multiply, xv, yv));
+                }
+            }
+            Val::Mat {
+                cols: ye.len() as u8,
+                rows: xe.len() as u8,
+                elems,
+            }
         }
         Transpose => {
             if let Val::Mat { cols, rows, elems } = a {
@@ -2189,53 +2868,111 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
                         out[r * (*cols as usize) + c] = elems[c * (*rows as usize) + r].clone();
                     }
                 }
-                Val::Mat { cols: *rows, rows: *cols, elems: out }
-            } else { a.clone() }
+                Val::Mat {
+                    cols: *rows,
+                    rows: *cols,
+                    elems: out,
+                }
+            } else {
+                a.clone()
+            }
         }
         Determinant => {
             if let Val::Mat { cols, rows, elems } = a {
                 let n = *cols as usize;
-                let mut m: Vec<Vec<f64>> = (0..n).map(|r| (0..n).map(|c| elems[c * (*rows as usize) + r].as_f64()).collect()).collect();
+                let mut m: Vec<Vec<f64>> = (0..n)
+                    .map(|r| {
+                        (0..n)
+                            .map(|c| elems[c * (*rows as usize) + r].as_f64())
+                            .collect()
+                    })
+                    .collect();
                 let mut det = 1.0;
                 for i in 0..n {
                     let mut piv = i;
-                    for r in i..n { if m[r][i].abs() > m[piv][i].abs() { piv = r; } }
-                    if m[piv][i].abs() < 1e-12 { return Val::F32(0.0); }
-                    if piv != i { m.swap(i, piv); det = -det; }
+                    for r in i..n {
+                        if m[r][i].abs() > m[piv][i].abs() {
+                            piv = r;
+                        }
+                    }
+                    if m[piv][i].abs() < 1e-12 {
+                        return Val::F32(0.0);
+                    }
+                    if piv != i {
+                        m.swap(i, piv);
+                        det = -det;
+                    }
                     det *= m[i][i];
                     for r in i + 1..n {
                         let f = m[r][i] / m[i][i];
-                        for cc in i..n { let v = m[i][cc] * f; m[r][cc] -= v; }
+                        for cc in i..n {
+                            let v = m[i][cc] * f;
+                            m[r][cc] -= v;
+                        }
                     }
                 }
-                scalar_convert(&Val::F64(det), elems[0].scalar_kind(), elems[0].scalar_width())
-            } else { zero() }
+                scalar_convert(
+                    &Val::F64(det),
+                    elems[0].scalar_kind(),
+                    elems[0].scalar_width(),
+                )
+            } else {
+                zero()
+            }
         }
         Inverse => {
             if let Val::Mat { cols, rows, elems } = a {
                 let n = *cols as usize;
-                let mut aug: Vec<Vec<f64>> = (0..n).map(|r| {
-                    let mut row: Vec<f64> = (0..n).map(|c| elems[c * (*rows as usize) + r].as_f64()).collect();
-                    row.extend((0..n).map(|c| if c == r { 1.0 } else { 0.0 }));
-                    row
-                }).collect();
+                let mut aug: Vec<Vec<f64>> = (0..n)
+                    .map(|r| {
+                        let mut row: Vec<f64> = (0..n)
+                            .map(|c| elems[c * (*rows as usize) + r].as_f64())
+                            .collect();
+                        row.extend((0..n).map(|c| if c == r { 1.0 } else { 0.0 }));
+                        row
+                    })
+                    .collect();
                 for i in 0..n {
                     let mut piv = i;
-                    for r in i..n { if aug[r][i].abs() > aug[piv][i].abs() { piv = r; } }
+                    for r in i..n {
+                        if aug[r][i].abs() > aug[piv][i].abs() {
+                            piv = r;
+                        }
+                    }
                     aug.swap(i, piv);
                     let d = aug[i][i];
-                    for cc in 0..2 * n { let v = aug[i][cc] / d; aug[i][cc] = v; }
+                    for cc in 0..2 * n {
+                        let v = aug[i][cc] / d;
+                        aug[i][cc] = v;
+                    }
                     for r in 0..n {
                         if r != i {
                             let f = aug[r][i];
-                            for cc in 0..2 * n { let v = aug[i][cc] * f; aug[r][cc] -= v; }
+                            for cc in 0..2 * n {
+                                let v = aug[i][cc] * f;
+                                aug[r][cc] -= v;
+                            }
                         }
                     }
                 }
                 let mut out = Vec::new();
-                for c in 0..n { for r in 0..n { out.push(scalar_convert(&Val::F64(aug[r][n + c]), elems[0].scalar_kind(), elems[0].scalar_width())); } }
-                Val::Mat { cols: n as u8, rows: n as u8, elems: out }
-            } else { a.clone() }
+                for c in 0..n {
+                    for r in 0..n {
+                        out.push(scalar_convert(
+                            &Val::F64(aug[r][n + c]),
+                            elems[0].scalar_kind(),
+                            elems[0].scalar_width(),
+                        ));
+                    }
+                }
+                Val::Mat {
+                    cols: n as u8,
+                    rows: n as u8,
+                    elems: out,
+                }
+            } else {
+                a.clone()
+            }
         }
         Modf | Frexp => {
             let _ = (module, c, d);
@@ -2247,27 +2984,54 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
                 for x in &elems {
                     let v = x.as_f64();
                     if is_modf {
-                        first.push(scalar_convert(&Val::F64(v.fract()), x.scalar_kind(), x.scalar_width()));
-                        second.push(scalar_convert(&Val::F64(v.trunc()), x.scalar_kind(), x.scalar_width()));
+                        first.push(scalar_convert(
+                            &Val::F64(v.fract()),
+                            x.scalar_kind(),
+                            x.scalar_width(),
+                        ));
+                        second.push(scalar_convert(
+                            &Val::F64(v.trunc()),
+                            x.scalar_kind(),
+                            x.scalar_width(),
+                        ));
                     } else {
                         let (frac, exp) = frexp_f64(v);
-                        first.push(scalar_convert(&Val::F64(frac), x.scalar_kind(), x.scalar_width()));
+                        first.push(scalar_convert(
+                            &Val::F64(frac),
+                            x.scalar_kind(),
+                            x.scalar_width(),
+                        ));
                         second.push(Val::I32(exp));
                     }
                 }
-                Val::Struct(vec![Val::Vec(first), if is_modf { Val::Vec(second) } else { Val::Vec(second) }])
+                Val::Struct(vec![
+                    Val::Vec(first),
+                    if is_modf {
+                        Val::Vec(second)
+                    } else {
+                        Val::Vec(second)
+                    },
+                ])
             } else {
                 let v = a.as_f64();
                 if is_modf {
-                    Val::Struct(vec![scalar_convert(&Val::F64(v.fract()), a.scalar_kind(), a.scalar_width()), scalar_convert(&Val::F64(v.trunc()), a.scalar_kind(), a.scalar_width())])
+                    Val::Struct(vec![
+                        scalar_convert(&Val::F64(v.fract()), a.scalar_kind(), a.scalar_width()),
+                        scalar_convert(&Val::F64(v.trunc()), a.scalar_kind(), a.scalar_width()),
+                    ])
                 } else {
                     let (frac, exp) = frexp_f64(v);
-                    Val::Struct(vec![scalar_convert(&Val::F64(frac), a.scalar_kind(), a.scalar_width()), Val::I32(exp)])
+                    Val::Struct(vec![
+                        scalar_convert(&Val::F64(frac), a.scalar_kind(), a.scalar_width()),
+                        Val::I32(exp),
+                    ])
                 }
             }
         }
-        Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float | Pack4xI8 | Pack4xU8 | Pack4xI8Clamp | Pack4xU8Clamp => pack_op(fun, a),
-        Unpack4x8snorm | Unpack4x8unorm | Unpack2x16snorm | Unpack2x16unorm | Unpack2x16float | Unpack4xI8 | Unpack4xU8 => unpack_op(fun, a),
+        Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float | Pack4xI8
+        | Pack4xU8 | Pack4xI8Clamp | Pack4xU8Clamp => pack_op(fun, a),
+        Unpack4x8snorm | Unpack4x8unorm | Unpack2x16snorm | Unpack2x16unorm | Unpack2x16float
+        | Unpack4xI8 | Unpack4xU8 => unpack_op(fun, a),
         QuantizeToF16 => map1(a, &|x| Val::F32(half_to_f32(f32_to_half(x.as_f32())))),
         ExtractBits => {
             let off = b.map(|v| v.as_u64() as u32).unwrap_or(0);
@@ -2290,7 +3054,11 @@ pub fn math_op(fun: MathFunction, a: &Val, b: Option<&Val>, c: Option<&Val>, d: 
                     if fun == Ldexp {
                         map2(a, bv, &|x, y| {
                             let e = y.as_i64() as i32;
-                            scalar_convert(&Val::F64(x.as_f64() * (2f64).powi(e)), x.scalar_kind(), x.scalar_width())
+                            scalar_convert(
+                                &Val::F64(x.as_f64() * (2f64).powi(e)),
+                                x.scalar_kind(),
+                                x.scalar_width(),
+                            )
                         })
                     } else {
                         let (a2, b2) = broadcast2(a, bv);
@@ -2320,37 +3088,57 @@ fn pack_op(fun: MathFunction, a: &Val) -> Val {
     match fun {
         Pack4x8snorm => {
             let mut u = 0u32;
-            for i in 0..4 { let s = (get(i).clamp(-1.0, 1.0) * 127.0).round() as i8 as u8; u |= (s as u32) << (i * 8); }
+            for i in 0..4 {
+                let s = (get(i).clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+                u |= (s as u32) << (i * 8);
+            }
             Val::U32(u)
         }
         Pack4x8unorm => {
             let mut u = 0u32;
-            for i in 0..4 { let s = (get(i).clamp(0.0, 1.0) * 255.0).round() as u8; u |= (s as u32) << (i * 8); }
+            for i in 0..4 {
+                let s = (get(i).clamp(0.0, 1.0) * 255.0).round() as u8;
+                u |= (s as u32) << (i * 8);
+            }
             Val::U32(u)
         }
         Pack2x16snorm => {
             let mut u = 0u32;
-            for i in 0..2 { let s = (get(i).clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16; u |= (s as u32) << (i * 16); }
+            for i in 0..2 {
+                let s = (get(i).clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+                u |= (s as u32) << (i * 16);
+            }
             Val::U32(u)
         }
         Pack2x16unorm => {
             let mut u = 0u32;
-            for i in 0..2 { let s = (get(i).clamp(0.0, 1.0) * 65535.0).round() as u16; u |= (s as u32) << (i * 16); }
+            for i in 0..2 {
+                let s = (get(i).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                u |= (s as u32) << (i * 16);
+            }
             Val::U32(u)
         }
         Pack2x16float => {
             let mut u = 0u32;
-            for i in 0..2 { u |= (f32_to_half(get(i) as f32) as u32) << (i * 16); }
+            for i in 0..2 {
+                u |= (f32_to_half(get(i) as f32) as u32) << (i * 16);
+            }
             Val::U32(u)
         }
         Pack4xI8 | Pack4xI8Clamp => {
             let mut u = 0u32;
-            for i in 0..4 { let s = e.get(i).map(|v| v.as_i64()).unwrap_or(0).clamp(-128, 127) as i8 as u8; u |= (s as u32) << (i * 8); }
+            for i in 0..4 {
+                let s = e.get(i).map(|v| v.as_i64()).unwrap_or(0).clamp(-128, 127) as i8 as u8;
+                u |= (s as u32) << (i * 8);
+            }
             Val::I32(u as i32)
         }
         Pack4xU8 | Pack4xU8Clamp => {
             let mut u = 0u32;
-            for i in 0..4 { let s = e.get(i).map(|v| v.as_u64()).unwrap_or(0).min(255) as u8; u |= (s as u32) << (i * 8); }
+            for i in 0..4 {
+                let s = e.get(i).map(|v| v.as_u64()).unwrap_or(0).min(255) as u8;
+                u |= (s as u32) << (i * 8);
+            }
             Val::U32(u)
         }
         _ => Val::U32(0),
@@ -2361,12 +3149,36 @@ fn unpack_op(fun: MathFunction, a: &Val) -> Val {
     use MathFunction::*;
     let u = a.as_u64() as u32;
     match fun {
-        Unpack4x8snorm => Val::Vec((0..4).map(|i| Val::F32(((u >> (i * 8)) & 0xff) as u8 as i8 as f32 / 127.0)).collect()),
-        Unpack4x8unorm => Val::Vec((0..4).map(|i| Val::F32(((u >> (i * 8)) & 0xff) as f32 / 255.0)).collect()),
-        Unpack2x16snorm => Val::Vec((0..2).map(|i| Val::F32(((u >> (i * 16)) & 0xffff) as u16 as i16 as f32 / 32767.0)).collect()),
-        Unpack2x16unorm => Val::Vec((0..2).map(|i| Val::F32(((u >> (i * 16)) & 0xffff) as f32 / 65535.0)).collect()),
-        Unpack2x16float => Val::Vec((0..2).map(|i| Val::F32(half_to_f32(((u >> (i * 16)) & 0xffff) as u16))).collect()),
-        Unpack4xI8 => Val::Vec((0..4).map(|i| Val::I32(((u >> (i * 8)) & 0xff) as u8 as i8 as i32)).collect()),
+        Unpack4x8snorm => Val::Vec(
+            (0..4)
+                .map(|i| Val::F32(((u >> (i * 8)) & 0xff) as u8 as i8 as f32 / 127.0))
+                .collect(),
+        ),
+        Unpack4x8unorm => Val::Vec(
+            (0..4)
+                .map(|i| Val::F32(((u >> (i * 8)) & 0xff) as f32 / 255.0))
+                .collect(),
+        ),
+        Unpack2x16snorm => Val::Vec(
+            (0..2)
+                .map(|i| Val::F32(((u >> (i * 16)) & 0xffff) as u16 as i16 as f32 / 32767.0))
+                .collect(),
+        ),
+        Unpack2x16unorm => Val::Vec(
+            (0..2)
+                .map(|i| Val::F32(((u >> (i * 16)) & 0xffff) as f32 / 65535.0))
+                .collect(),
+        ),
+        Unpack2x16float => Val::Vec(
+            (0..2)
+                .map(|i| Val::F32(half_to_f32(((u >> (i * 16)) & 0xffff) as u16)))
+                .collect(),
+        ),
+        Unpack4xI8 => Val::Vec(
+            (0..4)
+                .map(|i| Val::I32(((u >> (i * 8)) & 0xff) as u8 as i8 as i32))
+                .collect(),
+        ),
         Unpack4xU8 => Val::Vec((0..4).map(|i| Val::U32((u >> (i * 8)) & 0xff)).collect()),
         _ => Val::Vec(vec![Val::F32(0.0); 4]),
     }
@@ -2376,11 +3188,21 @@ fn extract_bits(x: &Val, off: u32, cnt: u32) -> Val {
     let v = x.as_u64();
     let off = off.min(63);
     let cnt = cnt.min(64);
-    let mask = if cnt >= 64 { u64::MAX } else if cnt == 0 { 0 } else { (1u64 << cnt) - 1 };
+    let mask = if cnt >= 64 {
+        u64::MAX
+    } else if cnt == 0 {
+        0
+    } else {
+        (1u64 << cnt) - 1
+    };
     let r = (v >> off) & mask;
     if x.scalar_kind() == ScalarKind::Sint {
         let sign_bit = if cnt == 0 { 0 } else { 1u64 << (cnt - 1) };
-        let signed = if cnt < 64 && (r & sign_bit) != 0 { (r as i64) - (1i64 << cnt) } else { r as i64 };
+        let signed = if cnt < 64 && (r & sign_bit) != 0 {
+            (r as i64) - (1i64 << cnt)
+        } else {
+            r as i64
+        };
         return Val::I32(signed as i32);
     }
     Val::U32(r as u32)
@@ -2390,9 +3212,17 @@ fn insert_bits(base: &Val, ins: &Val, off: u32, cnt: u32) -> Val {
     let mut v = base.as_u64();
     let off = off.min(63);
     let cnt = cnt.min(64);
-    let mask = if cnt >= 64 { u64::MAX } else { ((1u64 << cnt) - 1) << off };
+    let mask = if cnt >= 64 {
+        u64::MAX
+    } else {
+        ((1u64 << cnt) - 1) << off
+    };
     v = (v & !mask) | ((ins.as_u64() << off) & mask);
-    if base.scalar_kind() == ScalarKind::Sint { Val::I32(v as i32) } else { Val::U32(v as u32) }
+    if base.scalar_kind() == ScalarKind::Sint {
+        Val::I32(v as i32)
+    } else {
+        Val::U32(v as u32)
+    }
 }
 
 fn scalar_unary(fun: MathFunction, x: &Val) -> Val {
@@ -2427,7 +3257,17 @@ fn scalar_unary(fun: MathFunction, x: &Val) -> Val {
         Sqrt => f.sqrt(),
         InverseSqrt => 1.0 / f.sqrt(),
         Sign => {
-            if x.scalar_kind() == ScalarKind::Float { f.signum() } else { return if x.as_i64() > 0 { Val::I32(1) } else if x.as_i64() < 0 { Val::I32(-1) } else { Val::I32(0) }; }
+            if x.scalar_kind() == ScalarKind::Float {
+                f.signum()
+            } else {
+                return if x.as_i64() > 0 {
+                    Val::I32(1)
+                } else if x.as_i64() < 0 {
+                    Val::I32(-1)
+                } else {
+                    Val::I32(0)
+                };
+            }
         }
         _ => {
             if x.scalar_kind() == ScalarKind::Sint || x.scalar_kind() == ScalarKind::Uint {
@@ -2438,11 +3278,19 @@ fn scalar_unary(fun: MathFunction, x: &Val) -> Val {
                     ReverseBits => Val::U32((x.as_u64() as u32).reverse_bits()),
                     FirstTrailingBit => {
                         let v = x.as_u64();
-                        if v == 0 { Val::I32(-1) } else { Val::I32(v.trailing_zeros() as i32) }
+                        if v == 0 {
+                            Val::I32(-1)
+                        } else {
+                            Val::I32(v.trailing_zeros() as i32)
+                        }
                     }
                     FirstLeadingBit => {
                         let v = x.as_u64();
-                        if v == 0 { Val::I32(-1) } else { Val::I32((63 - v.leading_zeros()) as i32) }
+                        if v == 0 {
+                            Val::I32(-1)
+                        } else {
+                            Val::I32((63 - v.leading_zeros()) as i32)
+                        }
                     }
                     _ => x.clone(),
                 };
@@ -2451,7 +3299,13 @@ fn scalar_unary(fun: MathFunction, x: &Val) -> Val {
         }
     };
     if fun == Sign && x.scalar_kind() != ScalarKind::Float {
-        return Val::I32(if x.as_i64() > 0 { 1 } else if x.as_i64() < 0 { -1 } else { 0 });
+        return Val::I32(if x.as_i64() > 0 {
+            1
+        } else if x.as_i64() < 0 {
+            -1
+        } else {
+            0
+        });
     }
     scalar_convert(&Val::F64(r), x.scalar_kind(), x.scalar_width())
 }
@@ -2460,18 +3314,46 @@ fn scalar_binary_math(fun: MathFunction, x: &Val, y: &Val) -> Val {
     use MathFunction::*;
     match fun {
         Min => {
-            if x.scalar_kind() == ScalarKind::Float { scalar_convert(&Val::F64(x.as_f64().min(y.as_f64())), ScalarKind::Float, x.scalar_width()) }
-            else if x.scalar_kind() == ScalarKind::Uint { Val::U32(x.as_u64().min(y.as_u64()) as u32) }
-            else { Val::I32(x.as_i64().min(y.as_i64()) as i32) }
+            if x.scalar_kind() == ScalarKind::Float {
+                scalar_convert(
+                    &Val::F64(x.as_f64().min(y.as_f64())),
+                    ScalarKind::Float,
+                    x.scalar_width(),
+                )
+            } else if x.scalar_kind() == ScalarKind::Uint {
+                Val::U32(x.as_u64().min(y.as_u64()) as u32)
+            } else {
+                Val::I32(x.as_i64().min(y.as_i64()) as i32)
+            }
         }
         Max => {
-            if x.scalar_kind() == ScalarKind::Float { scalar_convert(&Val::F64(x.as_f64().max(y.as_f64())), ScalarKind::Float, x.scalar_width()) }
-            else if x.scalar_kind() == ScalarKind::Uint { Val::U32(x.as_u64().max(y.as_u64()) as u32) }
-            else { Val::I32(x.as_i64().max(y.as_i64()) as i32) }
+            if x.scalar_kind() == ScalarKind::Float {
+                scalar_convert(
+                    &Val::F64(x.as_f64().max(y.as_f64())),
+                    ScalarKind::Float,
+                    x.scalar_width(),
+                )
+            } else if x.scalar_kind() == ScalarKind::Uint {
+                Val::U32(x.as_u64().max(y.as_u64()) as u32)
+            } else {
+                Val::I32(x.as_i64().max(y.as_i64()) as i32)
+            }
         }
-        Pow => scalar_convert(&Val::F64(x.as_f64().powf(y.as_f64())), x.scalar_kind(), x.scalar_width()),
-        Atan2 => scalar_convert(&Val::F64(x.as_f64().atan2(y.as_f64())), x.scalar_kind(), x.scalar_width()),
-        Step => scalar_convert(&Val::F64(if y.as_f64() >= x.as_f64() { 1.0 } else { 0.0 }), ScalarKind::Float, x.scalar_width()),
+        Pow => scalar_convert(
+            &Val::F64(x.as_f64().powf(y.as_f64())),
+            x.scalar_kind(),
+            x.scalar_width(),
+        ),
+        Atan2 => scalar_convert(
+            &Val::F64(x.as_f64().atan2(y.as_f64())),
+            x.scalar_kind(),
+            x.scalar_width(),
+        ),
+        Step => scalar_convert(
+            &Val::F64(if y.as_f64() >= x.as_f64() { 1.0 } else { 0.0 }),
+            ScalarKind::Float,
+            x.scalar_width(),
+        ),
         _ => x.clone(),
     }
 }
@@ -2481,7 +3363,11 @@ fn scalar_ternary(fun: MathFunction, x: &Val, y: &Val, z: &Val) -> Val {
     match fun {
         Clamp => {
             if x.scalar_kind() == ScalarKind::Float {
-                scalar_convert(&Val::F64(y.as_f64().max(x.as_f64()).min(z.as_f64())), ScalarKind::Float, x.scalar_width())
+                scalar_convert(
+                    &Val::F64(y.as_f64().max(x.as_f64()).min(z.as_f64())),
+                    ScalarKind::Float,
+                    x.scalar_width(),
+                )
             } else if x.scalar_kind() == ScalarKind::Uint {
                 Val::U32(y.as_u64().max(x.as_u64()).min(z.as_u64()) as u32)
             } else {
@@ -2490,24 +3376,53 @@ fn scalar_ternary(fun: MathFunction, x: &Val, y: &Val, z: &Val) -> Val {
         }
         Mix => {
             if x.scalar_kind() == ScalarKind::Float || y.scalar_kind() == ScalarKind::Float {
-                scalar_convert(&Val::F64(x.as_f64() * (1.0 - z.as_f64()) + y.as_f64() * z.as_f64()), ScalarKind::Float, if x.scalar_kind() == ScalarKind::Float { x.scalar_width() } else { 4 })
+                scalar_convert(
+                    &Val::F64(x.as_f64() * (1.0 - z.as_f64()) + y.as_f64() * z.as_f64()),
+                    ScalarKind::Float,
+                    if x.scalar_kind() == ScalarKind::Float {
+                        x.scalar_width()
+                    } else {
+                        4
+                    },
+                )
             } else {
-                binary_op(BinaryOperator::Add, &binary_op(BinaryOperator::Multiply, x, &binary_op(BinaryOperator::Subtract, &Val::F32(1.0), z)), &binary_op(BinaryOperator::Multiply, y, z))
+                binary_op(
+                    BinaryOperator::Add,
+                    &binary_op(
+                        BinaryOperator::Multiply,
+                        x,
+                        &binary_op(BinaryOperator::Subtract, &Val::F32(1.0), z),
+                    ),
+                    &binary_op(BinaryOperator::Multiply, y, z),
+                )
             }
         }
-        Fma => binary_op(BinaryOperator::Add, &binary_op(BinaryOperator::Multiply, x, y), z),
+        Fma => binary_op(
+            BinaryOperator::Add,
+            &binary_op(BinaryOperator::Multiply, x, y),
+            z,
+        ),
         SmoothStep => {
             let e0 = x.as_f64();
             let e1 = y.as_f64();
             let t = z.as_f64();
             let tt = ((t - e0) / (e1 - e0)).clamp(0.0, 1.0);
-            scalar_convert(&Val::F64(tt * tt * (3.0 - 2.0 * tt)), ScalarKind::Float, x.scalar_width())
+            scalar_convert(
+                &Val::F64(tt * tt * (3.0 - 2.0 * tt)),
+                ScalarKind::Float,
+                x.scalar_width(),
+            )
         }
         _ => x.clone(),
     }
 }
 
-pub fn atomic_apply(old: &Val, val: &Val, fun: naga::ir::AtomicFunction, eval_compare: impl Fn(Handle<Expression>) -> Val) -> (Val, Val) {
+pub fn atomic_apply(
+    old: &Val,
+    val: &Val,
+    fun: naga::ir::AtomicFunction,
+    eval_compare: impl Fn(Handle<Expression>) -> Val,
+) -> (Val, Val) {
     use naga::ir::AtomicFunction::*;
     let is_float = old.scalar_kind() == ScalarKind::Float;
     let new_val = match fun {
@@ -2517,24 +3432,48 @@ pub fn atomic_apply(old: &Val, val: &Val, fun: naga::ir::AtomicFunction, eval_co
         ExclusiveOr => Val::U32((old.as_u64() ^ val.as_u64()) as u32),
         InclusiveOr => Val::U32((old.as_u64() | val.as_u64()) as u32),
         Min => {
-            if is_float { scalar_convert(&Val::F64(old.as_f64().min(val.as_f64())), ScalarKind::Float, old.scalar_width()) }
-            else if old.scalar_kind() == ScalarKind::Uint { Val::U32(old.as_u64().min(val.as_u64()) as u32) }
-            else { Val::I32(old.as_i64().min(val.as_i64()) as i32) }
+            if is_float {
+                scalar_convert(
+                    &Val::F64(old.as_f64().min(val.as_f64())),
+                    ScalarKind::Float,
+                    old.scalar_width(),
+                )
+            } else if old.scalar_kind() == ScalarKind::Uint {
+                Val::U32(old.as_u64().min(val.as_u64()) as u32)
+            } else {
+                Val::I32(old.as_i64().min(val.as_i64()) as i32)
+            }
         }
         Max => {
-            if is_float { scalar_convert(&Val::F64(old.as_f64().max(val.as_f64())), ScalarKind::Float, old.scalar_width()) }
-            else if old.scalar_kind() == ScalarKind::Uint { Val::U32(old.as_u64().max(val.as_u64()) as u32) }
-            else { Val::I32(old.as_i64().max(val.as_i64()) as i32) }
+            if is_float {
+                scalar_convert(
+                    &Val::F64(old.as_f64().max(val.as_f64())),
+                    ScalarKind::Float,
+                    old.scalar_width(),
+                )
+            } else if old.scalar_kind() == ScalarKind::Uint {
+                Val::U32(old.as_u64().max(val.as_u64()) as u32)
+            } else {
+                Val::I32(old.as_i64().max(val.as_i64()) as i32)
+            }
         }
-        Exchange { compare: Some(cmp_expr) } => {
+        Exchange {
+            compare: Some(cmp_expr),
+        } => {
             let cmp = eval_compare(cmp_expr);
-            if old.as_u64() == cmp.as_u64() { val.clone() } else { old.clone() }
+            if old.as_u64() == cmp.as_u64() {
+                val.clone()
+            } else {
+                old.clone()
+            }
         }
         Exchange { compare: None } => val.clone(),
     };
     let result = match fun {
         Exchange { compare: Some(_) } => {
-            let exchanged = new_val.as_u64() != old.as_u64() || std::mem::discriminant(&new_val) == std::mem::discriminant(old) && new_val.as_u64() != old.as_u64();
+            let exchanged = new_val.as_u64() != old.as_u64()
+                || std::mem::discriminant(&new_val) == std::mem::discriminant(old)
+                    && new_val.as_u64() != old.as_u64();
             let _ = exchanged;
             // recomputed by caller semantics: exchanged iff old == compare
             // (compare value was consumed above; approximate via new != old when replacement differs,
@@ -2544,7 +3483,9 @@ pub fn atomic_apply(old: &Val, val: &Val, fun: naga::ir::AtomicFunction, eval_co
         _ => old.clone(),
     };
     let result = match fun {
-        Exchange { compare: Some(cmp_expr) } => {
+        Exchange {
+            compare: Some(cmp_expr),
+        } => {
             let cmp = eval_compare(cmp_expr);
             Val::Struct(vec![old.clone(), Val::Bool(old.as_u64() == cmp.as_u64())])
         }

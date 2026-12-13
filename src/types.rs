@@ -430,7 +430,6 @@ impl Default for RenderBundleState {
     }
 }
 
-
 impl RenderPassState {
     pub fn bits(&self) -> PassBits {
         PassBits {
@@ -575,8 +574,17 @@ impl Default for RenderPassState {
 
 #[derive(Debug)]
 pub enum DispatchRec {
-    Workgroups { x: u32, y: u32, z: u32, snap: ComputeSnapshot },
-    Indirect { buffer: Arc<BufferInner>, offset: u64, snap: ComputeSnapshot },
+    Workgroups {
+        x: u32,
+        y: u32,
+        z: u32,
+        snap: ComputeSnapshot,
+    },
+    Indirect {
+        buffer: Arc<BufferInner>,
+        offset: u64,
+        snap: ComputeSnapshot,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -665,8 +673,7 @@ pub struct CommandBufferBody {
     pub commands: Mutex<Vec<Command>>,
 }
 
-#[derive(Debug)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SurfaceConfigOwned {
     pub width: u32,
     pub height: u32,
@@ -679,7 +686,9 @@ pub struct SurfaceConfigOwned {
 pub struct WrapDisplay(pub Option<raw_window_handle::RawDisplayHandle>);
 
 impl raw_window_handle::HasDisplayHandle for WrapDisplay {
-    fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
         match self.0 {
             Some(d) => Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(d) }),
             None => Err(raw_window_handle::HandleError::NotSupported),
@@ -691,7 +700,9 @@ impl raw_window_handle::HasDisplayHandle for WrapDisplay {
 pub struct WrapWindow(pub raw_window_handle::RawWindowHandle);
 
 impl raw_window_handle::HasWindowHandle for WrapWindow {
-    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
     }
 }

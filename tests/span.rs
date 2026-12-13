@@ -22,7 +22,11 @@ fn render(disable_span: bool) -> Vec<u8> {
     let (w, h) = (96u32, 64u32);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -33,7 +37,11 @@ fn render(disable_span: bool) -> Vec<u8> {
     });
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("tex"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -47,10 +55,23 @@ fn render(disable_span: bool) -> Vec<u8> {
         pixels.extend_from_slice(&[100 + i as u8 * 8, 60, 200, 255]);
     }
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &pixels,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
-        wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
     );
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("uniform"),
@@ -128,9 +149,21 @@ fn render(disable_span: bool) -> Vec<u8> {
         array_stride: 32,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &[
-            wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 },
-            wgpu::VertexAttribute { shader_location: 1, offset: 8, format: wgpu::VertexFormat::Float32x2 },
-            wgpu::VertexAttribute { shader_location: 2, offset: 16, format: wgpu::VertexFormat::Float32x4 },
+            wgpu::VertexAttribute {
+                shader_location: 0,
+                offset: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                shader_location: 1,
+                offset: 8,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                shader_location: 2,
+                offset: 16,
+                format: wgpu::VertexFormat::Float32x4,
+            },
         ],
     })];
     let make_pipe = |fs_src: &str, with_tex: bool| {
@@ -166,7 +199,10 @@ fn render(disable_span: bool) -> Vec<u8> {
                 count: None,
             });
         }
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&bgl)],
@@ -175,7 +211,12 @@ fn render(disable_span: bool) -> Vec<u8> {
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
             layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &vlayout },
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &vlayout,
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
@@ -186,9 +227,16 @@ fn render(disable_span: bool) -> Vec<u8> {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
             depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -211,8 +259,14 @@ fn render(disable_span: bool) -> Vec<u8> {
             resource: uniform.as_entire_binding(),
         }];
         if with_tex {
-            bg_entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex_view) });
-            bg_entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&tex_view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            });
         }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -240,61 +294,46 @@ fn render(disable_span: bool) -> Vec<u8> {
     };
     // big diagonal triangle, solid
     let tri: [f32; 24] = [
-        -0.85, -0.85, 0.0, 0.0, 0.8, 0.2, 0.1, 0.9,
-        0.95, -0.75, 1.0, 0.0, 0.8, 0.2, 0.1, 0.9,
+        -0.85, -0.85, 0.0, 0.0, 0.8, 0.2, 0.1, 0.9, 0.95, -0.75, 1.0, 0.0, 0.8, 0.2, 0.1, 0.9,
         -0.15, 0.95, 0.0, 1.0, 0.8, 0.2, 0.1, 0.9,
     ];
     // quad (2 tris), uniform-sampled
     let quad: [f32; 48] = [
-        -0.2, -0.5, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.8, -0.5, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.8, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        -0.2, -0.5, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.8, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        -0.2, 0.5, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        -0.2, -0.5, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.8, -0.5, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.8,
+        0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -0.2, -0.5, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.8, 0.5, 1.0,
+        1.0, 1.0, 1.0, 1.0, 1.0, -0.2, 0.5, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     ];
     // quad, gradient (not solid)
     let grad: [f32; 48] = [
-        0.1, 0.05, 0.0, 0.0, 0.2, 0.9, 0.3, 0.95,
-        0.95, 0.05, 1.0, 0.0, 0.2, 0.9, 0.3, 0.95,
-        0.95, 0.9, 1.0, 1.0, 0.2, 0.9, 0.3, 0.95,
-        0.1, 0.05, 0.0, 0.0, 0.2, 0.9, 0.3, 0.95,
-        0.95, 0.9, 1.0, 1.0, 0.2, 0.9, 0.3, 0.95,
-        0.1, 0.9, 0.0, 1.0, 0.2, 0.9, 0.3, 0.95,
+        0.1, 0.05, 0.0, 0.0, 0.2, 0.9, 0.3, 0.95, 0.95, 0.05, 1.0, 0.0, 0.2, 0.9, 0.3, 0.95, 0.95,
+        0.9, 1.0, 1.0, 0.2, 0.9, 0.3, 0.95, 0.1, 0.05, 0.0, 0.0, 0.2, 0.9, 0.3, 0.95, 0.95, 0.9,
+        1.0, 1.0, 0.2, 0.9, 0.3, 0.95, 0.1, 0.9, 0.0, 1.0, 0.2, 0.9, 0.3, 0.95,
     ];
     let tri_buf = mk_vbuffer(&tri);
     let quad_buf = mk_vbuffer(&quad);
     let grad_buf = mk_vbuffer(&grad);
     let sdf_quad: [f32; 48] = [
-        -0.95, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.1, 0.3, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.1, -0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        -0.95, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.1, -0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        -0.95, -0.9, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        -0.95, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.1, 0.3, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.1,
+        -0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -0.95, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.1, -0.9,
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -0.95, -0.9, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     ];
     let checker_quad: [f32; 48] = [
-        0.15, 0.95, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.95, 0.95, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.95, 0.35, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        0.15, 0.95, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.95, 0.35, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        0.15, 0.35, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        0.15, 0.95, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.95, 0.95, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.95,
+        0.35, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.15, 0.95, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.95, 0.35,
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.15, 0.35, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     ];
     let radial_quad: [f32; 48] = [
-        0.3, -0.1, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.98, -0.1, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.98, -0.95, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        0.3, -0.1, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-        0.98, -0.95, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        0.3, -0.95, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        0.3, -0.1, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.98, -0.1, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.98,
+        -0.95, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.3, -0.1, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.98, -0.95,
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.3, -0.95, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     ];
     let sdf_buf = mk_vbuffer(&sdf_quad);
     let checker_buf = mk_vbuffer(&checker_quad);
     let radial_buf = mk_vbuffer(&radial_quad);
 
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -303,7 +342,12 @@ fn render(disable_span: bool) -> Vec<u8> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.05, b: 0.05, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.05,
+                        b: 0.05,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -346,12 +390,25 @@ fn render(disable_span: bool) -> Vec<u8> {
         mapped_at_creation: false,
     });
     encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([encoder.finish()]);
     let slice = readback.slice(..);
@@ -359,7 +416,10 @@ fn render(disable_span: bool) -> Vec<u8> {
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     rx.recv().expect("map").expect("map ok");
     let data = slice.get_mapped_range().unwrap();
     let mut out = Vec::with_capacity((row_bytes * h) as usize);
@@ -377,12 +437,19 @@ fn solid_span_matches_legacy() {
     let spanned = render(false);
     let clear = [13u8, 13, 13, 255];
     let non_clear = legacy.chunks_exact(4).filter(|p| *p != &clear[..]).count();
-    assert!(non_clear > 3000, "scene did not render: only {non_clear} non-clear pixels");
+    assert!(
+        non_clear > 3000,
+        "scene did not render: only {non_clear} non-clear pixels"
+    );
     let mut distinct = std::collections::HashSet::new();
     for p in legacy.chunks_exact(4) {
         distinct.insert([p[0], p[1], p[2], p[3]]);
     }
-    assert!(distinct.len() > 20, "expected varied scene, got {} distinct colors", distinct.len());
+    assert!(
+        distinct.len() > 20,
+        "expected varied scene, got {} distinct colors",
+        distinct.len()
+    );
     assert_eq!(legacy.len(), spanned.len());
     let differing: Vec<usize> = legacy
         .iter()

@@ -3,10 +3,16 @@ use std::time::Instant;
 const W: u32 = 1280;
 const H: u32 = 720;
 fn quads() -> u32 {
-    std::env::var("BENCH_QUADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000)
+    std::env::var("BENCH_QUADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000)
 }
 fn frames() -> u32 {
-    std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(20)
+    std::env::var("BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20)
 }
 
 const SHADER: &str = r#"
@@ -33,10 +39,17 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) xywh: vec4<f32>, 
 }
 "#;
 
-fn make_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::Buffer, wgpu::RenderPipeline) {
+fn make_scene(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> (wgpu::Texture, wgpu::Buffer, wgpu::RenderPipeline) {
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -87,8 +100,16 @@ fn make_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgp
                 array_stride: 32,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &[
-                    wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x4 },
-                    wgpu::VertexAttribute { shader_location: 1, offset: 16, format: wgpu::VertexFormat::Float32x4 },
+                    wgpu::VertexAttribute {
+                        shader_location: 0,
+                        offset: 0,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        shader_location: 1,
+                        offset: 16,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
                 ],
             })],
         },
@@ -102,16 +123,29 @@ fn make_scene(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgp
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
         depth_stencil: None,
-        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });
     (target, vbuffer, pipeline)
 }
 
-fn run_frames(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Texture, vbuffer: &wgpu::Buffer, pipeline: &wgpu::RenderPipeline) -> f64 {
+fn run_frames(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Texture,
+    vbuffer: &wgpu::Buffer,
+    pipeline: &wgpu::RenderPipeline,
+) -> f64 {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     // warmup
     for _ in 0..1 {
@@ -121,12 +155,22 @@ fn run_frames(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Texture
     for _ in 0..frames() {
         render_one(device, queue, &view, vbuffer, pipeline);
     }
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     start.elapsed().as_secs_f64() * 1000.0 / frames().max(1) as f64
 }
 
-fn render_one(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView, vbuffer: &wgpu::Buffer, pipeline: &wgpu::RenderPipeline) {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+fn render_one(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &wgpu::TextureView,
+    vbuffer: &wgpu::Buffer,
+    pipeline: &wgpu::RenderPipeline,
+) {
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -135,7 +179,12 @@ fn render_one(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureVi
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.05, b: 0.08, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.05,
+                        b: 0.08,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -171,8 +220,15 @@ fn recwgpu_device(threads: usize) -> (wgpu::Device, wgpu::Queue) {
 }
 
 fn main() {
-    println!("scene: {W}x{H}, {} SDF quads, {} frames (avg ms/frame = submit+poll)", quads(), frames());
-    for (label, threads) in [("recwgpu 1 thread", 1usize), ("recwgpu auto threads", 0usize)] {
+    println!(
+        "scene: {W}x{H}, {} SDF quads, {} frames (avg ms/frame = submit+poll)",
+        quads(),
+        frames()
+    );
+    for (label, threads) in [
+        ("recwgpu 1 thread", 1usize),
+        ("recwgpu auto threads", 0usize),
+    ] {
         let (device, queue) = recwgpu_device(threads);
         let (target, vbuffer, pipeline) = make_scene(&device, &queue);
         let ms = run_frames(&device, &queue, &target, &vbuffer, &pipeline);
@@ -180,12 +236,14 @@ fn main() {
     }
     // Real wgpu (may be llvmpipe CPU or an actual GPU on this machine)
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    if let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::None,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    })) {
+    if let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+    {
         let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
@@ -196,15 +254,18 @@ fn main() {
         .unwrap();
         let (target, vbuffer, pipeline) = make_scene(&device, &queue);
         let ms = run_frames(&device, &queue, &target, &vbuffer, &pipeline);
-        println!("wgpu real ({:?} {:?}): {ms:.2} ms/frame", info.backend, info.device_type);
+        println!(
+            "wgpu real ({:?} {:?}): {ms:.2} ms/frame",
+            info.backend, info.device_type
+        );
     } else {
         println!("wgpu real: no adapter available");
     }
     // vello_cpu direct reference: same count of filled rounded-ish rects (solid fills)
     {
-        use vello_cpu::{RenderContext, Resources, Pixmap};
         use vello_cpu::color::palette::css::DARK_BLUE;
         use vello_cpu::kurbo::Rect;
+        use vello_cpu::{Pixmap, RenderContext, Resources};
         let mut state = 0x12345678u32;
         let mut next = move || {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);

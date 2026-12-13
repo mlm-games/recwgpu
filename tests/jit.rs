@@ -22,7 +22,11 @@ fn render(disable_jit: bool) -> Vec<u8> {
     let (w, h) = (96u32, 64u32);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -80,7 +84,11 @@ fn render(disable_jit: bool) -> Vec<u8> {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 8,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+                    attributes: &[wgpu::VertexAttribute {
+                        shader_location: 0,
+                        offset: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    }],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -93,9 +101,16 @@ fn render(disable_jit: bool) -> Vec<u8> {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
             depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         })
@@ -103,20 +118,10 @@ fn render(disable_jit: bool) -> Vec<u8> {
     let sdf_pipe = make_pipe(sdf_fs);
     let loop_pipe = make_pipe(loop_fs);
     let quad: [f32; 12] = [
-        -0.9, 0.9,
-        0.2, 0.9,
-        0.2, -0.9,
-        -0.9, 0.9,
-        0.2, -0.9,
-        -0.9, -0.9,
+        -0.9, 0.9, 0.2, 0.9, 0.2, -0.9, -0.9, 0.9, 0.2, -0.9, -0.9, -0.9,
     ];
     let quad2: [f32; 12] = [
-        0.1, 0.9,
-        0.95, 0.9,
-        0.95, -0.9,
-        0.1, 0.9,
-        0.95, -0.9,
-        0.1, -0.9,
+        0.1, 0.9, 0.95, 0.9, 0.95, -0.9, 0.1, 0.9, 0.95, -0.9, 0.1, -0.9,
     ];
     let mk = |verts: &[f32]| {
         let b = device.create_buffer(&wgpu::BufferDescriptor {
@@ -131,7 +136,8 @@ fn render(disable_jit: bool) -> Vec<u8> {
     let buf1 = mk(&quad);
     let buf2 = mk(&quad2);
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -140,7 +146,12 @@ fn render(disable_jit: bool) -> Vec<u8> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.05, b: 0.05, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.05,
+                        b: 0.05,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -165,12 +176,25 @@ fn render(disable_jit: bool) -> Vec<u8> {
         mapped_at_creation: false,
     });
     encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([encoder.finish()]);
     let slice = readback.slice(..);
@@ -178,7 +202,10 @@ fn render(disable_jit: bool) -> Vec<u8> {
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     rx.recv().expect("map").expect("map ok");
     let data = slice.get_mapped_range().unwrap();
     let mut out = Vec::with_capacity((row_bytes * h) as usize);
@@ -196,7 +223,10 @@ fn jit_matches_interpreter() {
     let jitted = render(false);
     let clear = [13u8, 13, 13, 255];
     let non_clear = interp.chunks_exact(4).filter(|p| *p != &clear[..]).count();
-    assert!(non_clear > 3000, "scene did not render: {non_clear} non-clear pixels");
+    assert!(
+        non_clear > 3000,
+        "scene did not render: {non_clear} non-clear pixels"
+    );
     let differing: Vec<usize> = interp
         .iter()
         .zip(jitted.iter())

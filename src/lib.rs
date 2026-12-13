@@ -1,8 +1,8 @@
 #![allow(non_snake_case)]
 
+mod backend;
 mod bc6h;
 mod bc7;
-mod backend;
 mod blend;
 mod encoder;
 mod interp;

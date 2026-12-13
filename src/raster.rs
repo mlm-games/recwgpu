@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use naga::Handle;
 use naga::ir::{Binding, BuiltIn, Expression, Interpolation, SampleLevel};
 use naga::{Arena, Module};
-use naga::Handle;
 use wgpu::custom::*;
 
 use crate::interp::*;
@@ -59,7 +59,9 @@ fn write_texture_data_correct(
     let (bw, bh) = format_block_dims(tex.format);
     let block_cols = size.width.div_ceil(bw);
     let block_rows = size.height.div_ceil(bh);
-    let src_row_bytes = layout.bytes_per_row.unwrap_or(block_cols * pl.block_bytes as u32) as usize;
+    let src_row_bytes = layout
+        .bytes_per_row
+        .unwrap_or(block_cols * pl.block_bytes as u32) as usize;
     let src_rows_per_image = layout.rows_per_image.unwrap_or(block_rows) as usize;
     let mut guard = level.data.lock().unwrap();
     for layer in 0..size.depth_or_array_layers.max(1) {
@@ -73,7 +75,8 @@ fn write_texture_data_correct(
                 + pl.offset_in_texel;
             let copy_len = (block_cols as usize) * pl.block_bytes;
             if src_off + copy_len <= data.len() && dst_off + copy_len <= guard.len() {
-                guard[dst_off..dst_off + copy_len].copy_from_slice(&data[src_off..src_off + copy_len]);
+                guard[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&data[src_off..src_off + copy_len]);
             }
         }
     }
@@ -89,8 +92,23 @@ fn copy_buffer_to_texture(
     size: wgpu::Extent3d,
 ) {
     let needed = texture_copy_bytes_needed(dst.format, layout, size, aspect);
-    let data = buffer_snapshot(src, layout.offset, (needed as u64).saturating_sub(layout.offset) + 64);
-    write_texture_data_correct(dst, mip, origin, aspect, &data, &TexelCopyBufferLayoutOwned { offset: 0, ..layout.clone() }, size);
+    let data = buffer_snapshot(
+        src,
+        layout.offset,
+        (needed as u64).saturating_sub(layout.offset) + 64,
+    );
+    write_texture_data_correct(
+        dst,
+        mip,
+        origin,
+        aspect,
+        &data,
+        &TexelCopyBufferLayoutOwned {
+            offset: 0,
+            ..layout.clone()
+        },
+        size,
+    );
 }
 
 fn texture_copy_bytes_needed(
@@ -103,10 +121,14 @@ fn texture_copy_bytes_needed(
     let block_bytes = plane_layout(format, aspect, 1, 1).block_bytes;
     let block_cols = size.width.div_ceil(bw) as usize;
     let block_rows = size.height.div_ceil(bh) as usize;
-    let src_row_bytes = layout.bytes_per_row.unwrap_or((block_cols * block_bytes) as u32) as usize;
+    let src_row_bytes = layout
+        .bytes_per_row
+        .unwrap_or((block_cols * block_bytes) as u32) as usize;
     let rows_per_image = layout.rows_per_image.unwrap_or(block_rows as u32) as usize;
     layout.offset as usize
-        + (size.depth_or_array_layers.max(1) as usize).saturating_sub(1) * rows_per_image * src_row_bytes
+        + (size.depth_or_array_layers.max(1) as usize).saturating_sub(1)
+            * rows_per_image
+            * src_row_bytes
         + (block_rows - 1) * src_row_bytes
         + block_cols * block_bytes
 }
@@ -125,7 +147,9 @@ fn copy_texture_to_buffer(
     let (bw, bh) = format_block_dims(src.format);
     let block_cols = size.width.div_ceil(bw);
     let block_rows = size.height.div_ceil(bh);
-    let dst_row_bytes = layout.bytes_per_row.unwrap_or(block_cols * pl.block_bytes as u32) as usize;
+    let dst_row_bytes = layout
+        .bytes_per_row
+        .unwrap_or(block_cols * pl.block_bytes as u32) as usize;
     let dst_rows_per_image = layout.rows_per_image.unwrap_or(block_rows) as usize;
     let mut out = vec![0u8; texture_copy_bytes_needed(src.format, layout, size, aspect)];
     let data = level.data.lock().unwrap();
@@ -140,7 +164,8 @@ fn copy_texture_to_buffer(
                 + (layer as usize * dst_rows_per_image + row as usize) * dst_row_bytes;
             let copy_len = (block_cols as usize) * pl.block_bytes;
             if src_off + copy_len <= data.len() && dst_off + copy_len <= out.len() {
-                out[dst_off..dst_off + copy_len].copy_from_slice(&data[src_off..src_off + copy_len]);
+                out[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&data[src_off..src_off + copy_len]);
             }
         }
     }
@@ -160,7 +185,9 @@ fn copy_texture_to_texture(
     size: wgpu::Extent3d,
 ) {
     let (bw, bh) = format_block_dims(src.format);
-    let (Some(src_level), Some(dst_level)) = (src.level(src_mip), dst.level(dst_mip)) else { return };
+    let (Some(src_level), Some(dst_level)) = (src.level(src_mip), dst.level(dst_mip)) else {
+        return;
+    };
     let src_pl = plane_layout(src.format, src_aspect, src_level.width, src_level.height);
     let dst_pl = plane_layout(dst.format, dst_aspect, dst_level.width, dst_level.height);
     let block_cols = size.width.div_ceil(bw);
@@ -179,14 +206,19 @@ fn copy_texture_to_texture(
                 + dst_pl.offset_in_texel;
             let copy_len = (block_cols as usize) * src_pl.block_bytes;
             if src_off + copy_len <= src_data.len() && dst_off + copy_len <= dst_data.len() {
-                dst_data[dst_off..dst_off + copy_len].copy_from_slice(&src_data[src_off..src_off + copy_len]);
+                dst_data[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&src_data[src_off..src_off + copy_len]);
             }
         }
     }
 }
 
 fn clear_texture_region(tex: &TextureInner, range: &wgpu::ImageSubresourceRange) {
-    let mip_count = range.mip_level_count.unwrap_or(tex.mip_level_count.saturating_sub(range.base_mip_level).max(1));
+    let mip_count = range.mip_level_count.unwrap_or(
+        tex.mip_level_count
+            .saturating_sub(range.base_mip_level)
+            .max(1),
+    );
     let layer_count = range.array_layer_count.unwrap_or_else(|| {
         tex.size
             .depth_or_array_layers
@@ -195,7 +227,9 @@ fn clear_texture_region(tex: &TextureInner, range: &wgpu::ImageSubresourceRange)
     });
     let (bw, bh) = format_block_dims(tex.format);
     for mip in range.base_mip_level..range.base_mip_level + mip_count {
-        let Some(level) = tex.level(mip) else { continue };
+        let Some(level) = tex.level(mip) else {
+            continue;
+        };
         let pl = plane_layout(tex.format, range.aspect, level.width, level.height);
         let blocks_w = level.width.div_ceil(bw) as usize;
         let blocks_h = level.height.div_ceil(bh) as usize;
@@ -222,18 +256,53 @@ fn clear_texture_region(tex: &TextureInner, range: &wgpu::ImageSubresourceRange)
 pub fn execute_commands(state: &Arc<DeviceState>, cmds: Vec<Command>) {
     for cmd in cmds {
         match cmd {
-            Command::CopyBufferToBuffer { src, src_offset, dst, dst_offset, size } => {
+            Command::CopyBufferToBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => {
                 let data = buffer_snapshot(&src, src_offset, size);
                 buffer_write(&dst, dst_offset, &data);
             }
-            Command::CopyBufferToTexture { src, layout, dst, dst_mip, dst_origin, aspect, size } => {
+            Command::CopyBufferToTexture {
+                src,
+                layout,
+                dst,
+                dst_mip,
+                dst_origin,
+                aspect,
+                size,
+            } => {
                 copy_buffer_to_texture(&src, &layout, &dst, dst_mip, dst_origin, aspect, size);
             }
-            Command::CopyTextureToBuffer { src, src_mip, src_origin, aspect, dst, layout, size } => {
+            Command::CopyTextureToBuffer {
+                src,
+                src_mip,
+                src_origin,
+                aspect,
+                dst,
+                layout,
+                size,
+            } => {
                 copy_texture_to_buffer(&src, src_mip, src_origin, aspect, &dst, &layout, size);
             }
-            Command::CopyTextureToTexture { src, src_mip, src_origin, src_aspect, dst, dst_mip, dst_origin, dst_aspect, size } => {
-                copy_texture_to_texture(&src, src_mip, src_origin, src_aspect, &dst, dst_mip, dst_origin, dst_aspect, size);
+            Command::CopyTextureToTexture {
+                src,
+                src_mip,
+                src_origin,
+                src_aspect,
+                dst,
+                dst_mip,
+                dst_origin,
+                dst_aspect,
+                size,
+            } => {
+                copy_texture_to_texture(
+                    &src, src_mip, src_origin, src_aspect, &dst, dst_mip, dst_origin, dst_aspect,
+                    size,
+                );
             }
             Command::ClearTexture { tex, range } => clear_texture_region(&tex, &range),
             Command::ClearBuffer { buf, offset, size } => {
@@ -244,7 +313,11 @@ pub fn execute_commands(state: &Arc<DeviceState>, cmds: Vec<Command>) {
             Command::WriteTimestamp { query_set, index } => {
                 write_query_value(&query_set, index, state.elapsed_us());
             }
-            Command::ResolveQuerySet { query_set, destination, destination_offset } => {
+            Command::ResolveQuerySet {
+                query_set,
+                destination,
+                destination_offset,
+            } => {
                 let data = query_set.data.lock().unwrap();
                 let mut bytes = Vec::with_capacity(data.len() * 8);
                 for v in data.iter() {
@@ -258,7 +331,11 @@ pub fn execute_commands(state: &Arc<DeviceState>, cmds: Vec<Command>) {
     }
 }
 
-fn find_entry<'m>(module: &'m Module, stage: naga::ShaderStage, name: &str) -> Option<(usize, &'m naga::ir::EntryPoint)> {
+fn find_entry<'m>(
+    module: &'m Module,
+    stage: naga::ShaderStage,
+    name: &str,
+) -> Option<(usize, &'m naga::ir::EntryPoint)> {
     module
         .entry_points
         .iter()
@@ -307,7 +384,11 @@ pub(crate) fn extract_io(
             members
                 .iter()
                 .enumerate()
-                .filter_map(|(i, m)| m.binding.as_ref().map(|b| (b.clone(), fields.get(i).cloned().unwrap_or(Val::U32(0)))))
+                .filter_map(|(i, m)| {
+                    m.binding
+                        .as_ref()
+                        .map(|b| (b.clone(), fields.get(i).cloned().unwrap_or(Val::U32(0))))
+                })
                 .collect()
         }
         _ => Vec::new(),
@@ -341,9 +422,15 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
         }
         let (dims, snap) = match dispatch {
             DispatchRec::Workgroups { x, y, z, snap } => ([*x, *y, *z], snap),
-            DispatchRec::Indirect { buffer, offset, snap } => {
+            DispatchRec::Indirect {
+                buffer,
+                offset,
+                snap,
+            } => {
                 let data = buffer_snapshot(buffer, *offset, 12);
-                let g = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+                let g = |i: usize| {
+                    u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]))
+                };
                 ([g(0), g(1), g(2)], snap)
             }
         };
@@ -352,14 +439,28 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
             continue;
         };
         let Some(module) = pipeline.module.module.clone() else {
-            state.note_unsupported(format!("compute shader failed to parse: {:?}", pipeline.module.error));
+            state.note_unsupported(format!(
+                "compute shader failed to parse: {:?}",
+                pipeline.module.error
+            ));
             continue;
         };
-        let Some((entry_idx, entry)) = find_entry(&module, naga::ShaderStage::Compute, &pipeline.entry_point) else {
-            state.note_unsupported(format!("compute entry point {} not found", pipeline.entry_point));
+        let Some((entry_idx, entry)) =
+            find_entry(&module, naga::ShaderStage::Compute, &pipeline.entry_point)
+        else {
+            state.note_unsupported(format!(
+                "compute entry point {} not found",
+                pipeline.entry_point
+            ));
             continue;
         };
-        let shared = make_shared(module.clone(), &snap.bind_groups, Some(&pipeline.layout), &pipeline.constants, &snap.immediates);
+        let shared = make_shared(
+            module.clone(),
+            &snap.bind_groups,
+            Some(&pipeline.layout),
+            &pipeline.constants,
+            &snap.immediates,
+        );
         let mut workgroup_size = entry.workgroup_size;
         if let Some(overrides) = &entry.workgroup_size_overrides {
             let runner = Runner::new(shared.clone());
@@ -387,15 +488,33 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                                     wy * workgroup_size[1] + ly,
                                     wz * workgroup_size[2] + lz,
                                 ];
-                                let local_idx = (lz * workgroup_size[0] * workgroup_size[1] + ly * workgroup_size[0] + lx) as u32;
+                                let local_idx = (lz * workgroup_size[0] * workgroup_size[1]
+                                    + ly * workgroup_size[0]
+                                    + lx) as u32;
                                 let resolver = |binding: &Binding| -> Option<Val> {
                                     match binding {
-                                        Binding::BuiltIn(BuiltIn::GlobalInvocationId) => Some(Val::Vec(global_id.iter().map(|v| Val::U32(*v)).collect())),
-                                        Binding::BuiltIn(BuiltIn::LocalInvocationId) => Some(Val::Vec(local_id.iter().map(|v| Val::U32(*v)).collect())),
-                                        Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => Some(Val::U32(local_idx)),
-                                        Binding::BuiltIn(BuiltIn::WorkGroupId) => Some(Val::Vec([wx, wy, wz].iter().map(|v| Val::U32(*v)).collect())),
-                                        Binding::BuiltIn(BuiltIn::NumWorkGroups) => Some(Val::Vec([dx, dy, dz].iter().map(|v| Val::U32(*v)).collect())),
-                                        Binding::BuiltIn(BuiltIn::WorkGroupSize) => Some(Val::Vec(workgroup_size.iter().map(|v| Val::U32(*v)).collect())),
+                                        Binding::BuiltIn(BuiltIn::GlobalInvocationId) => {
+                                            Some(Val::Vec(
+                                                global_id.iter().map(|v| Val::U32(*v)).collect(),
+                                            ))
+                                        }
+                                        Binding::BuiltIn(BuiltIn::LocalInvocationId) => {
+                                            Some(Val::Vec(
+                                                local_id.iter().map(|v| Val::U32(*v)).collect(),
+                                            ))
+                                        }
+                                        Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => {
+                                            Some(Val::U32(local_idx))
+                                        }
+                                        Binding::BuiltIn(BuiltIn::WorkGroupId) => Some(Val::Vec(
+                                            [wx, wy, wz].iter().map(|v| Val::U32(*v)).collect(),
+                                        )),
+                                        Binding::BuiltIn(BuiltIn::NumWorkGroups) => Some(Val::Vec(
+                                            [dx, dy, dz].iter().map(|v| Val::U32(*v)).collect(),
+                                        )),
+                                        Binding::BuiltIn(BuiltIn::WorkGroupSize) => Some(Val::Vec(
+                                            workgroup_size.iter().map(|v| Val::U32(*v)).collect(),
+                                        )),
                                         _ => None,
                                     }
                                 };
@@ -430,8 +549,12 @@ fn module_has_barrier(entry: &naga::ir::EntryPoint) -> bool {
         block.iter().any(|s| match s {
             naga::ir::Statement::ControlBarrier(_) | naga::ir::Statement::MemoryBarrier(_) => true,
             naga::ir::Statement::Block(b) => block_has(b),
-            naga::ir::Statement::If { accept, reject, .. } => block_has(accept) || block_has(reject),
-            naga::ir::Statement::Loop { body, continuing, .. } => block_has(body) || block_has(continuing),
+            naga::ir::Statement::If { accept, reject, .. } => {
+                block_has(accept) || block_has(reject)
+            }
+            naga::ir::Statement::Loop {
+                body, continuing, ..
+            } => block_has(body) || block_has(continuing),
             naga::ir::Statement::Switch { cases, .. } => cases.iter().any(|c| block_has(&c.body)),
             _ => false,
         })
@@ -446,7 +569,12 @@ pub(crate) fn module_has_derivative(module: &Module) -> bool {
             match e {
                 naga::ir::Expression::Derivative { .. } => found = true,
                 naga::ir::Expression::ImageSample { level, .. } => {
-                    if matches!(level, naga::ir::SampleLevel::Auto | naga::ir::SampleLevel::Bias(_) | naga::ir::SampleLevel::Gradient { .. }) {
+                    if matches!(
+                        level,
+                        naga::ir::SampleLevel::Auto
+                            | naga::ir::SampleLevel::Bias(_)
+                            | naga::ir::SampleLevel::Gradient { .. }
+                    ) {
                         found = true;
                     }
                 }
@@ -477,7 +605,10 @@ pub(crate) fn empty_varyings() -> Arc<Vec<(u32, Val)>> {
 
 impl ClipVert {
     pub(crate) fn varying_get(&self, location: u32) -> Option<&Val> {
-        self.varyings.iter().find(|(l, _)| *l == location).map(|(_, v)| v)
+        self.varyings
+            .iter()
+            .find(|(l, _)| *l == location)
+            .map(|(_, v)| v)
     }
 }
 
@@ -489,19 +620,52 @@ fn lerp_rec(a: &Val, b: &Val, t: f32) -> Val {
     match (a, b) {
         (Val::F32(x), Val::F32(y)) => Val::F32(x + (y - x) * t),
         (Val::F64(x), Val::F64(y)) => Val::F64(*x + (*y - *x) * t as f64),
-        (Val::Vec(x), Val::Vec(y)) => Val::Vec(x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect()),
-        (Val::Mat { cols, rows, elems: x }, Val::Mat { elems: y, .. }) => Val::Mat {
+        (Val::Vec(x), Val::Vec(y)) => Val::Vec(
+            x.iter()
+                .zip(y.iter())
+                .map(|(p, q)| lerp_rec(p, q, t))
+                .collect(),
+        ),
+        (
+            Val::Mat {
+                cols,
+                rows,
+                elems: x,
+            },
+            Val::Mat { elems: y, .. },
+        ) => Val::Mat {
             cols: *cols,
             rows: *rows,
-            elems: x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect(),
+            elems: x
+                .iter()
+                .zip(y.iter())
+                .map(|(p, q)| lerp_rec(p, q, t))
+                .collect(),
         },
-        (Val::Arr(x), Val::Arr(y)) => Val::Arr(x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect()),
-        (Val::Struct(x), Val::Struct(y)) => Val::Struct(x.iter().zip(y.iter()).map(|(p, q)| lerp_rec(p, q, t)).collect()),
+        (Val::Arr(x), Val::Arr(y)) => Val::Arr(
+            x.iter()
+                .zip(y.iter())
+                .map(|(p, q)| lerp_rec(p, q, t))
+                .collect(),
+        ),
+        (Val::Struct(x), Val::Struct(y)) => Val::Struct(
+            x.iter()
+                .zip(y.iter())
+                .map(|(p, q)| lerp_rec(p, q, t))
+                .collect(),
+        ),
         _ => a.clone(),
     }
 }
 
-pub(crate) fn interp3(a: &Val, b: &Val, c: &Val, bary: [f32; 3], inv_w: [f32; 3], perspective: bool) -> Val {
+pub(crate) fn interp3(
+    a: &Val,
+    b: &Val,
+    c: &Val,
+    bary: [f32; 3],
+    inv_w: [f32; 3],
+    perspective: bool,
+) -> Val {
     match (a, b, c) {
         (Val::F32(x), Val::F32(y), Val::F32(z)) => {
             if perspective {
@@ -513,7 +677,14 @@ pub(crate) fn interp3(a: &Val, b: &Val, c: &Val, bary: [f32; 3], inv_w: [f32; 3]
             }
         }
         (Val::F64(x), Val::F64(y), Val::F64(z)) => {
-            match interp3(&Val::F32(*x as f32), &Val::F32(*y as f32), &Val::F32(*z as f32), bary, inv_w, perspective) {
+            match interp3(
+                &Val::F32(*x as f32),
+                &Val::F32(*y as f32),
+                &Val::F32(*z as f32),
+                bary,
+                inv_w,
+                perspective,
+            ) {
                 Val::F32(v) => Val::F64(v as f64),
                 other => other,
             }
@@ -525,7 +696,15 @@ pub(crate) fn interp3(a: &Val, b: &Val, c: &Val, bary: [f32; 3], inv_w: [f32; 3]
                 .map(|((p, q), r)| interp3(p, q, r, bary, inv_w, perspective))
                 .collect(),
         ),
-        (Val::Mat { cols, rows, elems: x }, Val::Mat { elems: y, .. }, Val::Mat { elems: z, .. }) => Val::Mat {
+        (
+            Val::Mat {
+                cols,
+                rows,
+                elems: x,
+            },
+            Val::Mat { elems: y, .. },
+            Val::Mat { elems: z, .. },
+        ) => Val::Mat {
             cols: *cols,
             rows: *rows,
             elems: x
@@ -565,7 +744,11 @@ fn plane_dist(v: &ClipVert, plane: usize) -> f32 {
     }
 }
 
-fn clip_polygon(poly: Vec<ClipVert>, unclipped_depth: bool, lerp_fn: &dyn Fn(&ClipVert, &ClipVert, f32) -> ClipVert) -> Vec<ClipVert> {
+fn clip_polygon(
+    poly: Vec<ClipVert>,
+    unclipped_depth: bool,
+    lerp_fn: &dyn Fn(&ClipVert, &ClipVert, f32) -> ClipVert,
+) -> Vec<ClipVert> {
     let mut current = poly;
     let last_plane = if unclipped_depth { 4 } else { 6 };
     for plane in 0..last_plane {
@@ -631,34 +814,195 @@ fn decode_vertex_attr(format: wgpu::VertexFormat, bytes: &[u8]) -> Val {
     match format {
         Float32 => Val::F32(f32v(0)),
         Float32x2 => Val::Vec(vec![Val::F32(f32v(0)), Val::F32(f32v(4))]),
-        Float32x3 => Val::Vec(vec![Val::F32(f32v(0)), Val::F32(f32v(4)), Val::F32(f32v(8))]),
-        Float32x4 => Val::Vec(vec![Val::F32(f32v(0)), Val::F32(f32v(4)), Val::F32(f32v(8)), Val::F32(f32v(12))]),
-        Sint8x2 => Val::Vec((0..2).map(|i| Val::I32(bytes.get(i).copied().unwrap_or(0) as i8 as i32)).collect()),
-        Sint8x4 => Val::Vec((0..4).map(|i| Val::I32(bytes.get(i).copied().unwrap_or(0) as i8 as i32)).collect()),
-        Sint16x2 => Val::Vec((0..2).map(|i| Val::I32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as i32)).collect()),
-        Sint16x4 => Val::Vec((0..4).map(|i| Val::I32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as i32)).collect()),
+        Float32x3 => Val::Vec(vec![
+            Val::F32(f32v(0)),
+            Val::F32(f32v(4)),
+            Val::F32(f32v(8)),
+        ]),
+        Float32x4 => Val::Vec(vec![
+            Val::F32(f32v(0)),
+            Val::F32(f32v(4)),
+            Val::F32(f32v(8)),
+            Val::F32(f32v(12)),
+        ]),
+        Sint8x2 => Val::Vec(
+            (0..2)
+                .map(|i| Val::I32(bytes.get(i).copied().unwrap_or(0) as i8 as i32))
+                .collect(),
+        ),
+        Sint8x4 => Val::Vec(
+            (0..4)
+                .map(|i| Val::I32(bytes.get(i).copied().unwrap_or(0) as i8 as i32))
+                .collect(),
+        ),
+        Sint16x2 => Val::Vec(
+            (0..2)
+                .map(|i| {
+                    Val::I32(i16::from_le_bytes([
+                        bytes.get(i * 2).copied().unwrap_or(0),
+                        bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                    ]) as i32)
+                })
+                .collect(),
+        ),
+        Sint16x4 => Val::Vec(
+            (0..4)
+                .map(|i| {
+                    Val::I32(i16::from_le_bytes([
+                        bytes.get(i * 2).copied().unwrap_or(0),
+                        bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                    ]) as i32)
+                })
+                .collect(),
+        ),
         Sint32 => Val::I32(i32v(0)),
         Sint32x2 => Val::Vec(vec![Val::I32(i32v(0)), Val::I32(i32v(4))]),
-        Sint32x3 => Val::Vec(vec![Val::I32(i32v(0)), Val::I32(i32v(4)), Val::I32(i32v(8))]),
-        Sint32x4 => Val::Vec(vec![Val::I32(i32v(0)), Val::I32(i32v(4)), Val::I32(i32v(8)), Val::I32(i32v(12))]),
-        Uint8x2 => Val::Vec((0..2).map(|i| Val::U32(bytes.get(i).copied().unwrap_or(0) as u32)).collect()),
-        Uint8x4 => Val::Vec((0..4).map(|i| Val::U32(bytes.get(i).copied().unwrap_or(0) as u32)).collect()),
-        Uint16x2 => Val::Vec((0..2).map(|i| Val::U32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as u32)).collect()),
-        Uint16x4 => Val::Vec((0..4).map(|i| Val::U32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as u32)).collect()),
+        Sint32x3 => Val::Vec(vec![
+            Val::I32(i32v(0)),
+            Val::I32(i32v(4)),
+            Val::I32(i32v(8)),
+        ]),
+        Sint32x4 => Val::Vec(vec![
+            Val::I32(i32v(0)),
+            Val::I32(i32v(4)),
+            Val::I32(i32v(8)),
+            Val::I32(i32v(12)),
+        ]),
+        Uint8x2 => Val::Vec(
+            (0..2)
+                .map(|i| Val::U32(bytes.get(i).copied().unwrap_or(0) as u32))
+                .collect(),
+        ),
+        Uint8x4 => Val::Vec(
+            (0..4)
+                .map(|i| Val::U32(bytes.get(i).copied().unwrap_or(0) as u32))
+                .collect(),
+        ),
+        Uint16x2 => Val::Vec(
+            (0..2)
+                .map(|i| {
+                    Val::U32(u16::from_le_bytes([
+                        bytes.get(i * 2).copied().unwrap_or(0),
+                        bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                    ]) as u32)
+                })
+                .collect(),
+        ),
+        Uint16x4 => Val::Vec(
+            (0..4)
+                .map(|i| {
+                    Val::U32(u16::from_le_bytes([
+                        bytes.get(i * 2).copied().unwrap_or(0),
+                        bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                    ]) as u32)
+                })
+                .collect(),
+        ),
         Uint32 => Val::U32(u32v(0)),
         Uint32x2 => Val::Vec(vec![Val::U32(u32v(0)), Val::U32(u32v(4))]),
-        Uint32x3 => Val::Vec(vec![Val::U32(u32v(0)), Val::U32(u32v(4)), Val::U32(u32v(8))]),
-        Uint32x4 => Val::Vec(vec![Val::U32(u32v(0)), Val::U32(u32v(4)), Val::U32(u32v(8)), Val::U32(u32v(12))]),
-        Unorm8x2 => Val::Vec((0..2).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as f32 / 255.0)).collect()),
-        Unorm8x4 => Val::Vec((0..4).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as f32 / 255.0)).collect()),
-        Unorm16x2 => Val::Vec((0..2).map(|i| Val::F32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 65535.0)).collect()),
-        Unorm16x4 => Val::Vec((0..4).map(|i| Val::F32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 65535.0)).collect()),
-        Snorm8x2 => Val::Vec((0..2).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as i8 as f32 / 127.0)).collect()),
-        Snorm8x4 => Val::Vec((0..4).map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as i8 as f32 / 127.0)).collect()),
-        Snorm16x2 => Val::Vec((0..2).map(|i| Val::F32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 32767.0)).collect()),
-        Snorm16x4 => Val::Vec((0..4).map(|i| Val::F32(i16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)]) as f32 / 32767.0)).collect()),
-        Float16x2 => Val::Vec((0..2).map(|i| Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)])))).collect()),
-        Float16x4 => Val::Vec((0..4).map(|i| Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([bytes.get(i * 2).copied().unwrap_or(0), bytes.get(i * 2 + 1).copied().unwrap_or(0)])))).collect()),
+        Uint32x3 => Val::Vec(vec![
+            Val::U32(u32v(0)),
+            Val::U32(u32v(4)),
+            Val::U32(u32v(8)),
+        ]),
+        Uint32x4 => Val::Vec(vec![
+            Val::U32(u32v(0)),
+            Val::U32(u32v(4)),
+            Val::U32(u32v(8)),
+            Val::U32(u32v(12)),
+        ]),
+        Unorm8x2 => Val::Vec(
+            (0..2)
+                .map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as f32 / 255.0))
+                .collect(),
+        ),
+        Unorm8x4 => Val::Vec(
+            (0..4)
+                .map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as f32 / 255.0))
+                .collect(),
+        ),
+        Unorm16x2 => Val::Vec(
+            (0..2)
+                .map(|i| {
+                    Val::F32(
+                        u16::from_le_bytes([
+                            bytes.get(i * 2).copied().unwrap_or(0),
+                            bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                        ]) as f32
+                            / 65535.0,
+                    )
+                })
+                .collect(),
+        ),
+        Unorm16x4 => Val::Vec(
+            (0..4)
+                .map(|i| {
+                    Val::F32(
+                        u16::from_le_bytes([
+                            bytes.get(i * 2).copied().unwrap_or(0),
+                            bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                        ]) as f32
+                            / 65535.0,
+                    )
+                })
+                .collect(),
+        ),
+        Snorm8x2 => Val::Vec(
+            (0..2)
+                .map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as i8 as f32 / 127.0))
+                .collect(),
+        ),
+        Snorm8x4 => Val::Vec(
+            (0..4)
+                .map(|i| Val::F32(bytes.get(i).copied().unwrap_or(0) as i8 as f32 / 127.0))
+                .collect(),
+        ),
+        Snorm16x2 => Val::Vec(
+            (0..2)
+                .map(|i| {
+                    Val::F32(
+                        i16::from_le_bytes([
+                            bytes.get(i * 2).copied().unwrap_or(0),
+                            bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                        ]) as f32
+                            / 32767.0,
+                    )
+                })
+                .collect(),
+        ),
+        Snorm16x4 => Val::Vec(
+            (0..4)
+                .map(|i| {
+                    Val::F32(
+                        i16::from_le_bytes([
+                            bytes.get(i * 2).copied().unwrap_or(0),
+                            bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                        ]) as f32
+                            / 32767.0,
+                    )
+                })
+                .collect(),
+        ),
+        Float16x2 => Val::Vec(
+            (0..2)
+                .map(|i| {
+                    Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([
+                        bytes.get(i * 2).copied().unwrap_or(0),
+                        bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                    ])))
+                })
+                .collect(),
+        ),
+        Float16x4 => Val::Vec(
+            (0..4)
+                .map(|i| {
+                    Val::F32(crate::interp::half_to_f32(u16::from_le_bytes([
+                        bytes.get(i * 2).copied().unwrap_or(0),
+                        bytes.get(i * 2 + 1).copied().unwrap_or(0),
+                    ])))
+                })
+                .collect(),
+        ),
         Unorm10_10_10_2 => {
             let v = u32v(0);
             Val::Vec(vec![
@@ -699,10 +1043,15 @@ fn expand_draws(pass: &RenderPassState) -> Vec<(DrawSnapshot, Draw)> {
 
 fn expand_indirect(state: &Arc<DeviceState>, snap: &DrawSnapshot, draw: &Draw) -> Vec<Draw> {
     match draw {
-        Draw::DrawIndirect { buffer, offset, indexed } => {
+        Draw::DrawIndirect {
+            buffer,
+            offset,
+            indexed,
+        } => {
             let stride = if *indexed { 5 } else { 4 };
             let data = buffer_snapshot(buffer, *offset, stride * 4);
-            let g = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+            let g =
+                |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
             if *indexed {
                 vec![Draw::DrawIndexed {
                     indices: g(3)..g(3) + g(0),
@@ -716,7 +1065,14 @@ fn expand_indirect(state: &Arc<DeviceState>, snap: &DrawSnapshot, draw: &Draw) -
                 }]
             }
         }
-        Draw::MultiDrawIndirect { buffer, offset, count, indexed, count_buffer, max_count } => {
+        Draw::MultiDrawIndirect {
+            buffer,
+            offset,
+            count,
+            indexed,
+            count_buffer,
+            max_count,
+        } => {
             let stride = if *indexed { 20usize } else { 16usize };
             let n = if let Some((cb, coff)) = count_buffer {
                 (read_u32(cb, *coff) as usize).min(*max_count as usize)
@@ -726,11 +1082,15 @@ fn expand_indirect(state: &Arc<DeviceState>, snap: &DrawSnapshot, draw: &Draw) -
             let mut out = Vec::new();
             for i in 0..n {
                 let off = offset + (i * stride) as u64;
-                out.extend(expand_indirect(state, snap, &Draw::DrawIndirect {
-                    buffer: buffer.clone(),
-                    offset: off,
-                    indexed: *indexed,
-                }));
+                out.extend(expand_indirect(
+                    state,
+                    snap,
+                    &Draw::DrawIndirect {
+                        buffer: buffer.clone(),
+                        offset: off,
+                        indexed: *indexed,
+                    },
+                ));
             }
             out
         }
@@ -815,7 +1175,12 @@ pub(crate) enum BuiltinSlot {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PacketOp {
-    Varying { location: u32, perspective: bool, flat_interp: bool, lanes: usize },
+    Varying {
+        location: u32,
+        perspective: bool,
+        flat_interp: bool,
+        lanes: usize,
+    },
     Builtin(BuiltinSlot),
     Skip(usize),
 }
@@ -846,7 +1211,11 @@ fn build_packet_ops(
                     BuiltIn::PrimitiveIndex => Some(BuiltinSlot::Prim),
                     BuiltIn::SampleIndex | BuiltIn::ViewIndex => Some(BuiltinSlot::Zero),
                     BuiltIn::SampleMask => Some(BuiltinSlot::Mask),
-                    BuiltIn::Barycentric { perspective } => Some(if *perspective { BuiltinSlot::BaryPersp } else { BuiltinSlot::BaryPlain }),
+                    BuiltIn::Barycentric { perspective } => Some(if *perspective {
+                        BuiltinSlot::BaryPersp
+                    } else {
+                        BuiltinSlot::BaryPlain
+                    }),
                     BuiltIn::PointCoord => Some(BuiltinSlot::Point),
                     BuiltIn::LocalInvocationId => Some(BuiltinSlot::LocalId),
                     BuiltIn::LocalInvocationIndex => Some(BuiltinSlot::LocalIdx),
@@ -902,12 +1271,16 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
             layer: a.view.base_array_layer,
         }));
     }
-    let depth_target = pass.desc.depth_stencil_attachment.as_ref().map(|a| TargetInfo {
-        view: a.view.clone(),
-        tex: a.view.texture.clone(),
-        mip: a.view.base_mip_level,
-        layer: a.view.base_array_layer,
-    });
+    let depth_target = pass
+        .desc
+        .depth_stencil_attachment
+        .as_ref()
+        .map(|a| TargetInfo {
+            view: a.view.clone(),
+            tex: a.view.texture.clone(),
+            mip: a.view.base_mip_level,
+            layer: a.view.base_array_layer,
+        });
 
     if let Some(ds) = &pass.desc.depth_stencil_attachment {
         if let Some(dt) = &depth_target {
@@ -984,7 +1357,13 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
             });
         }
     }
-    rasterize_collected(state, &collected, &targets, depth_target.as_ref(), &occ_ranges);
+    rasterize_collected(
+        state,
+        &collected,
+        &targets,
+        depth_target.as_ref(),
+        &occ_ranges,
+    );
     if let Some((qs, idx)) = &pass.desc.timestamp_end {
         write_query_value(qs, *idx, state.elapsed_us());
     }
@@ -1012,15 +1391,19 @@ fn resolve_msaa(src: &Arc<TextureViewInner>, dst: &Arc<TextureViewInner>) {
     let plane_bytes = level_byte_size(src.texture.format, w, h, depth);
     let src_data = src_level.data.lock().unwrap();
     let mut dst_data = dst_level.data.lock().unwrap();
-    let src_layer_stride = plane_layout(src.texture.format, wgpu::TextureAspect::All, w, h).storage_layer_stride;
+    let src_layer_stride =
+        plane_layout(src.texture.format, wgpu::TextureAspect::All, w, h).storage_layer_stride;
     let dst_pl = plane_layout(dst.texture.format, wgpu::TextureAspect::All, w, h);
     if src.texture.format == dst.texture.format {
         for layer in 0..depth.min(dst_level.depth_layers) {
-            let s_off = src.base_array_layer as usize * src_layer_stride + layer as usize * src_layer_stride;
-            let d_off = dst.base_array_layer as usize * dst_pl.storage_layer_stride + layer as usize * dst_pl.storage_layer_stride;
+            let s_off = src.base_array_layer as usize * src_layer_stride
+                + layer as usize * src_layer_stride;
+            let d_off = dst.base_array_layer as usize * dst_pl.storage_layer_stride
+                + layer as usize * dst_pl.storage_layer_stride;
             let copy_len = plane_bytes / depth.max(1) as usize;
             if s_off + copy_len <= src_data.len() && d_off + copy_len <= dst_data.len() {
-                dst_data[d_off..d_off + copy_len].copy_from_slice(&src_data[s_off..s_off + copy_len]);
+                dst_data[d_off..d_off + copy_len]
+                    .copy_from_slice(&src_data[s_off..s_off + copy_len]);
             }
         }
     } else {
@@ -1029,14 +1412,20 @@ fn resolve_msaa(src: &Arc<TextureViewInner>, dst: &Arc<TextureViewInner>) {
             for by in 0..h.div_ceil(bh) {
                 for bx in 0..w.div_ceil(bw) {
                     let s_off = (src.base_array_layer + layer) as usize * src_layer_stride
-                        + by as usize * plane_layout(src.texture.format, wgpu::TextureAspect::All, w, h).storage_row_bytes
+                        + by as usize
+                            * plane_layout(src.texture.format, wgpu::TextureAspect::All, w, h)
+                                .storage_row_bytes
                         + bx as usize * texel_bytes(src.texture.format);
                     if s_off + texel_bytes(src.texture.format) > src_data.len() {
                         continue;
                     }
-                    let linear = tex::decode_texel_linear(src.texture.format, &src_data[s_off..s_off + texel_bytes(src.texture.format)]);
+                    let linear = tex::decode_texel_linear(
+                        src.texture.format,
+                        &src_data[s_off..s_off + texel_bytes(src.texture.format)],
+                    );
                     let encoded = tex::encode_texel_linear(dst.texture.format, linear);
-                    let d_off = (dst.base_array_layer + layer) as usize * dst_pl.storage_layer_stride
+                    let d_off = (dst.base_array_layer + layer) as usize
+                        * dst_pl.storage_layer_stride
                         + by as usize * dst_pl.storage_row_bytes
                         + bx as usize * texel_bytes(dst.texture.format);
                     let end = (d_off + encoded.len()).min(dst_data.len());
@@ -1095,7 +1484,9 @@ fn rasterize_collected(
             infos.push(dt);
         }
         for t in infos {
-            let Some(level) = t.tex.level(t.mip) else { continue };
+            let Some(level) = t.tex.level(t.mip) else {
+                continue;
+            };
             let id = level as *const TexLevel as usize;
             if !seen.insert(id) {
                 continue;
@@ -1132,7 +1523,10 @@ fn rasterize_collected(
             band_indices[b].push(idx as u32);
         }
     }
-    let locked_ref: Vec<(usize, usize, usize)> = locked.iter().map(|(id, ptr, len, _)| (*id, *ptr, *len)).collect();
+    let locked_ref: Vec<(usize, usize, usize)> = locked
+        .iter()
+        .map(|(id, ptr, len, _)| (*id, *ptr, *len))
+        .collect();
     let pool = state.pool.as_ref().unwrap();
     pool.scope(|scope| {
         for (band, indices) in band_indices.iter().enumerate() {
@@ -1142,7 +1536,14 @@ fn rasterize_collected(
             let locked_band = &locked_ref;
             scope.spawn(move |_| {
                 for (id, ptr, len) in locked_band {
-                    tex::band_register_id(*id, *ptr, *len, y0.max(0) as u32, y1.max(0) as u32, band_gen);
+                    tex::band_register_id(
+                        *id,
+                        *ptr,
+                        *len,
+                        y0.max(0) as u32,
+                        y1.max(0) as u32,
+                        band_gen,
+                    );
                 }
                 for &i in indices {
                     rasterize_one(
@@ -1171,7 +1572,10 @@ fn rasterize_one(
     band: Option<(i32, i32)>,
 ) {
     let dummy_storage;
-    let occlusion_counter: &Arc<AtomicU64> = match occ_ranges.iter().find(|(b, e, _)| prim.draw_ordinal >= *b && prim.draw_ordinal < *e) {
+    let occlusion_counter: &Arc<AtomicU64> = match occ_ranges
+        .iter()
+        .find(|(b, e, _)| prim.draw_ordinal >= *b && prim.draw_ordinal < *e)
+    {
         Some((_, _, c)) => c,
         None => {
             dummy_storage = Arc::new(AtomicU64::new(0));
@@ -1192,22 +1596,37 @@ fn rasterize_one(
                 }
             }
             let arr = [sv.clone(), sv.clone(), sv.clone()];
-            let template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &arr, prim.prim_index, true));
+            let template = frag_setup(ctx)
+                .and_then(|setup| build_packet_template(ctx, &setup, &arr, prim.prim_index, true));
             let bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
                 (Some(dt), Some(ds)) => depth_bias_const(&arr, ds, dt.tex.format),
                 _ => 0.0,
             };
             shade_and_write(
-                state, ctx,
-                &arr, [1.0, 0.0, 0.0], sv,
-                x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, true, template.as_ref(), bias, None,
+                state,
+                ctx,
+                &arr,
+                [1.0, 0.0, 0.0],
+                sv,
+                x as u32,
+                y as u32,
+                prim.prim_index,
+                targets,
+                depth_target,
+                occlusion_counter,
+                true,
+                template.as_ref(),
+                bias,
+                None,
             );
         }
         PrimKind::Line(sa, sb) => {
             let a = &sa.clip;
             let b = &sb.clip;
             let line_arr = [sa.clone(), sb.clone(), sa.clone()];
-            let template = frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, &line_arr, prim.prim_index, false));
+            let template = frag_setup(ctx).and_then(|setup| {
+                build_packet_template(ctx, &setup, &line_arr, prim.prim_index, false)
+            });
             let bias = match (depth_target, ctx.pipeline.depth_stencil.as_ref()) {
                 (Some(dt), Some(ds)) => depth_bias_const(&line_arr, ds, dt.tex.format),
                 _ => 0.0,
@@ -1229,16 +1648,35 @@ fn rasterize_one(
                 }
                 let arr = [sa.clone(), sb.clone(), sa.clone()];
                 shade_and_write(
-                    state, ctx,
-                    &arr, [1.0 - t, t, 0.0], &s,
-                    x as u32, y as u32, prim.prim_index, targets, depth_target, occlusion_counter, false, template.as_ref(), bias, None,
+                    state,
+                    ctx,
+                    &arr,
+                    [1.0 - t, t, 0.0],
+                    &s,
+                    x as u32,
+                    y as u32,
+                    prim.prim_index,
+                    targets,
+                    depth_target,
+                    occlusion_counter,
+                    false,
+                    template.as_ref(),
+                    bias,
+                    None,
                 );
             }
         }
         PrimKind::Tri(verts, front_is_front) => {
             rasterize_triangle_band(
-                state, ctx, verts, *front_is_front, prim.prim_index,
-                targets, depth_target, occlusion_counter, band,
+                state,
+                ctx,
+                verts,
+                *front_is_front,
+                prim.prim_index,
+                targets,
+                depth_target,
+                occlusion_counter,
+                band,
             );
         }
     }
@@ -1247,11 +1685,27 @@ fn rasterize_one(
 fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
     match att.load_op {
         wgpu::LoadOp::Clear(color) => {
-            let Some(level) = t.tex.level(t.mip) else { return };
-            let bytes = tex::encode_texel_linear(t.tex.format, [color.r as f32, color.g as f32, color.b as f32, color.a as f32]);
+            let Some(level) = t.tex.level(t.mip) else {
+                return;
+            };
+            let bytes = tex::encode_texel_linear(
+                t.tex.format,
+                [
+                    color.r as f32,
+                    color.g as f32,
+                    color.b as f32,
+                    color.a as f32,
+                ],
+            );
             let mut data = level.data.lock().unwrap();
             if texel_bytes(t.tex.format) == bytes.len() && !tex::is_bc(t.tex.format) {
-                let layer_stride = plane_layout(t.tex.format, wgpu::TextureAspect::All, level.width, level.height).storage_layer_stride;
+                let layer_stride = plane_layout(
+                    t.tex.format,
+                    wgpu::TextureAspect::All,
+                    level.width,
+                    level.height,
+                )
+                .storage_layer_stride;
                 let start = t.layer as usize * layer_stride;
                 let end = (start + layer_stride).min(data.len());
                 if start < data.len() && bytes.len() == 4 {
@@ -1281,7 +1735,9 @@ fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
 
 fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencilAttachmentOwned) {
     use wgpu::TextureFormat::*;
-    let Some(level) = t.tex.level(t.mip) else { return };
+    let Some(level) = t.tex.level(t.mip) else {
+        return;
+    };
     let (w, _, _) = t.tex.level_dims(t.mip);
     let format = t.tex.format;
     let pl = plane_layout(format, wgpu::TextureAspect::All, level.width, level.height);
@@ -1356,7 +1812,9 @@ fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencil
                             let mut v = [0u8; 8];
                             v.copy_from_slice(c);
                             let x = u64::from_le_bytes(v);
-                            c.copy_from_slice(&((x & !0xff00000000u64) | ((b as u64) << 32)).to_le_bytes());
+                            c.copy_from_slice(
+                                &((x & !0xff00000000u64) | ((b as u64) << 32)).to_le_bytes(),
+                            );
                         }
                     }
                 }
@@ -1370,8 +1828,14 @@ fn compute_probe_span(module: &Module) -> bool {
     if module_has_side_effects(module) {
         return false;
     }
-    let has_atomic = module.entry_points.iter().any(|e| block_has_atomic_or_image_store(&e.function.body))
-        || module.functions.iter().any(|(_, f)| block_has_atomic_or_image_store(&f.body));
+    let has_atomic = module
+        .entry_points
+        .iter()
+        .any(|e| block_has_atomic_or_image_store(&e.function.body))
+        || module
+            .functions
+            .iter()
+            .any(|(_, f)| block_has_atomic_or_image_store(&f.body));
     if has_atomic {
         return false;
     }
@@ -1381,7 +1845,10 @@ fn compute_probe_span(module: &Module) -> bool {
     let mut scan = |arena: &Arena<Expression>| {
         for (_, e) in arena.iter() {
             if let Expression::Math { fun, .. } = e {
-                if matches!(fun, naga::ir::MathFunction::SmoothStep | naga::ir::MathFunction::Clamp) {
+                if matches!(
+                    fun,
+                    naga::ir::MathFunction::SmoothStep | naga::ir::MathFunction::Clamp
+                ) {
                     has_saturate = true;
                 }
             }
@@ -1402,18 +1869,34 @@ fn compute_probe_span(module: &Module) -> bool {
             St::Kill => true,
             St::Block(b) => block_has_kill(b),
             St::If { accept, reject, .. } => block_has_kill(accept) || block_has_kill(reject),
-            St::Loop { body, continuing, .. } => block_has_kill(body) || block_has_kill(continuing),
+            St::Loop {
+                body, continuing, ..
+            } => block_has_kill(body) || block_has_kill(continuing),
             St::Switch { cases, .. } => cases.iter().any(|c| block_has_kill(&c.body)),
             _ => false,
         })
     }
-    module.entry_points.iter().any(|e| block_has_kill(&e.function.body)) || module.functions.iter().any(|(_, f)| block_has_kill(&f.body))
+    module
+        .entry_points
+        .iter()
+        .any(|e| block_has_kill(&e.function.body))
+        || module
+            .functions
+            .iter()
+            .any(|(_, f)| block_has_kill(&f.body))
 }
 
 pub(crate) fn analyze_fragment(
     module: &Module,
     entry_name: &str,
-) -> (bool, bool, Option<Arc<std::collections::HashSet<CaptureKey>>>, bool, bool, bool) {
+) -> (
+    bool,
+    bool,
+    Option<Arc<std::collections::HashSet<CaptureKey>>>,
+    bool,
+    bool,
+    bool,
+) {
     let keys = collect_capture_keys(module);
     let has_deriv = !keys.is_empty() || module_has_derivative(module);
     let tile_ok = has_deriv
@@ -1422,11 +1905,22 @@ pub(crate) fn analyze_fragment(
         && keys.iter().all(|k| operand_clean(module, *k));
     let solid = compute_solid(module, entry_name);
     let probe_span = compute_probe_span(module);
-    let capture_keys = if keys.is_empty() { None } else { Some(Arc::new(keys)) };
+    let capture_keys = if keys.is_empty() {
+        None
+    } else {
+        Some(Arc::new(keys))
+    };
     let interval_ok = find_entry(module, naga::ShaderStage::Fragment, entry_name)
         .map(|(idx, _)| crate::interval::interval_scan_ok(module, idx))
         .unwrap_or(false);
-    (solid, probe_span, capture_keys, tile_ok, has_deriv, interval_ok)
+    (
+        solid,
+        probe_span,
+        capture_keys,
+        tile_ok,
+        has_deriv,
+        interval_ok,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1465,22 +1959,39 @@ fn analyze_arena(
     let mut tainted_locals: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut out = ArenaAnalysis::default();
     for _ in 0..100 {
-        let before = (tainted.len(), tainted_locals.len(), out.return_tainted, out.control_tainted);
+        let before = (
+            tainted.len(),
+            tainted_locals.len(),
+            out.return_tainted,
+            out.control_tainted,
+        );
         for (h, e) in arena.iter() {
             if tainted.contains(&h.index()) {
                 continue;
             }
             let t = match e {
-                Expression::FunctionArgument(i) => arg_taints.get(&(*i as usize)).is_some_and(|v| !v.is_empty()),
+                Expression::FunctionArgument(i) => arg_taints
+                    .get(&(*i as usize))
+                    .is_some_and(|v| !v.is_empty()),
                 Expression::AccessIndex { .. } => match resolve_arg_path(e, arena) {
-                    Some((argi, path)) => arg_taints
-                        .get(&argi)
-                        .is_some_and(|leaves| leaves.iter().any(|leaf| { let n = leaf.len().min(path.len()); leaf[..n] == path[..n] })),
+                    Some((argi, path)) => arg_taints.get(&argi).is_some_and(|leaves| {
+                        leaves.iter().any(|leaf| {
+                            let n = leaf.len().min(path.len());
+                            leaf[..n] == path[..n]
+                        })
+                    }),
                     None => expr_children(e, true).0.iter().any(|c| tainted.contains(c)),
                 },
                 Expression::LocalVariable(l) => tainted_locals.contains(&l.index()),
                 Expression::Derivative { .. } => true,
-                Expression::ImageSample { level, .. } if matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }) => true,
+                Expression::ImageSample { level, .. }
+                    if matches!(
+                        level,
+                        SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }
+                    ) =>
+                {
+                    true
+                }
                 Expression::GlobalVariable(g) => matches!(
                     module.global_variables[*g].space,
                     naga::ir::AddressSpace::Private | naga::ir::AddressSpace::WorkGroup
@@ -1492,8 +2003,22 @@ fn analyze_arena(
                 tainted.insert(h.index());
             }
         }
-        walk_taint_block(body, arena, summaries, &mut tainted, &mut tainted_locals, false, &mut out);
-        if (tainted.len(), tainted_locals.len(), out.return_tainted, out.control_tainted) == before {
+        walk_taint_block(
+            body,
+            arena,
+            summaries,
+            &mut tainted,
+            &mut tainted_locals,
+            false,
+            &mut out,
+        );
+        if (
+            tainted.len(),
+            tainted_locals.len(),
+            out.return_tainted,
+            out.control_tainted,
+        ) == before
+        {
             break;
         }
     }
@@ -1538,7 +2063,11 @@ fn walk_taint_block(
                     }
                 }
             }
-            Call { function, arguments, result } => {
+            Call {
+                function,
+                arguments,
+                result,
+            } => {
                 let any_tainted = arguments.iter().any(|a| tainted.contains(&a.index()));
                 match summaries.get(&function.index()) {
                     Some(s) => {
@@ -1573,15 +2102,34 @@ fn walk_taint_block(
                     out.control_tainted = true;
                 }
             }
-            If { condition, accept, reject } => {
+            If {
+                condition,
+                accept,
+                reject,
+            } => {
                 let c = ctx_tainted || tainted.contains(&condition.index());
                 walk_taint_block(accept, arena, summaries, tainted, tainted_locals, c, out);
                 walk_taint_block(reject, arena, summaries, tainted, tainted_locals, c, out);
             }
-            Loop { body, continuing, break_if } => {
-                let c = ctx_tainted || break_if.as_ref().is_some_and(|h| tainted.contains(&h.index()));
+            Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                let c = ctx_tainted
+                    || break_if
+                        .as_ref()
+                        .is_some_and(|h| tainted.contains(&h.index()));
                 walk_taint_block(body, arena, summaries, tainted, tainted_locals, c, out);
-                walk_taint_block(continuing, arena, summaries, tainted, tainted_locals, c, out);
+                walk_taint_block(
+                    continuing,
+                    arena,
+                    summaries,
+                    tainted,
+                    tainted_locals,
+                    c,
+                    out,
+                );
             }
             WorkGroupUniformLoad { result, .. } => {
                 tainted.insert(result.index());
@@ -1589,10 +2137,26 @@ fn walk_taint_block(
             Switch { selector, cases } => {
                 let c = ctx_tainted || tainted.contains(&selector.index());
                 for case in cases {
-                    walk_taint_block(&case.body, arena, summaries, tainted, tainted_locals, c, out);
+                    walk_taint_block(
+                        &case.body,
+                        arena,
+                        summaries,
+                        tainted,
+                        tainted_locals,
+                        c,
+                        out,
+                    );
                 }
             }
-            Block(b) => walk_taint_block(b, arena, summaries, tainted, tainted_locals, ctx_tainted, out),
+            Block(b) => walk_taint_block(
+                b,
+                arena,
+                summaries,
+                tainted,
+                tainted_locals,
+                ctx_tainted,
+                out,
+            ),
             Emit(_) | Break | Continue => {}
             _ => {
                 out.control_tainted = true;
@@ -1604,14 +2168,26 @@ fn walk_taint_block(
 fn is_int_scalar(module: &Module, ty: Handle<naga::ir::Type>) -> bool {
     use naga::ir::TypeInner::*;
     match &module.types[ty].inner {
-        Scalar(s) => matches!(s.kind, naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool),
-        Vector { scalar, .. } => matches!(scalar.kind, naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool),
-        Matrix { scalar, .. } => matches!(scalar.kind, naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool),
+        Scalar(s) => matches!(
+            s.kind,
+            naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool
+        ),
+        Vector { scalar, .. } => matches!(
+            scalar.kind,
+            naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool
+        ),
+        Matrix { scalar, .. } => matches!(
+            scalar.kind,
+            naga::ir::ScalarKind::Sint | naga::ir::ScalarKind::Uint | naga::ir::ScalarKind::Bool
+        ),
         _ => false,
     }
 }
 
-fn entry_tainted_args(module: &Module, entry: &naga::ir::EntryPoint) -> HashMap<usize, Vec<Vec<usize>>> {
+fn entry_tainted_args(
+    module: &Module,
+    entry: &naga::ir::EntryPoint,
+) -> HashMap<usize, Vec<Vec<usize>>> {
     let mut map: HashMap<usize, Vec<Vec<usize>>> = HashMap::new();
     for (i, arg) in entry.function.arguments.iter().enumerate() {
         let mut leaves: Vec<Vec<usize>> = Vec::new();
@@ -1638,7 +2214,11 @@ fn collect_tainted_leaves(
             }
             Binding::BuiltIn(bi) => matches!(
                 bi,
-                BuiltIn::Position { .. } | BuiltIn::Barycentric { .. } | BuiltIn::PointCoord | BuiltIn::LocalInvocationId | BuiltIn::LocalInvocationIndex
+                BuiltIn::Position { .. }
+                    | BuiltIn::Barycentric { .. }
+                    | BuiltIn::PointCoord
+                    | BuiltIn::LocalInvocationId
+                    | BuiltIn::LocalInvocationIndex
             ),
             _ => false,
         };
@@ -1661,9 +2241,15 @@ fn block_has_atomic_or_image_store(block: &naga::ir::Block) -> bool {
     block.iter().any(|stmt| match stmt {
         Atomic { .. } | ImageStore { .. } | ImageAtomic { .. } => true,
         Block(b) => block_has_atomic_or_image_store(b),
-        If { accept, reject, .. } => block_has_atomic_or_image_store(accept) || block_has_atomic_or_image_store(reject),
-        Loop { body, continuing, .. } => block_has_atomic_or_image_store(body) || block_has_atomic_or_image_store(continuing),
-        Switch { cases, .. } => cases.iter().any(|c| block_has_atomic_or_image_store(&c.body)),
+        If { accept, reject, .. } => {
+            block_has_atomic_or_image_store(accept) || block_has_atomic_or_image_store(reject)
+        }
+        Loop {
+            body, continuing, ..
+        } => block_has_atomic_or_image_store(body) || block_has_atomic_or_image_store(continuing),
+        Switch { cases, .. } => cases
+            .iter()
+            .any(|c| block_has_atomic_or_image_store(&c.body)),
         _ => false,
     })
 }
@@ -1672,8 +2258,14 @@ fn compute_solid(module: &Module, entry_name: &str) -> bool {
     if module_has_side_effects(module) {
         return false;
     }
-    let has_atomic = module.entry_points.iter().any(|e| block_has_atomic_or_image_store(&e.function.body))
-        || module.functions.iter().any(|(_, f)| block_has_atomic_or_image_store(&f.body));
+    let has_atomic = module
+        .entry_points
+        .iter()
+        .any(|e| block_has_atomic_or_image_store(&e.function.body))
+        || module
+            .functions
+            .iter()
+            .any(|(_, f)| block_has_atomic_or_image_store(&f.body));
     if has_atomic {
         return false;
     }
@@ -1684,9 +2276,14 @@ fn compute_solid(module: &Module, entry_name: &str) -> bool {
     for _ in 0..(module.functions.len() * 2 + 2) {
         let mut changed = false;
         for (h, f) in module.functions.iter() {
-            let seeds: HashMap<usize, Vec<Vec<usize>>> = (0..f.arguments.len()).map(|i| (i, vec![Vec::new()])).collect();
+            let seeds: HashMap<usize, Vec<Vec<usize>>> = (0..f.arguments.len())
+                .map(|i| (i, vec![Vec::new()]))
+                .collect();
             let a = analyze_arena(module, &f.expressions, &f.body, &seeds, &summaries);
-            let s = FuncSummary { return_tainted: a.return_tainted, control_tainted: a.control_tainted };
+            let s = FuncSummary {
+                return_tainted: a.return_tainted,
+                control_tainted: a.control_tainted,
+            };
             match summaries.get(&h.index()) {
                 Some(old) if *old == s => {}
                 _ => {
@@ -1700,8 +2297,14 @@ fn compute_solid(module: &Module, entry_name: &str) -> bool {
         }
     }
     let seeds = entry_tainted_args(module, entry);
-    let a = analyze_arena(module, &entry.function.expressions, &entry.function.body, &seeds, &summaries);
-!a.return_tainted && !a.control_tainted
+    let a = analyze_arena(
+        module,
+        &entry.function.expressions,
+        &entry.function.body,
+        &seeds,
+        &summaries,
+    );
+    !a.return_tainted && !a.control_tainted
 }
 
 fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPlan {
@@ -1711,17 +2314,30 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         return FragPlan::default();
     };
     let Some(fmodule) = frag.module.module.clone() else {
-        return FragPlan { failed: true, ..Default::default() };
+        return FragPlan {
+            failed: true,
+            ..Default::default()
+        };
     };
-    let Some((idx, entry)) = find_entry(&fmodule, naga::ShaderStage::Fragment, &frag.entry_point) else {
-        return FragPlan { failed: true, ..Default::default() };
+    let Some((idx, entry)) = find_entry(&fmodule, naga::ShaderStage::Fragment, &frag.entry_point)
+    else {
+        return FragPlan {
+            failed: true,
+            ..Default::default()
+        };
     };
     let mut interp_map: Vec<(u32, Option<Interpolation>)> = Vec::new();
     for arg in &entry.function.arguments {
         collect_interp_map(&fmodule, arg.ty, arg.binding.as_ref(), &mut interp_map);
     }
     interp_map.sort_by_key(|(loc, _)| *loc);
-    let shared = make_shared(fmodule.clone(), &snap.bind_groups, Some(&pipeline.layout), &frag.constants, &snap.immediates);
+    let shared = make_shared(
+        fmodule.clone(),
+        &snap.bind_groups,
+        Some(&pipeline.layout),
+        &frag.constants,
+        &snap.immediates,
+    );
     let handle_ptrs: Vec<usize> = frag
         .jit
         .as_ref()
@@ -1736,7 +2352,14 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         Some(jit) => {
             let mut ops = Vec::new();
             for (arg, ajt) in entry.function.arguments.iter().zip(jit.arg_tys().iter()) {
-                build_packet_ops(&fmodule, arg.ty, ajt, arg.binding.as_ref(), &interp_map, &mut ops);
+                build_packet_ops(
+                    &fmodule,
+                    arg.ty,
+                    ajt,
+                    arg.binding.as_ref(),
+                    &interp_map,
+                    &mut ops,
+                );
             }
             ops
         }
@@ -1764,15 +2387,18 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         }
         mask
     };
-    let probe_no_deriv = frag.jit.is_some()
-        && std::env::var("RECWGPU_APPROX_PROBES").as_deref() == Ok("1")
-        && {
+    let probe_no_deriv =
+        frag.jit.is_some() && std::env::var("RECWGPU_APPROX_PROBES").as_deref() == Ok("1") && {
             let mut ok = true;
             let mut scan = |arena: &Arena<Expression>| {
                 for (_, e) in arena.iter() {
                     match e {
                         Expression::ImageSample { .. } => ok = false,
-                        Expression::Derivative { axis, .. } if *axis != naga::ir::DerivativeAxis::Width => ok = false,
+                        Expression::Derivative { axis, .. }
+                            if *axis != naga::ir::DerivativeAxis::Width =>
+                        {
+                            ok = false
+                        }
                         _ => {}
                     }
                 }
@@ -1791,12 +2417,24 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
             (Some("border pipeline"), _) => crate::shade::SHAPE_BORDER,
             (Some("ellipse pipeline"), _) => crate::shade::SHAPE_ELLIPSE,
             (Some("ellipse_border pipeline"), _) => crate::shade::SHAPE_ELLIPSE_BORDER,
-            (Some("clip pipeline (bin)"), _) | (Some("clip pipeline (dec)"), _) => crate::shade::SHAPE_CLIP,
+            (Some("clip pipeline (bin)"), _) | (Some("clip pipeline (dec)"), _) => {
+                crate::shade::SHAPE_CLIP
+            }
             (Some("text pipeline (mask)"), "fs_main") => crate::shade::SHAPE_TEXT,
             (Some("text pipeline (mask)"), "fs_color") => crate::shade::SHAPE_TEXT_COLOR,
             (Some("display transform pipeline"), _) => {
-                let srgb = frag.targets.iter().flatten().next().map(|t| t.format.has_srgb_suffix()).unwrap_or(false);
-                if srgb { crate::shade::SHAPE_DISPLAY_PASS } else { crate::shade::SHAPE_DISPLAY }
+                let srgb = frag
+                    .targets
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|t| t.format.has_srgb_suffix())
+                    .unwrap_or(false);
+                if srgb {
+                    crate::shade::SHAPE_DISPLAY_PASS
+                } else {
+                    crate::shade::SHAPE_DISPLAY
+                }
             }
             _ => 0,
         }
@@ -1808,7 +2446,9 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         for (_, g) in fmodule.global_variables.iter() {
             let Some(b) = &g.binding else { continue };
             if b.group == 0 && b.binding == 0 && g.space == naga::ir::AddressSpace::Uniform {
-                if let Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) = shared.bindings.get(0, 0) {
+                if let Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) =
+                    shared.bindings.get(0, 0)
+                {
                     let pointee = crate::interp::pointee_handle(&fmodule, g.ty);
                     let val = crate::interp::decode_value(
                         &fmodule,
@@ -1825,7 +2465,8 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
                 }
             }
             if b.group == 1 && b.binding == 0 {
-                if let Some(crate::types::BoundResource::TextureView(v)) = shared.bindings.get(1, 0) {
+                if let Some(crate::types::BoundResource::TextureView(v)) = shared.bindings.get(1, 0)
+                {
                     stops_view = Some(v.clone());
                 }
             }
@@ -1843,7 +2484,13 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
             shape_kind = 0;
         }
     }
-    let (glyph_view, glyph_sampler) = if matches!(shape_kind, crate::shade::SHAPE_TEXT | crate::shade::SHAPE_TEXT_COLOR | crate::shade::SHAPE_DISPLAY | crate::shade::SHAPE_DISPLAY_PASS) {
+    let (glyph_view, glyph_sampler) = if matches!(
+        shape_kind,
+        crate::shade::SHAPE_TEXT
+            | crate::shade::SHAPE_TEXT_COLOR
+            | crate::shade::SHAPE_DISPLAY
+            | crate::shade::SHAPE_DISPLAY_PASS
+    ) {
         let v = match shared.bindings.get(1, 0) {
             Some(crate::types::BoundResource::TextureView(v)) => Some(v.clone()),
             _ => None,
@@ -1897,8 +2544,13 @@ fn collect_capture_keys(module: &Module) -> std::collections::HashSet<CaptureKey
                 Expression::Derivative { expr, .. } => {
                     keys.insert(capture_key(fk, expr.index()));
                 }
-                Expression::ImageSample { coordinate, level, .. } => {
-                    if matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }) {
+                Expression::ImageSample {
+                    coordinate, level, ..
+                } => {
+                    if matches!(
+                        level,
+                        SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }
+                    ) {
                         keys.insert(capture_key(fk, coordinate.index()));
                     }
                 }
@@ -1921,48 +2573,104 @@ fn expr_children(expr: &Expression, in_entry: bool) -> (Vec<usize>, bool) {
     let mut dirty = false;
     match expr {
         Compose { components, .. } => v.extend(components.iter().map(|h| h.index())),
-        Access { base, index } => { v.push(base.index()); v.push(index.index()); }
+        Access { base, index } => {
+            v.push(base.index());
+            v.push(index.index());
+        }
         AccessIndex { base, .. } => v.push(base.index()),
         Splat { value, .. } => v.push(value.index()),
         Swizzle { vector, .. } => v.push(vector.index()),
         Unary { expr, .. } => v.push(expr.index()),
-        Binary { left, right, .. } => { v.push(left.index()); v.push(right.index()); }
-        Select { condition, accept, reject } => { v.push(condition.index()); v.push(accept.index()); v.push(reject.index()); }
+        Binary { left, right, .. } => {
+            v.push(left.index());
+            v.push(right.index());
+        }
+        Select {
+            condition,
+            accept,
+            reject,
+        } => {
+            v.push(condition.index());
+            v.push(accept.index());
+            v.push(reject.index());
+        }
         Relational { argument, .. } => v.push(argument.index()),
-        Math { arg, arg1, arg2, arg3, .. } => {
+        Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => {
             v.push(arg.index());
-            if let Some(h) = arg1 { v.push(h.index()); }
-            if let Some(h) = arg2 { v.push(h.index()); }
-            if let Some(h) = arg3 { v.push(h.index()); }
+            if let Some(h) = arg1 {
+                v.push(h.index());
+            }
+            if let Some(h) = arg2 {
+                v.push(h.index());
+            }
+            if let Some(h) = arg3 {
+                v.push(h.index());
+            }
         }
         As { expr, .. } => v.push(expr.index()),
         Bitcast { expr, .. } => v.push(expr.index()),
         Load { pointer } => v.push(pointer.index()),
-        ImageLoad { coordinate, array_index, .. } => {
+        ImageLoad {
+            coordinate,
+            array_index,
+            ..
+        } => {
             v.push(coordinate.index());
-            if let Some(h) = array_index { v.push(h.index()); }
+            if let Some(h) = array_index {
+                v.push(h.index());
+            }
         }
         ImageQuery { image, .. } => v.push(image.index()),
         ArrayLength(ptr) => v.push(ptr.index()),
-        ImageSample { coordinate, array_index, offset, level, depth_ref, .. } => {
+        ImageSample {
+            coordinate,
+            array_index,
+            offset,
+            level,
+            depth_ref,
+            ..
+        } => {
             v.push(coordinate.index());
-            if let Some(h) = array_index { v.push(h.index()); }
-            if let Some(h) = offset { v.push(h.index()); }
-            if let Some(h) = depth_ref { v.push(h.index()); }
+            if let Some(h) = array_index {
+                v.push(h.index());
+            }
+            if let Some(h) = offset {
+                v.push(h.index());
+            }
+            if let Some(h) = depth_ref {
+                v.push(h.index());
+            }
             match level {
                 SampleLevel::Exact(h) | SampleLevel::Bias(h) => v.push(h.index()),
-                SampleLevel::Gradient { x, y } => { v.push(x.index()); v.push(y.index()); }
+                SampleLevel::Gradient { x, y } => {
+                    v.push(x.index());
+                    v.push(y.index());
+                }
                 SampleLevel::Auto | SampleLevel::Zero => {}
             }
-            if matches!(level, SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }) {
+            if matches!(
+                level,
+                SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Gradient { .. }
+            ) {
                 dirty = true;
             }
         }
         Derivative { .. } => dirty = true,
         CallResult(_) => {}
         AtomicResult { .. } | WorkGroupUniformLoadResult { .. } => dirty = true,
-        FunctionArgument(_) => { if !in_entry { dirty = true; } }
-        Literal(_) | Constant(_) | Override(_) | ZeroValue(_) | GlobalVariable(_) | LocalVariable(_) => {}
+        FunctionArgument(_) => {
+            if !in_entry {
+                dirty = true;
+            }
+        }
+        Literal(_) | Constant(_) | Override(_) | ZeroValue(_) | GlobalVariable(_)
+        | LocalVariable(_) => {}
         _ => dirty = true,
     }
     (v, dirty)
@@ -1988,7 +2696,9 @@ fn operand_clean(module: &Module, key: CaptureKey) -> bool {
         if !visited.insert(idx) {
             continue;
         }
-        let Some(expr) = by_idx.get(&idx) else { return false };
+        let Some(expr) = by_idx.get(&idx) else {
+            return false;
+        };
         let (children, dirty) = expr_children(expr, kind == 0);
         if dirty {
             return false;
@@ -1998,25 +2708,42 @@ fn operand_clean(module: &Module, key: CaptureKey) -> bool {
     true
 }
 
-fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::collections::HashSet<CaptureKey>) -> Vec<u32> {
+fn capture_needed_locations(
+    module: &Module,
+    entry_idx: usize,
+    keys: &std::collections::HashSet<CaptureKey>,
+) -> Vec<u32> {
     use naga::ir::Expression as E;
-    let Some(entry) = module.entry_points.get(entry_idx) else { return Vec::new() };
+    let Some(entry) = module.entry_points.get(entry_idx) else {
+        return Vec::new();
+    };
     if entry.function.arguments.len() != 1 {
         return Vec::new();
     }
     fn arena_of<'m>(module: &'m Module, fk: FuncKey) -> Option<&'m Arena<Expression>> {
         match fk {
             FuncKey::Entry(i) => module.entry_points.get(i).map(|e| &e.function.expressions),
-            FuncKey::Func(f) => module.functions.iter().find(|(h, _)| h.index() == f).map(|(_, fnc)| &fnc.expressions),
+            FuncKey::Func(f) => module
+                .functions
+                .iter()
+                .find(|(h, _)| h.index() == f)
+                .map(|(_, fnc)| &fnc.expressions),
             FuncKey::Global => Some(&module.global_expressions),
         }
     }
-    fn collect_members(module: &Module, ty: naga::Handle<naga::ir::Type>, path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, Option<u32>)>) {
+    fn collect_members(
+        module: &Module,
+        ty: naga::Handle<naga::ir::Type>,
+        path: &mut Vec<usize>,
+        out: &mut Vec<(Vec<usize>, Option<u32>)>,
+    ) {
         if let naga::ir::TypeInner::Struct { members, .. } = &module.types[ty].inner {
             for (i, m) in members.iter().enumerate() {
                 path.push(i);
                 match &m.binding {
-                    Some(Binding::Location { location, .. }) => out.push((path.clone(), Some(*location))),
+                    Some(Binding::Location { location, .. }) => {
+                        out.push((path.clone(), Some(*location)))
+                    }
                     Some(_) => out.push((path.clone(), None)),
                     None => collect_members(module, m.ty, path, out),
                 }
@@ -2025,14 +2752,25 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
         }
     }
     let mut members: Vec<(Vec<usize>, Option<u32>)> = Vec::new();
-    collect_members(module, entry.function.arguments[0].ty, &mut Vec::new(), &mut members);
+    collect_members(
+        module,
+        entry.function.arguments[0].ty,
+        &mut Vec::new(),
+        &mut members,
+    );
     if members.is_empty() {
         return Vec::new();
     }
-    let mut call_sites: std::collections::HashMap<usize, Vec<(FuncKey, Vec<naga::Handle<Expression>>)>> = std::collections::HashMap::new();
-    let mut stores: std::collections::HashMap<(FuncKey, usize), Vec<usize>> = std::collections::HashMap::new();
-    let mut local_inits: std::collections::HashMap<(FuncKey, usize), usize> = std::collections::HashMap::new();
-    let mut returns_map: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    let mut call_sites: std::collections::HashMap<
+        usize,
+        Vec<(FuncKey, Vec<naga::Handle<Expression>>)>,
+    > = std::collections::HashMap::new();
+    let mut stores: std::collections::HashMap<(FuncKey, usize), Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut local_inits: std::collections::HashMap<(FuncKey, usize), usize> =
+        std::collections::HashMap::new();
+    let mut returns_map: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
     fn root_local(arena: &Arena<Expression>, mut e: naga::Handle<Expression>) -> Option<usize> {
         loop {
             match &arena[e] {
@@ -2047,15 +2785,25 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
         block: &naga::ir::Block,
         fk: FuncKey,
         arena: &Arena<Expression>,
-        call_sites: &mut std::collections::HashMap<usize, Vec<(FuncKey, Vec<naga::Handle<Expression>>)>>,
+        call_sites: &mut std::collections::HashMap<
+            usize,
+            Vec<(FuncKey, Vec<naga::Handle<Expression>>)>,
+        >,
         stores: &mut std::collections::HashMap<(FuncKey, usize), Vec<usize>>,
         returns_map: &mut std::collections::HashMap<usize, Vec<usize>>,
     ) {
         use naga::ir::Statement as St;
         for stmt in block.iter() {
             match stmt {
-                St::Call { function, arguments, .. } => {
-                    call_sites.entry(function.index()).or_default().push((fk, arguments.clone()));
+                St::Call {
+                    function,
+                    arguments,
+                    ..
+                } => {
+                    call_sites
+                        .entry(function.index())
+                        .or_default()
+                        .push((fk, arguments.clone()));
                 }
                 St::Store { pointer, value } => {
                     if let Some(l) = root_local(arena, *pointer) {
@@ -2072,7 +2820,9 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
                     walk_block(accept, fk, arena, call_sites, stores, returns_map);
                     walk_block(reject, fk, arena, call_sites, stores, returns_map);
                 }
-                St::Loop { body, continuing, .. } => {
+                St::Loop {
+                    body, continuing, ..
+                } => {
                     walk_block(body, fk, arena, call_sites, stores, returns_map);
                     walk_block(continuing, fk, arena, call_sites, stores, returns_map);
                 }
@@ -2086,7 +2836,14 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
         }
     }
     for (i, ep) in module.entry_points.iter().enumerate() {
-        walk_block(&ep.function.body, FuncKey::Entry(i), &ep.function.expressions, &mut call_sites, &mut stores, &mut returns_map);
+        walk_block(
+            &ep.function.body,
+            FuncKey::Entry(i),
+            &ep.function.expressions,
+            &mut call_sites,
+            &mut stores,
+            &mut returns_map,
+        );
         for (h, local) in ep.function.local_variables.iter() {
             if let Some(init) = local.init {
                 local_inits.insert((FuncKey::Entry(i), h.index()), init.index());
@@ -2094,7 +2851,14 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
         }
     }
     for (h, f) in module.functions.iter() {
-        walk_block(&f.body, FuncKey::Func(h.index()), &f.expressions, &mut call_sites, &mut stores, &mut returns_map);
+        walk_block(
+            &f.body,
+            FuncKey::Func(h.index()),
+            &f.expressions,
+            &mut call_sites,
+            &mut stores,
+            &mut returns_map,
+        );
         for (lh, local) in f.local_variables.iter() {
             if let Some(init) = local.init {
                 local_inits.insert((FuncKey::Func(h.index()), lh.index()), init.index());
@@ -2102,7 +2866,8 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
         }
     }
     let mut needed: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut visited: std::collections::HashSet<(FuncKey, usize, Vec<usize>)> = std::collections::HashSet::new();
+    let mut visited: std::collections::HashSet<(FuncKey, usize, Vec<usize>)> =
+        std::collections::HashSet::new();
     let mut stack: Vec<(FuncKey, usize, Vec<usize>)> = Vec::new();
     for (kind, fidx, eidx) in keys.iter() {
         let fk = match kind {
@@ -2124,8 +2889,16 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
         if !visited.insert((fk, eidx, suffix.clone())) {
             continue;
         }
-        let Some(arena) = arena_of(module, fk) else { return Vec::new() };
-        let Some(expr) = arena.iter().find(|(h, _)| h.index() == eidx).map(|(_, e)| e) else { return Vec::new() };
+        let Some(arena) = arena_of(module, fk) else {
+            return Vec::new();
+        };
+        let Some(expr) = arena
+            .iter()
+            .find(|(h, _)| h.index() == eidx)
+            .map(|(_, e)| e)
+        else {
+            return Vec::new();
+        };
         match expr {
             E::FunctionArgument(k) => match fk {
                 FuncKey::Entry(ei) => {
@@ -2151,9 +2924,13 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
                     }
                 }
                 FuncKey::Func(f) => {
-                    let Some(sites) = call_sites.get(&f) else { return Vec::new() };
+                    let Some(sites) = call_sites.get(&f) else {
+                        return Vec::new();
+                    };
                     for (cfk, args) in sites {
-                        let Some(a) = args.get(*k as usize) else { return Vec::new() };
+                        let Some(a) = args.get(*k as usize) else {
+                            return Vec::new();
+                        };
                         stack.push((*cfk, a.index(), suffix.clone()));
                     }
                 }
@@ -2201,13 +2978,18 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
                 }
             }
             E::CallResult(f) => {
-                let Some(rets) = returns_map.get(&f.index()) else { return Vec::new() };
+                let Some(rets) = returns_map.get(&f.index()) else {
+                    return Vec::new();
+                };
                 for r in rets {
                     stack.push((FuncKey::Func(f.index()), *r, suffix.clone()));
                 }
             }
             E::GlobalVariable(g) => {
-                if !matches!(module.global_variables[*g].space, naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle) {
+                if !matches!(
+                    module.global_variables[*g].space,
+                    naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle
+                ) {
                     return Vec::new();
                 }
             }
@@ -2218,11 +3000,17 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
                 stack.push((fk, inner.index(), Vec::new()));
             }
             E::Compose { components, .. } if !suffix.is_empty() => {
-                let Some(c) = components.get(suffix[0]) else { return Vec::new() };
+                let Some(c) = components.get(suffix[0]) else {
+                    return Vec::new();
+                };
                 stack.push((fk, c.index(), suffix[1..].to_vec()));
             }
-            E::Swizzle { vector, pattern, .. } if !suffix.is_empty() => {
-                let Some(p) = pattern.get(suffix[0]) else { return Vec::new() };
+            E::Swizzle {
+                vector, pattern, ..
+            } if !suffix.is_empty() => {
+                let Some(p) = pattern.get(suffix[0]) else {
+                    return Vec::new();
+                };
                 let mut s2 = vec![*p as usize];
                 s2.extend_from_slice(&suffix[1..]);
                 stack.push((fk, vector.index(), s2));
@@ -2243,20 +3031,37 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
                             stack.push((fk, right.index(), suffix));
                         }
                         E::Unary { expr: inner, .. } => stack.push((fk, inner.index(), suffix)),
-                        E::Select { condition, accept, reject } => {
+                        E::Select {
+                            condition,
+                            accept,
+                            reject,
+                        } => {
                             stack.push((fk, condition.index(), Vec::new()));
                             stack.push((fk, accept.index(), suffix.clone()));
                             stack.push((fk, reject.index(), suffix));
                         }
                         E::As { expr: inner, .. } => stack.push((fk, inner.index(), suffix)),
-                        E::Math { arg, arg1, arg2, arg3, .. } => {
+                        E::Math {
+                            arg,
+                            arg1,
+                            arg2,
+                            arg3,
+                            ..
+                        } => {
                             stack.push((fk, arg.index(), Vec::new()));
-                            if let Some(a) = arg1 { stack.push((fk, a.index(), Vec::new())); }
-                            if let Some(a) = arg2 { stack.push((fk, a.index(), Vec::new())); }
-                            if let Some(a) = arg3 { stack.push((fk, a.index(), Vec::new())); }
+                            if let Some(a) = arg1 {
+                                stack.push((fk, a.index(), Vec::new()));
+                            }
+                            if let Some(a) = arg2 {
+                                stack.push((fk, a.index(), Vec::new()));
+                            }
+                            if let Some(a) = arg3 {
+                                stack.push((fk, a.index(), Vec::new()));
+                            }
                         }
                         _ => {
-                            let (children, dirty) = expr_children(expr, matches!(fk, FuncKey::Entry(_)));
+                            let (children, dirty) =
+                                expr_children(expr, matches!(fk, FuncKey::Entry(_)));
                             if dirty && children.is_empty() {
                                 return Vec::new();
                             }
@@ -2274,7 +3079,10 @@ fn capture_needed_locations(module: &Module, entry_idx: usize, keys: &std::colle
     out
 }
 
-fn pointer_root_global(expr: &Expression, arena: &Arena<Expression>) -> Option<Handle<naga::ir::GlobalVariable>> {
+fn pointer_root_global(
+    expr: &Expression,
+    arena: &Arena<Expression>,
+) -> Option<Handle<naga::ir::GlobalVariable>> {
     let mut cur = expr;
     loop {
         match cur {
@@ -2287,34 +3095,66 @@ fn pointer_root_global(expr: &Expression, arena: &Arena<Expression>) -> Option<H
     }
 }
 
-fn block_has_side_effects(block: &naga::ir::Block, arena: &Arena<Expression>, module: &Module) -> bool {
-    block.iter().any(|stmt| stmt_has_side_effects(stmt, arena, module))
+fn block_has_side_effects(
+    block: &naga::ir::Block,
+    arena: &Arena<Expression>,
+    module: &Module,
+) -> bool {
+    block
+        .iter()
+        .any(|stmt| stmt_has_side_effects(stmt, arena, module))
 }
 
-fn stmt_has_side_effects(stmt: &naga::ir::Statement, arena: &Arena<Expression>, module: &Module) -> bool {
+fn stmt_has_side_effects(
+    stmt: &naga::ir::Statement,
+    arena: &Arena<Expression>,
+    module: &Module,
+) -> bool {
     use naga::ir::Statement::*;
     match stmt {
         ImageStore { .. } | ImageAtomic { .. } | ControlBarrier(_) | MemoryBarrier(_) => true,
         Store { pointer, .. } | Atomic { pointer, .. } => {
             match pointer_root_global(&arena[*pointer], arena) {
-                Some(g) => !matches!(module.global_variables[g].space, naga::ir::AddressSpace::Function),
+                Some(g) => !matches!(
+                    module.global_variables[g].space,
+                    naga::ir::AddressSpace::Function
+                ),
                 None => false,
             }
         }
         Block(b) => block_has_side_effects(b, arena, module),
-        If { accept, reject, .. } => block_has_side_effects(accept, arena, module) || block_has_side_effects(reject, arena, module),
-        Loop { body, continuing, .. } => block_has_side_effects(body, arena, module) || block_has_side_effects(continuing, arena, module),
-        Switch { cases, .. } => cases.iter().any(|c| block_has_side_effects(&c.body, arena, module)),
+        If { accept, reject, .. } => {
+            block_has_side_effects(accept, arena, module)
+                || block_has_side_effects(reject, arena, module)
+        }
+        Loop {
+            body, continuing, ..
+        } => {
+            block_has_side_effects(body, arena, module)
+                || block_has_side_effects(continuing, arena, module)
+        }
+        Switch { cases, .. } => cases
+            .iter()
+            .any(|c| block_has_side_effects(&c.body, arena, module)),
         _ => false,
     }
 }
 
 fn module_has_side_effects(module: &Module) -> bool {
-    module.entry_points.iter().any(|e| block_has_side_effects(&e.function.body, &e.function.expressions, module))
-        || module.functions.iter().any(|(_, f)| block_has_side_effects(&f.body, &f.expressions, module))
+    module
+        .entry_points
+        .iter()
+        .any(|e| block_has_side_effects(&e.function.body, &e.function.expressions, module))
+        || module
+            .functions
+            .iter()
+            .any(|(_, f)| block_has_side_effects(&f.body, &f.expressions, module))
 }
 
-pub(crate) fn interp_at(map: &[(u32, Option<Interpolation>)], location: u32) -> Option<Interpolation> {
+pub(crate) fn interp_at(
+    map: &[(u32, Option<Interpolation>)],
+    location: u32,
+) -> Option<Interpolation> {
     match map.binary_search_by_key(&location, |(loc, _)| *loc) {
         Ok(i) => map[i].1,
         Err(_) => None,
@@ -2327,7 +3167,12 @@ fn collect_interp_map(
     binding: Option<&Binding>,
     out: &mut Vec<(u32, Option<Interpolation>)>,
 ) {
-    if let Some(Binding::Location { location, interpolation, .. }) = binding {
+    if let Some(Binding::Location {
+        location,
+        interpolation,
+        ..
+    }) = binding
+    {
         if !out.iter().any(|(loc, _)| loc == location) {
             out.push((*location, *interpolation));
         }
@@ -2356,22 +3201,50 @@ fn collect_draw(
         return;
     }
     let Some(module) = pipeline.vertex_module.module.clone() else {
-        state.note_unsupported(format!("vertex shader failed to parse: {:?}", pipeline.vertex_module.error));
+        state.note_unsupported(format!(
+            "vertex shader failed to parse: {:?}",
+            pipeline.vertex_module.error
+        ));
         return;
     };
-    let Some((ventry_idx, ventry)) = find_entry(&module, naga::ShaderStage::Vertex, &pipeline.vertex_entry) else {
+    let Some((ventry_idx, ventry)) =
+        find_entry(&module, naga::ShaderStage::Vertex, &pipeline.vertex_entry)
+    else {
         state.note_unsupported(format!("vertex entry {} not found", pipeline.vertex_entry));
         return;
     };
 
-    let (vertex_indices, instance_indices, _indexed, base_vertex, first_instance): (Vec<u32>, Vec<u32>, bool, i32, u32) = match draw {
-        Draw::Draw { vertices, instances } => (vertices.clone().collect(), instances.clone().collect(), false, 0, instances.start),
-        Draw::DrawIndexed { indices, base_vertex, instances } => {
+    let (vertex_indices, instance_indices, _indexed, base_vertex, first_instance): (
+        Vec<u32>,
+        Vec<u32>,
+        bool,
+        i32,
+        u32,
+    ) = match draw {
+        Draw::Draw {
+            vertices,
+            instances,
+        } => (
+            vertices.clone().collect(),
+            instances.clone().collect(),
+            false,
+            0,
+            instances.start,
+        ),
+        Draw::DrawIndexed {
+            indices,
+            base_vertex,
+            instances,
+        } => {
             let Some((ibuf, ifmt, ioff, _isz)) = &snap.index_buffer else {
                 state.note_unsupported("indexed draw without index buffer");
                 return;
             };
-            let idx_size = match ifmt { wgpu::IndexFormat::Uint16 => 2, wgpu::IndexFormat::Uint32 => 4, _ => 4 };
+            let idx_size = match ifmt {
+                wgpu::IndexFormat::Uint16 => 2,
+                wgpu::IndexFormat::Uint32 => 4,
+                _ => 4,
+            };
             let mut idxs = Vec::new();
             for k in indices.clone() {
                 let off = *ioff + (k as u64) * idx_size;
@@ -2383,12 +3256,24 @@ fn collect_draw(
                 };
                 idxs.push(val);
             }
-            (idxs, instances.clone().collect(), true, *base_vertex, instances.start)
+            (
+                idxs,
+                instances.clone().collect(),
+                true,
+                *base_vertex,
+                instances.start,
+            )
         }
         _ => return,
     };
 
-    let shared = make_shared(module.clone(), &snap.bind_groups, Some(&pipeline.layout), &pipeline.constants, &snap.immediates);
+    let shared = make_shared(
+        module.clone(),
+        &snap.bind_groups,
+        Some(&pipeline.layout),
+        &pipeline.constants,
+        &snap.immediates,
+    );
     let vertex_handle_ptrs: Vec<usize> = pipeline
         .vertex_jit
         .as_ref()
@@ -2401,7 +3286,8 @@ fn collect_draw(
         .unwrap_or_default();
     let runner = Runner::new(shared.clone());
 
-    let mut seq: Vec<ClipVert> = Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
+    let mut seq: Vec<ClipVert> =
+        Vec::with_capacity(vertex_indices.len() * instance_indices.len().max(1));
     let mut seq_meta: Vec<(u32, u32)> = Vec::new(); // (vertex_index, instance_index) per seq item, flattened per instance loop below
 
     let ctx = Arc::new(DrawCtx {
@@ -2409,11 +3295,18 @@ fn collect_draw(
         module: module.clone(),
         bind_groups: snap.bind_groups.clone(),
         immediates: snap.immediates.clone(),
-        viewport: snap
+        viewport: snap.bits.viewport.unwrap_or((
+            0.0,
+            0.0,
+            full_dims.0 as f32,
+            full_dims.1 as f32,
+            0.0,
+            1.0,
+        )),
+        scissor: snap
             .bits
-            .viewport
-            .unwrap_or((0.0, 0.0, full_dims.0 as f32, full_dims.1 as f32, 0.0, 1.0)),
-        scissor: snap.bits.scissor.unwrap_or((0, 0, full_dims.0, full_dims.1)),
+            .scissor
+            .unwrap_or((0, 0, full_dims.0, full_dims.1)),
         blend_constant: snap.bits.blend_constant,
         stencil_reference: snap.bits.stencil_reference,
         frag: build_frag_ctx(&pipeline, snap),
@@ -2461,7 +3354,11 @@ fn collect_draw(
                             pos += n;
                         }
                         jit.fills_deriv_packets(inp, None);
-                        jit.write_uniform_snapshot(inp, vertex_uniform_snapshot.0, &vertex_uniform_snapshot.1);
+                        jit.write_uniform_snapshot(
+                            inp,
+                            vertex_uniform_snapshot.0,
+                            &vertex_uniform_snapshot.1,
+                        );
                         jit.write_handles(inp, &vertex_handle_ptrs);
                         outp.clear();
                         outp.resize(jit.out_slots(), 0);
@@ -2473,12 +3370,18 @@ fn collect_draw(
                 None => runner.run_entry_idx(ventry, ventry_idx, args),
             };
             if killed {
-                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: empty_varyings() });
+                seq.push(ClipVert {
+                    pos: [0.0, 0.0, -2.0, 1.0],
+                    varyings: empty_varyings(),
+                });
                 seq_meta.push((vertex_index_val, instance_index));
                 continue;
             }
             let Some(result_val) = result else {
-                seq.push(ClipVert { pos: [0.0, 0.0, -2.0, 1.0], varyings: empty_varyings() });
+                seq.push(ClipVert {
+                    pos: [0.0, 0.0, -2.0, 1.0],
+                    varyings: empty_varyings(),
+                });
                 seq_meta.push((vertex_index_val, instance_index));
                 continue;
             };
@@ -2493,7 +3396,11 @@ fn collect_draw(
                     Binding::BuiltIn(BuiltIn::Position { .. }) => {
                         let e = val.flat_scalars();
                         for i in 0..4 {
-                            pos[i] = e.get(i).map(|x| x.as_f32()).unwrap_or(if i == 3 { 1.0 } else { 0.0 });
+                            pos[i] = e.get(i).map(|x| x.as_f32()).unwrap_or(if i == 3 {
+                                1.0
+                            } else {
+                                0.0
+                            });
                         }
                     }
                     Binding::Location { location, .. } => {
@@ -2506,7 +3413,10 @@ fn collect_draw(
                     _ => {}
                 }
             }
-            seq.push(ClipVert { pos, varyings: Arc::new(varyings) });
+            seq.push(ClipVert {
+                pos,
+                varyings: Arc::new(varyings),
+            });
             seq_meta.push((vertex_index_val, instance_index));
         }
         let _ = &seq_meta;
@@ -2629,7 +3539,14 @@ fn assemble_collect(
         wgpu::PrimitiveTopology::PointList => {
             for p in seq {
                 prim_index += 1;
-                collect_primitive(ctx, std::slice::from_ref(p), prim_index, viewport, draw_ordinal, out);
+                collect_primitive(
+                    ctx,
+                    std::slice::from_ref(p),
+                    prim_index,
+                    viewport,
+                    draw_ordinal,
+                    out,
+                );
             }
         }
     }
@@ -2663,7 +3580,9 @@ fn collect_primitive(
         return;
     }
     if prim.len() == 2 {
-        let Some((a, b)) = clip_segment(&prim[0], &prim[1], unclipped) else { return };
+        let Some((a, b)) = clip_segment(&prim[0], &prim[1], unclipped) else {
+            return;
+        };
         let sa = to_screen(&a, viewport);
         let sb = to_screen(&b, viewport);
         let y0 = sa.y.min(sb.y).floor() as i32;
@@ -2683,7 +3602,11 @@ fn collect_primitive(
         return;
     }
     for i in 1..clipped.len() - 1 {
-        let tri = [clipped[0].clone(), clipped[i].clone(), clipped[i + 1].clone()];
+        let tri = [
+            clipped[0].clone(),
+            clipped[i].clone(),
+            clipped[i + 1].clone(),
+        ];
         let verts: Vec<ScreenVert> = tri.iter().map(|v| to_screen(v, viewport)).collect();
         let area_ndc = (verts[1].ndc[0] - verts[0].ndc[0]) * (verts[2].ndc[1] - verts[0].ndc[1])
             - (verts[1].ndc[1] - verts[0].ndc[1]) * (verts[2].ndc[0] - verts[0].ndc[0]);
@@ -2700,11 +3623,22 @@ fn collect_primitive(
             Some(wgpu::Face::Back) if !is_front => continue,
             _ => {}
         }
-        let y0 = verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min).floor() as i32;
-        let y1 = verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
+        let y0 = verts
+            .iter()
+            .map(|v| v.y)
+            .fold(f32::INFINITY, f32::min)
+            .floor() as i32;
+        let y1 = verts
+            .iter()
+            .map(|v| v.y)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil() as i32;
         out.push(CollectedPrim {
             ctx: ctx.clone(),
-            kind: PrimKind::Tri([verts[0].clone(), verts[1].clone(), verts[2].clone()], is_front),
+            kind: PrimKind::Tri(
+                [verts[0].clone(), verts[1].clone(), verts[2].clone()],
+                is_front,
+            ),
             prim_index,
             draw_ordinal,
             y0,
@@ -2760,13 +3694,25 @@ fn to_screen(v: &ClipVert, viewport: (f32, f32, f32, f32, f32, f32)) -> ScreenVe
 pub(crate) fn bary_at_pixel(verts: &[ScreenVert; 3], inv_area: f32, px: i32, py: i32) -> [f32; 3] {
     let cx = px as f32 + 0.5;
     let cy = py as f32 + 0.5;
-    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
-    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) * inv_area;
+    let l0 =
+        ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
+    let l1 =
+        ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) * inv_area;
     [l0, l1, 1.0 - l0 - l1]
 }
 
-fn row_span_cover(verts: &[ScreenVert; 3], inv_area: f32, py: i32, min_x: i32, max_x: i32) -> Option<(i32, i32)> {
-    let inside = |px: i32| bary_at_pixel(verts, inv_area, px, py).iter().all(|l| *l >= 0.0);
+fn row_span_cover(
+    verts: &[ScreenVert; 3],
+    inv_area: f32,
+    py: i32,
+    min_x: i32,
+    max_x: i32,
+) -> Option<(i32, i32)> {
+    let inside = |px: i32| {
+        bary_at_pixel(verts, inv_area, px, py)
+            .iter()
+            .all(|l| *l >= 0.0)
+    };
     let b0 = bary_at_pixel(verts, inv_area, min_x, py);
     let slopes = [
         (verts[1].y - verts[2].y) * inv_area,
@@ -2806,7 +3752,11 @@ fn row_span_cover(verts: &[ScreenVert; 3], inv_area: f32, py: i32, min_x: i32, m
     if x1 <= x0 { None } else { Some((x0, x1)) }
 }
 
-fn solid_samples_targets(ctx: &DrawCtx, targets: &[Option<TargetInfo>], depth_target: Option<&TargetInfo>) -> bool {
+fn solid_samples_targets(
+    ctx: &DrawCtx,
+    targets: &[Option<TargetInfo>],
+    depth_target: Option<&TargetInfo>,
+) -> bool {
     let mut tex_ids: Vec<usize> = Vec::new();
     for t in targets.iter().flatten() {
         tex_ids.push(Arc::as_ptr(&t.tex) as usize);
@@ -2830,8 +3780,19 @@ fn solid_samples_targets(ctx: &DrawCtx, targets: &[Option<TargetInfo>], depth_ta
 }
 
 pub(crate) enum SpanFill {
-    Solid { lo: i32, hi: i32, outcome: FragOutcome },
-    Affine { lo: i32, hi: i32, xa: i32, xb: i32, a: FragOutcome, b: FragOutcome },
+    Solid {
+        lo: i32,
+        hi: i32,
+        outcome: FragOutcome,
+    },
+    Affine {
+        lo: i32,
+        hi: i32,
+        xa: i32,
+        xb: i32,
+        a: FragOutcome,
+        b: FragOutcome,
+    },
 }
 
 impl SpanFill {
@@ -2883,18 +3844,47 @@ fn probe_row_span(
                 let mut last_outcomes: [Option<FragOutcome>; 4] = [None, None, None, None];
                 let mut ok = true;
                 for &px in &probes {
-                    let cached = cache.iter().find(|((cx, cy), _)| *cx == px && *cy == py).map(|(_, o)| o.clone());
+                    let cached = cache
+                        .iter()
+                        .find(|((cx, cy), _)| *cx == px && *cy == py)
+                        .map(|(_, o)| o.clone());
                     let outcome = if let Some(o) = cached {
                         Some(o)
                     } else if last_origin == Some(px - 1) {
                         last_outcomes.get(1).cloned().flatten()
                     } else if !ctx.frag.has_deriv || ctx.frag.tile_ok {
                         let bary = bary_at_pixel(verts, inv_area, px, py);
-                        let centre = if shape.is_some() && depth_value_unused(ctx) { cheap_centre(verts, px, py) } else { interp_screen(verts, bary) };
-                        let o = if ctx.frag.probe_no_deriv {
-                            crate::shade::execute_probe_no_deriv(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape)
+                        let centre = if shape.is_some() && depth_value_unused(ctx) {
+                            cheap_centre(verts, px, py)
                         } else {
-                            execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape)
+                            interp_screen(verts, bary)
+                        };
+                        let o = if ctx.frag.probe_no_deriv {
+                            crate::shade::execute_probe_no_deriv(
+                                ctx,
+                                verts,
+                                bary,
+                                &centre,
+                                px as u32,
+                                py as u32,
+                                prim_index,
+                                front_is_front,
+                                template,
+                                shape,
+                            )
+                        } else {
+                            execute_once(
+                                ctx,
+                                verts,
+                                bary,
+                                &centre,
+                                px as u32,
+                                py as u32,
+                                prim_index,
+                                front_is_front,
+                                template,
+                                shape,
+                            )
                         };
                         if let Some(oc) = &o {
                             cache.push(((px, py), oc.clone()));
@@ -2902,11 +3892,28 @@ fn probe_row_span(
                         o
                     } else {
                         let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
-                        for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+                        for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)]
+                            .into_iter()
+                            .enumerate()
+                        {
                             let bary = bary_at_pixel(verts, inv_area, px + dx, py + dy);
-                            pixels[i] = Some(TilePixel { px: (px + dx) as u32, py: (py + dy) as u32, bary, centre: interp_screen(verts, bary) });
+                            pixels[i] = Some(TilePixel {
+                                px: (px + dx) as u32,
+                                py: (py + dy) as u32,
+                                bary,
+                                centre: interp_screen(verts, bary),
+                            });
                         }
-                        let outs = execute_tile(ctx, &setup, verts, &pixels, prim_index, front_is_front, template, shape);
+                        let outs = execute_tile(
+                            ctx,
+                            &setup,
+                            verts,
+                            &pixels,
+                            prim_index,
+                            front_is_front,
+                            template,
+                            shape,
+                        );
                         for (oi, o) in outs.iter().enumerate() {
                             if let (Some(o), Some(tp)) = (o, &pixels[oi]) {
                                 cache.push(((tp.px as i32, tp.py as i32), o.clone()));
@@ -2948,8 +3955,23 @@ fn probe_row_span(
         failed = false;
         for &px in &probes {
             let bary = bary_at_pixel(verts, inv_area, px, py);
-            let centre = if shape.is_some() && depth_value_unused(ctx) { cheap_centre(verts, px, py) } else { interp_screen(verts, bary) };
-            match execute_once(ctx, verts, bary, &centre, px as u32, py as u32, prim_index, front_is_front, template, shape) {
+            let centre = if shape.is_some() && depth_value_unused(ctx) {
+                cheap_centre(verts, px, py)
+            } else {
+                interp_screen(verts, bary)
+            };
+            match execute_once(
+                ctx,
+                verts,
+                bary,
+                &centre,
+                px as u32,
+                py as u32,
+                prim_index,
+                front_is_front,
+                template,
+                shape,
+            ) {
                 Some(o) => {
                     if o.killed {
                         any_killed = true;
@@ -2990,11 +4012,19 @@ fn probe_row_span(
             let outcome = outcomes.into_iter().nth(bi).unwrap();
             if ctx.frag.probe_no_deriv {
                 if seg_hi - seg_lo >= 12 {
-                    return Some(SpanFill::Solid { lo: seg_lo + 2, hi: seg_hi - 2, outcome });
+                    return Some(SpanFill::Solid {
+                        lo: seg_lo + 2,
+                        hi: seg_hi - 2,
+                        outcome,
+                    });
                 }
                 return None;
             }
-            return Some(SpanFill::Solid { lo: seg_lo, hi: seg_hi, outcome });
+            return Some(SpanFill::Solid {
+                lo: seg_lo,
+                hi: seg_hi,
+                outcome,
+            });
         }
     }
     if ctx.frag.probe_no_deriv {
@@ -3011,15 +4041,26 @@ fn probe_row_span(
         }
     }
     static AFFINE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *AFFINE_DISABLED.get_or_init(|| std::env::var("RECWGPU_DISABLE_AFFINE").as_deref() == Ok("1")) {
+    if *AFFINE_DISABLED
+        .get_or_init(|| std::env::var("RECWGPU_DISABLE_AFFINE").as_deref() == Ok("1"))
+    {
         return None;
     }
-    let eligible = |o: &FragOutcome| !o.killed && !o.failed && o.colors.len() == 1 && o.second.is_empty() && o.frag_depth.is_none();
+    let eligible = |o: &FragOutcome| {
+        !o.killed
+            && !o.failed
+            && o.colors.len() == 1
+            && o.second.is_empty()
+            && o.frag_depth.is_none()
+    };
     let mut best_affine: Option<(usize, usize)> = None;
     let mut run_start = 0usize;
     for i in 1..=probes.len() {
         if i == probes.len() || !eligible(&outcomes[i]) || !eligible(&outcomes[run_start]) {
-            if eligible(&outcomes[run_start]) && i - run_start >= 3 && probes[i - 1] - probes[run_start] >= 15 {
+            if eligible(&outcomes[run_start])
+                && i - run_start >= 3
+                && probes[i - 1] - probes[run_start] >= 15
+            {
                 let better = match best_affine {
                     None => true,
                     Some((ba, bj)) => probes[i - 1] - probes[run_start] > probes[bj] - probes[ba],
@@ -3049,7 +4090,14 @@ fn probe_row_span(
     }
     let a = outcomes[ai].clone();
     let b = outcomes[aj].clone();
-    Some(SpanFill::Affine { lo: xa, hi: xb + 1, xa, xb, a, b })
+    Some(SpanFill::Affine {
+        lo: xa,
+        hi: xb + 1,
+        xa,
+        xb,
+        a,
+        b,
+    })
 }
 
 fn rasterize_triangle_band(
@@ -3081,17 +4129,47 @@ fn rasterize_triangle_band(
         .next()
         .map(|t| t.tex.level_dims(t.mip))
         .map(|(w, h, _)| (w, h))
-        .or_else(|| depth_target.map(|t| { let (w, h, _) = t.tex.level_dims(t.mip); (w, h) }))
+        .or_else(|| {
+            depth_target.map(|t| {
+                let (w, h, _) = t.tex.level_dims(t.mip);
+                (w, h)
+            })
+        })
         .unwrap_or((0, 0));
-    let mut min_y = (verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min).floor() as i32).max(ctx.scissor.1 as i32).max(0);
-    let mut max_y = (verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(ctx.scissor.1 as i32 + ctx.scissor.3 as i32).min(th as i32);
+    let mut min_y = (verts
+        .iter()
+        .map(|v| v.y)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as i32)
+        .max(ctx.scissor.1 as i32)
+        .max(0);
+    let mut max_y = (verts
+        .iter()
+        .map(|v| v.y)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as i32)
+        .min(ctx.scissor.1 as i32 + ctx.scissor.3 as i32)
+        .min(th as i32);
     if let Some((by0, by1)) = band {
         min_y = min_y.max(by0);
         max_y = max_y.min(by1);
     }
-    let min_x = (verts.iter().map(|v| v.x).fold(f32::INFINITY, f32::min).floor() as i32).max(ctx.scissor.0 as i32).max(0);
-    let max_x = (verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max).ceil() as i32).min(ctx.scissor.0 as i32 + ctx.scissor.2 as i32).min(tw as i32);
-    let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
+    let min_x = (verts
+        .iter()
+        .map(|v| v.x)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as i32)
+        .max(ctx.scissor.0 as i32)
+        .max(0);
+    let max_x = (verts
+        .iter()
+        .map(|v| v.x)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as i32)
+        .min(ctx.scissor.0 as i32 + ctx.scissor.2 as i32)
+        .min(tw as i32);
+    let area = (verts[1].x - verts[0].x) * (verts[2].y - verts[0].y)
+        - (verts[1].y - verts[0].y) * (verts[2].x - verts[0].x);
     if area == 0.0 || min_x >= max_x || min_y >= max_y {
         return;
     }
@@ -3100,7 +4178,8 @@ fn rasterize_triangle_band(
     let packet_template = if shape.is_some() {
         None
     } else {
-        frag_setup(ctx).and_then(|setup| build_packet_template(ctx, &setup, verts, prim_index, front_is_front))
+        frag_setup(ctx)
+            .and_then(|setup| build_packet_template(ctx, &setup, verts, prim_index, front_is_front))
     };
     let cheap = shape.is_some() && depth_value_unused(ctx);
     let row_kernel = shape.is_some() && kernel_row_ok(ctx, targets, depth_target);
@@ -3108,7 +4187,11 @@ fn rasterize_triangle_band(
         (Some(dt), Some(ds)) => depth_bias_const(&verts, ds, dt.tex.format),
         _ => 0.0,
     };
-    if ctx.frag.solid && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
+    if ctx.frag.solid
+        && area.abs() >= 1e-12
+        && solid_span_depth_ok(ctx, depth_target)
+        && !solid_samples_targets(ctx, targets, depth_target)
+    {
         let mut spans: Vec<(i32, i32, i32)> = Vec::new();
         for py in min_y..max_y {
             if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
@@ -3121,18 +4204,45 @@ fn rasterize_triangle_band(
         let (py0, x00, _) = spans[0];
         let bary0 = bary_at_pixel(&verts, inv_area, x00, py0);
         let centre0 = interp_screen(verts, bary0);
-        let Some(outcome) = execute_once(ctx, &verts, bary0, &centre0, x00 as u32, py0 as u32, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()) else {
+        let Some(outcome) = execute_once(
+            ctx,
+            &verts,
+            bary0,
+            &centre0,
+            x00 as u32,
+            py0 as u32,
+            prim_index,
+            front_is_front,
+            packet_template.as_ref(),
+            shape.as_ref(),
+        ) else {
             return;
         };
         if outcome.killed || outcome.failed {
             return;
         }
         for (py, x0, x1) in spans {
-            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
+            shade_solid_span(
+                ctx,
+                &verts,
+                &outcome,
+                x0 as u32,
+                x1 as u32,
+                py as u32,
+                targets,
+                depth_target,
+                occlusion_counter,
+                front_is_front,
+            );
         }
         return;
     }
-    if ctx.frag.probe_span && !ctx.frag.tile_ok && area.abs() >= 1e-12 && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target) {
+    if ctx.frag.probe_span
+        && !ctx.frag.tile_ok
+        && area.abs() >= 1e-12
+        && solid_span_depth_ok(ctx, depth_target)
+        && !solid_samples_targets(ctx, targets, depth_target)
+    {
         if ctx.frag.interval_ok {
             let mut first: Option<(i32, i32)> = None;
             for py in min_y..max_y {
@@ -3142,10 +4252,36 @@ fn rasterize_triangle_band(
                 }
             }
             if let Some((fpy, fx0)) = first {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed) {
+                if let Some(outcome) = try_interval_fill(
+                    ctx,
+                    &verts,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    fx0,
+                    fpy,
+                    prim_index,
+                    front_is_front,
+                    packet_template.as_ref(),
+                    shape.as_ref(),
+                )
+                .filter(|o| !o.killed)
+                {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
-                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
+                            shade_solid_span(
+                                ctx,
+                                &verts,
+                                &outcome,
+                                x0 as u32,
+                                x1 as u32,
+                                py as u32,
+                                targets,
+                                depth_target,
+                                occlusion_counter,
+                                front_is_front,
+                            );
                         }
                     }
                     return;
@@ -3157,12 +4293,40 @@ fn rasterize_triangle_band(
             if (py - min_y) % 2 == 0 {
                 probe_cache.clear();
             }
-            let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
-            let analytic_fill = shape.as_ref().and_then(|sp| analytic_rect_span(sp, &verts, inv_area, py, x0, x1));
+            let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else {
+                continue;
+            };
+            let analytic_fill = shape
+                .as_ref()
+                .and_then(|sp| analytic_rect_span(sp, &verts, inv_area, py, x0, x1));
             if analytic_fill.is_none() && ctx.frag.interval_ok && x1 - x0 >= 48 {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()) {
+                if let Some(outcome) = try_interval_fill(
+                    ctx,
+                    &verts,
+                    x0,
+                    x1,
+                    py,
+                    py + 1,
+                    x0,
+                    py,
+                    prim_index,
+                    front_is_front,
+                    packet_template.as_ref(),
+                    shape.as_ref(),
+                ) {
                     if !outcome.killed {
-                        shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
+                        shade_solid_span(
+                            ctx,
+                            &verts,
+                            &outcome,
+                            x0 as u32,
+                            x1 as u32,
+                            py as u32,
+                            targets,
+                            depth_target,
+                            occlusion_counter,
+                            front_is_front,
+                        );
                     }
                     continue;
                 }
@@ -3170,35 +4334,125 @@ fn rasterize_triangle_band(
             let legacy_row = |rx0: i32, rx1: i32, rpy: i32, rverts: &[ScreenVert; 3]| {
                 if row_kernel {
                     if let Some(sp) = shape.as_ref() {
-                        shade_kernel_row(ctx, rverts, sp, inv_area, rpy as u32, rx0 as u32, rx1 as u32, targets, depth_target, occlusion_counter, front_is_front);
+                        shade_kernel_row(
+                            ctx,
+                            rverts,
+                            sp,
+                            inv_area,
+                            rpy as u32,
+                            rx0 as u32,
+                            rx1 as u32,
+                            targets,
+                            depth_target,
+                            occlusion_counter,
+                            front_is_front,
+                        );
                     }
                     return;
                 }
                 for px in rx0..rx1 {
                     let bary = bary_at_pixel(rverts, inv_area, px, rpy);
-                    let centre = if cheap { cheap_centre(rverts, px, rpy) } else { interp_screen(rverts, bary) };
-                    shade_and_write(state, ctx, rverts, bary, &centre, px as u32, rpy as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias, shape.as_ref());
+                    let centre = if cheap {
+                        cheap_centre(rverts, px, rpy)
+                    } else {
+                        interp_screen(rverts, bary)
+                    };
+                    shade_and_write(
+                        state,
+                        ctx,
+                        rverts,
+                        bary,
+                        &centre,
+                        px as u32,
+                        rpy as u32,
+                        prim_index,
+                        targets,
+                        depth_target,
+                        occlusion_counter,
+                        front_is_front,
+                        packet_template.as_ref(),
+                        depth_bias,
+                        shape.as_ref(),
+                    );
                 }
             };
             if let Some((alo, ahi, aoutcome)) = analytic_fill {
                 legacy_row(x0, alo, py, &verts);
                 if !aoutcome.killed {
-                    shade_solid_span(ctx, &verts, &aoutcome, alo as u32, ahi as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
+                    shade_solid_span(
+                        ctx,
+                        &verts,
+                        &aoutcome,
+                        alo as u32,
+                        ahi as u32,
+                        py as u32,
+                        targets,
+                        depth_target,
+                        occlusion_counter,
+                        front_is_front,
+                    );
                 }
                 legacy_row(ahi, x1, py, &verts);
                 continue;
             }
-            match probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref(), shape.as_ref()) {
-                Some(SpanFill::Solid { lo: fill_lo, hi: fill_hi, outcome }) => {
+            match probe_row_span(
+                ctx,
+                &verts,
+                inv_area,
+                py,
+                x0,
+                x1,
+                prim_index,
+                front_is_front,
+                &mut probe_cache,
+                packet_template.as_ref(),
+                shape.as_ref(),
+            ) {
+                Some(SpanFill::Solid {
+                    lo: fill_lo,
+                    hi: fill_hi,
+                    outcome,
+                }) => {
                     legacy_row(x0, fill_lo, py, &verts);
                     if !outcome.killed {
-                        shade_solid_span(ctx, &verts, &outcome, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
+                        shade_solid_span(
+                            ctx,
+                            &verts,
+                            &outcome,
+                            fill_lo as u32,
+                            fill_hi as u32,
+                            py as u32,
+                            targets,
+                            depth_target,
+                            occlusion_counter,
+                            front_is_front,
+                        );
                     }
                     legacy_row(fill_hi, x1, py, &verts);
                 }
-                Some(SpanFill::Affine { lo: fill_lo, hi: fill_hi, xa, xb, a, b }) => {
+                Some(SpanFill::Affine {
+                    lo: fill_lo,
+                    hi: fill_hi,
+                    xa,
+                    xb,
+                    a,
+                    b,
+                }) => {
                     legacy_row(x0, fill_lo, py, &verts);
-                    shade_affine_span(ctx, &verts, &a, &b, xa, xb, fill_lo as u32, fill_hi as u32, py as u32, targets, depth_target, occlusion_counter);
+                    shade_affine_span(
+                        ctx,
+                        &verts,
+                        &a,
+                        &b,
+                        xa,
+                        xb,
+                        fill_lo as u32,
+                        fill_hi as u32,
+                        py as u32,
+                        targets,
+                        depth_target,
+                        occlusion_counter,
+                    );
                     legacy_row(fill_hi, x1, py, &verts);
                 }
                 None => legacy_row(x0, x1, py, &verts),
@@ -3207,8 +4461,12 @@ fn rasterize_triangle_band(
         return;
     }
     if ctx.frag.tile_ok && area.abs() >= 1e-12 {
-        let probe_ok = ctx.frag.probe_span && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target);
-        let interval_gate = ctx.frag.interval_ok && solid_span_depth_ok(ctx, depth_target) && !solid_samples_targets(ctx, targets, depth_target);
+        let probe_ok = ctx.frag.probe_span
+            && solid_span_depth_ok(ctx, depth_target)
+            && !solid_samples_targets(ctx, targets, depth_target);
+        let interval_gate = ctx.frag.interval_ok
+            && solid_span_depth_ok(ctx, depth_target)
+            && !solid_samples_targets(ctx, targets, depth_target);
         if interval_gate {
             let mut first: Option<(i32, i32)> = None;
             for py in min_y..max_y {
@@ -3218,10 +4476,36 @@ fn rasterize_triangle_band(
                 }
             }
             if let Some((fpy, fx0)) = first {
-                if let Some(outcome) = try_interval_fill(ctx, &verts, min_x, max_x, min_y, max_y, fx0, fpy, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed) {
+                if let Some(outcome) = try_interval_fill(
+                    ctx,
+                    &verts,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    fx0,
+                    fpy,
+                    prim_index,
+                    front_is_front,
+                    packet_template.as_ref(),
+                    shape.as_ref(),
+                )
+                .filter(|o| !o.killed)
+                {
                     for py in min_y..max_y {
                         if let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) {
-                            shade_solid_span(ctx, &verts, &outcome, x0 as u32, x1 as u32, py as u32, targets, depth_target, occlusion_counter, front_is_front);
+                            shade_solid_span(
+                                ctx,
+                                &verts,
+                                &outcome,
+                                x0 as u32,
+                                x1 as u32,
+                                py as u32,
+                                targets,
+                                depth_target,
+                                occlusion_counter,
+                                front_is_front,
+                            );
                         }
                     }
                     return;
@@ -3238,19 +4522,54 @@ fn rasterize_triangle_band(
                     if py >= max_y {
                         continue;
                     }
-                    let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else { continue };
-                    let analytic_fill = shape.as_ref().and_then(|sp| analytic_rect_span(sp, &verts, inv_area, py, x0, x1)).map(|(lo, hi, outcome)| SpanFill::Solid { lo, hi, outcome });
+                    let Some((x0, x1)) = row_span_cover(&verts, inv_area, py, min_x, max_x) else {
+                        continue;
+                    };
+                    let analytic_fill = shape
+                        .as_ref()
+                        .and_then(|sp| analytic_rect_span(sp, &verts, inv_area, py, x0, x1))
+                        .map(|(lo, hi, outcome)| SpanFill::Solid { lo, hi, outcome });
                     if let Some(fill) = analytic_fill {
                         fills[ri] = Some(fill);
                     } else {
                         let interval_fill = if ctx.frag.interval_ok && x1 - x0 >= 48 {
-                            try_interval_fill(ctx, &verts, x0, x1, py, py + 1, x0, py, prim_index, front_is_front, packet_template.as_ref(), shape.as_ref()).filter(|o| !o.killed)
+                            try_interval_fill(
+                                ctx,
+                                &verts,
+                                x0,
+                                x1,
+                                py,
+                                py + 1,
+                                x0,
+                                py,
+                                prim_index,
+                                front_is_front,
+                                packet_template.as_ref(),
+                                shape.as_ref(),
+                            )
+                            .filter(|o| !o.killed)
                         } else {
                             None
                         };
                         if let Some(outcome) = interval_fill {
-                            fills[ri] = Some(SpanFill::Solid { lo: x0, hi: x1, outcome });
-                        } else if let Some(fill) = probe_row_span(ctx, &verts, inv_area, py, x0, x1, prim_index, front_is_front, &mut probe_cache, packet_template.as_ref(), shape.as_ref()) {
+                            fills[ri] = Some(SpanFill::Solid {
+                                lo: x0,
+                                hi: x1,
+                                outcome,
+                            });
+                        } else if let Some(fill) = probe_row_span(
+                            ctx,
+                            &verts,
+                            inv_area,
+                            py,
+                            x0,
+                            x1,
+                            prim_index,
+                            front_is_front,
+                            &mut probe_cache,
+                            packet_template.as_ref(),
+                            shape.as_ref(),
+                        ) {
                             fills[ri] = Some(fill);
                         }
                     }
@@ -3290,51 +4609,126 @@ fn rasterize_triangle_band(
                             }
                             px += 1;
                         }
-                        shade_kernel_row(ctx, &verts, sp, inv_area, py as u32, rs as u32, px as u32, targets, depth_target, occlusion_counter, front_is_front);
+                        shade_kernel_row(
+                            ctx,
+                            &verts,
+                            sp,
+                            inv_area,
+                            py as u32,
+                            rs as u32,
+                            px as u32,
+                            targets,
+                            depth_target,
+                            occlusion_counter,
+                            front_is_front,
+                        );
                     }
                 }
             } else {
-            let mut tx = min_x;
-            while tx < max_x {
-                let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
-                for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
-                    let px = tx + dx;
-                    let py = ty + dy;
-                    if px >= max_x || py >= max_y {
-                        continue;
-                    }
-                    if let Some(fill) = &fills[dy as usize] {
-                        let (flo, fhi) = fill.range();
-                        if px >= flo && px < fhi {
+                let mut tx = min_x;
+                while tx < max_x {
+                    let mut pixels: [Option<TilePixel>; 4] = [None, None, None, None];
+                    for (i, (dx, dy)) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let px = tx + dx;
+                        let py = ty + dy;
+                        if px >= max_x || py >= max_y {
                             continue;
                         }
+                        if let Some(fill) = &fills[dy as usize] {
+                            let (flo, fhi) = fill.range();
+                            if px >= flo && px < fhi {
+                                continue;
+                            }
+                        }
+                        let cx = px as f32 + 0.5;
+                        let cy = py as f32 + 0.5;
+                        let l0 = ((verts[1].x - cx) * (verts[2].y - cy)
+                            - (verts[1].y - cy) * (verts[2].x - cx))
+                            * inv_area;
+                        let l1 = ((verts[2].x - cx) * (verts[0].y - cy)
+                            - (verts[2].y - cy) * (verts[0].x - cx))
+                            * inv_area;
+                        let l2 = 1.0 - l0 - l1;
+                        if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
+                            continue;
+                        }
+                        let bary = [l0, l1, l2];
+                        let centre = if cheap {
+                            cheap_centre(&verts, px, py)
+                        } else {
+                            interp_screen(verts, bary)
+                        };
+                        pixels[i] = Some(TilePixel {
+                            px: px as u32,
+                            py: py as u32,
+                            bary,
+                            centre,
+                        });
                     }
-                    let cx = px as f32 + 0.5;
-                    let cy = py as f32 + 0.5;
-                    let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
-                    let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) * inv_area;
-                    let l2 = 1.0 - l0 - l1;
-                    if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
-                        continue;
-                    }
-                    let bary = [l0, l1, l2];
-                    let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(verts, bary) };
-                    pixels[i] = Some(TilePixel { px: px as u32, py: py as u32, bary, centre });
+                    shade_quad_tile(
+                        ctx,
+                        &verts,
+                        pixels,
+                        prim_index,
+                        front_is_front,
+                        targets,
+                        depth_target,
+                        occlusion_counter,
+                        packet_template.as_ref(),
+                        depth_bias,
+                        shape.as_ref(),
+                    );
+                    tx += 2;
                 }
-                shade_quad_tile(ctx, &verts, pixels, prim_index, front_is_front, targets, depth_target, occlusion_counter, packet_template.as_ref(), depth_bias, shape.as_ref());
-                tx += 2;
-            }
             }
             for (ri, fill) in fills.into_iter().enumerate() {
                 match fill {
-                    Some(SpanFill::Solid { lo: flo, hi: fhi, outcome }) => {
+                    Some(SpanFill::Solid {
+                        lo: flo,
+                        hi: fhi,
+                        outcome,
+                    }) => {
                         if outcome.killed {
                             continue;
                         }
-                        shade_solid_span(ctx, &verts, &outcome, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter, front_is_front);
+                        shade_solid_span(
+                            ctx,
+                            &verts,
+                            &outcome,
+                            flo as u32,
+                            fhi as u32,
+                            (ty + ri as i32) as u32,
+                            targets,
+                            depth_target,
+                            occlusion_counter,
+                            front_is_front,
+                        );
                     }
-                    Some(SpanFill::Affine { lo: flo, hi: fhi, xa, xb, a, b }) => {
-                        shade_affine_span(ctx, &verts, &a, &b, xa, xb, flo as u32, fhi as u32, (ty + ri as i32) as u32, targets, depth_target, occlusion_counter);
+                    Some(SpanFill::Affine {
+                        lo: flo,
+                        hi: fhi,
+                        xa,
+                        xb,
+                        a,
+                        b,
+                    }) => {
+                        shade_affine_span(
+                            ctx,
+                            &verts,
+                            &a,
+                            &b,
+                            xa,
+                            xb,
+                            flo as u32,
+                            fhi as u32,
+                            (ty + ri as i32) as u32,
+                            targets,
+                            depth_target,
+                            occlusion_counter,
+                        );
                     }
                     None => {}
                 }
@@ -3361,7 +4755,19 @@ fn rasterize_triangle_band(
                     }
                     px += 1;
                 }
-                shade_kernel_row(ctx, &verts, sp, inv_area, py as u32, rs as u32, px as u32, targets, depth_target, occlusion_counter, front_is_front);
+                shade_kernel_row(
+                    ctx,
+                    &verts,
+                    sp,
+                    inv_area,
+                    py as u32,
+                    rs as u32,
+                    px as u32,
+                    targets,
+                    depth_target,
+                    occlusion_counter,
+                    front_is_front,
+                );
             }
         }
         return;
@@ -3370,18 +4776,38 @@ fn rasterize_triangle_band(
         for px in min_x..max_x {
             let cx = px as f32 + 0.5;
             let cy = py as f32 + 0.5;
-            let l0 = ((verts[1].x - cx) * (verts[2].y - cy) - (verts[1].y - cy) * (verts[2].x - cx)) * inv_area;
-            let l1 = ((verts[2].x - cx) * (verts[0].y - cy) - (verts[2].y - cy) * (verts[0].x - cx)) * inv_area;
+            let l0 = ((verts[1].x - cx) * (verts[2].y - cy)
+                - (verts[1].y - cy) * (verts[2].x - cx))
+                * inv_area;
+            let l1 = ((verts[2].x - cx) * (verts[0].y - cy)
+                - (verts[2].y - cy) * (verts[0].x - cx))
+                * inv_area;
             let l2 = 1.0 - l0 - l1;
             if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
                 continue;
             }
             let bary = [l0, l1, l2];
-            let centre = if cheap { cheap_centre(&verts, px, py) } else { interp_screen(verts, bary) };
+            let centre = if cheap {
+                cheap_centre(&verts, px, py)
+            } else {
+                interp_screen(verts, bary)
+            };
             shade_and_write(
-                state, ctx,
-                &verts, bary, &centre,
-                px as u32, py as u32, prim_index, targets, depth_target, occlusion_counter, front_is_front, packet_template.as_ref(), depth_bias, shape.as_ref(),
+                state,
+                ctx,
+                &verts,
+                bary,
+                &centre,
+                px as u32,
+                py as u32,
+                prim_index,
+                targets,
+                depth_target,
+                occlusion_counter,
+                front_is_front,
+                packet_template.as_ref(),
+                depth_bias,
+                shape.as_ref(),
             );
         }
     }
@@ -3390,7 +4816,10 @@ fn rasterize_triangle_band(
 fn depth_value_unused(ctx: &DrawCtx) -> bool {
     match ctx.pipeline.depth_stencil.as_ref() {
         None => true,
-        Some(ds) => matches!(ds.depth_compare, None | Some(wgpu::CompareFunction::Always)) && !ds.depth_write_enabled.unwrap_or(false),
+        Some(ds) => {
+            matches!(ds.depth_compare, None | Some(wgpu::CompareFunction::Always))
+                && !ds.depth_write_enabled.unwrap_or(false)
+        }
     }
 }
 
@@ -3401,7 +4830,10 @@ fn cheap_centre(verts: &[ScreenVert; 3], px: i32, py: i32) -> ScreenVert {
         depth01: verts[0].depth01,
         inv_w: verts[0].inv_w,
         ndc: [0.0, 0.0],
-        clip: ClipVert { pos: verts[0].clip.pos, varyings: empty_varyings() },
+        clip: ClipVert {
+            pos: verts[0].clip.pos,
+            varyings: empty_varyings(),
+        },
     }
 }
 
@@ -3409,7 +4841,9 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
     let den = bary[0] * verts[0].inv_w + bary[1] * verts[1].inv_w + bary[2] * verts[2].inv_w;
     let inv_w = den;
     let mix = |a: &dyn Fn(&ScreenVert) -> f32| -> f32 {
-        (bary[0] * a(&verts[0]) * verts[0].inv_w + bary[1] * a(&verts[1]) * verts[1].inv_w + bary[2] * a(&verts[2]) * verts[2].inv_w)
+        (bary[0] * a(&verts[0]) * verts[0].inv_w
+            + bary[1] * a(&verts[1]) * verts[1].inv_w
+            + bary[2] * a(&verts[2]) * verts[2].inv_w)
             / if den != 0.0 { den } else { 1.0 }
     };
     let mix_lin = |a: &dyn Fn(&ScreenVert) -> f32| -> f32 {
@@ -3421,8 +4855,16 @@ fn interp_screen(verts: &[ScreenVert], bary: [f32; 3]) -> ScreenVert {
         depth01: mix(&|v| v.depth01),
         inv_w,
         ndc: [mix_lin(&|v| v.ndc[0]), mix_lin(&|v| v.ndc[1])],
-        clip: ClipVert { pos: verts[0].clip.pos, varyings: empty_varyings() },
+        clip: ClipVert {
+            pos: verts[0].clip.pos,
+            varyings: empty_varyings(),
+        },
     }
 }
 
-pub(crate) use crate::shade::{analytic_rect_span, build_packet_template, build_shape_params, depth_bias_const, execute_once, execute_tile, frag_setup, kernel_row_ok, outcomes_equal, present_surface, shade_and_write, shade_affine_span, shade_kernel_row, shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill, FragOutcome, PacketTemplate, ShapeParams, TilePixel};
+pub(crate) use crate::shade::{
+    FragOutcome, PacketTemplate, ShapeParams, TilePixel, analytic_rect_span, build_packet_template,
+    build_shape_params, depth_bias_const, execute_once, execute_tile, frag_setup, kernel_row_ok,
+    outcomes_equal, present_surface, shade_affine_span, shade_and_write, shade_kernel_row,
+    shade_quad_tile, shade_solid_span, solid_span_depth_ok, try_interval_fill,
+};

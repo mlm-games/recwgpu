@@ -49,12 +49,22 @@ fn rect_scene() -> Scene {
         clear_color: Color::from_rgba(10, 20, 30, 255),
         nodes: vec![
             SceneNode::Rect {
-                rect: Rect { x: 4.0, y: 4.0, w: 56.0, h: 40.0 },
+                rect: Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    w: 56.0,
+                    h: 40.0,
+                },
                 brush: Brush::Solid(Color::from_rgba(255, 0, 0, 255)),
                 radius: [Px(6.0); 4],
             },
             SceneNode::Rect {
-                rect: Rect { x: 20.0, y: 12.0, w: 24.0, h: 24.0 },
+                rect: Rect {
+                    x: 20.0,
+                    y: 12.0,
+                    w: 24.0,
+                    h: 24.0,
+                },
                 brush: Brush::Solid(Color::from_rgba(0, 0, 255, 128)),
                 radius: [Px(0.0); 4],
             },
@@ -87,7 +97,12 @@ fn repose_text_through_recwgpu() {
     let scene = Scene {
         clear_color: Color::from_rgba(255, 255, 255, 255),
         nodes: vec![SceneNode::Text {
-            rect: Rect { x: 8.0, y: 8.0, w: 300.0, h: 40.0 },
+            rect: Rect {
+                x: 8.0,
+                y: 8.0,
+                w: 300.0,
+                h: 40.0,
+            },
             text: "Recwgpu renders Repose text 123".into(),
             color: Color::from_rgba(0, 0, 0, 255),
             size: Px(20.0),
@@ -127,14 +142,22 @@ fn repose_text_through_recwgpu() {
                 for x in 0..320usize {
                     let i = (y * 320 + x) * 4;
                     if px[i] < 128 {
-                        minx = minx.min(x); miny = miny.min(y);
-                        maxx = maxx.max(x); maxy = maxy.max(y);
-                        sx += x as u64; sy += y as u64; n += 1;
+                        minx = minx.min(x);
+                        miny = miny.min(y);
+                        maxx = maxx.max(x);
+                        maxy = maxy.max(y);
+                        sx += x as u64;
+                        sy += y as u64;
+                        n += 1;
                     }
                 }
             }
             let count = n as usize;
-            let centroid = if n > 0 { (sx as f64 / n as f64, sy as f64 / n as f64) } else { (0.0, 0.0) };
+            let centroid = if n > 0 {
+                (sx as f64 / n as f64, sy as f64 / n as f64)
+            } else {
+                (0.0, 0.0)
+            };
             (count, (minx, miny, maxx, maxy), centroid)
         };
         eprintln!("recwgpu ink: {:?}", ink_stats(&pixels));
@@ -144,7 +167,11 @@ fn repose_text_through_recwgpu() {
             for x in 0..320usize {
                 let i = (y * 320 + x) * 4;
                 if (0..4).any(|c| (pixels[i + c] as i32 - real_px[i + c] as i32).abs() > 16) {
-                    eprintln!("first diff at ({x},{y}): rec={:?} real={:?}", &pixels[i..i+4], &real_px[i..i+4]);
+                    eprintln!(
+                        "first diff at ({x},{y}): rec={:?} real={:?}",
+                        &pixels[i..i + 4],
+                        &real_px[i..i + 4]
+                    );
                     break 'outer;
                 }
             }
@@ -165,7 +192,10 @@ fn repose_text_through_recwgpu() {
         let total = pixels.len() as f64;
         let frac = big_diff as f64 / total;
         eprintln!("recwgpu vs wgpu text: max_diff={max_diff} frac>16={frac:.5}");
-        assert!(frac < 0.02, "too many differing channels: frac={frac} max={max_diff}");
+        assert!(
+            frac < 0.02,
+            "too many differing channels: frac={frac} max={max_diff}"
+        );
     } else {
         eprintln!("SKIP real-wgpu comparison: no adapter");
     }

@@ -112,7 +112,11 @@ fn triangle_gradient() {
         ),
     });
     let info = pollster::block_on(shader.get_compilation_info());
-    assert!(info.messages.is_empty(), "shader errors: {:?}", info.messages);
+    assert!(
+        info.messages.is_empty(),
+        "shader errors: {:?}",
+        info.messages
+    );
     let empty_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[],
@@ -129,8 +133,16 @@ fn triangle_gradient() {
                 array_stride: 20,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
-                    wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 },
-                    wgpu::VertexAttribute { shader_location: 1, offset: 8, format: wgpu::VertexFormat::Float32x3 },
+                    wgpu::VertexAttribute {
+                        shader_location: 0,
+                        offset: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        shader_location: 1,
+                        offset: 8,
+                        format: wgpu::VertexFormat::Float32x3,
+                    },
                 ],
             })],
         },
@@ -149,14 +161,16 @@ fn triangle_gradient() {
             ..Default::default()
         },
         depth_stencil: None,
-        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });
     let verts: [f32; 15] = [
-        -0.8, -0.8, 1.0, 0.0, 0.0,
-        0.8, -0.8, 0.0, 1.0, 0.0,
-        0.0, 0.8, 0.0, 0.0, 1.0,
+        -0.8, -0.8, 1.0, 0.0, 0.0, 0.8, -0.8, 0.0, 1.0, 0.0, 0.0, 0.8, 0.0, 0.0, 1.0,
     ];
     let vbuffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("verts"),
@@ -166,7 +180,8 @@ fn triangle_gradient() {
     });
     queue.write_buffer(&vbuffer, 0, bytemuck::cast_slice(&verts));
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pass"),
@@ -175,7 +190,12 @@ fn triangle_gradient() {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 1.0,
+                        g: 0.0,
+                        b: 1.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -198,7 +218,10 @@ fn triangle_gradient() {
     let c = px(32, 24);
     assert_ne!(c, [255, 0, 255, 255], "centre must be inside triangle");
     let sum: u32 = c[0] as u32 + c[1] as u32 + c[2] as u32;
-    assert!((240..=268).contains(&sum), "barycentric sum ~1 expected, got {c:?} sum={sum}");
+    assert!(
+        (240..=268).contains(&sum),
+        "barycentric sum ~1 expected, got {c:?} sum={sum}"
+    );
     assert_eq!(c[3], 255);
 }
 
@@ -209,7 +232,9 @@ fn compute_square() {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("data"),
         size: (n * 4) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_READ,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let init: Vec<f32> = (0..n).map(|i| i as f32).collect();
@@ -265,9 +290,13 @@ fn compute_square() {
             }),
         }],
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, Some(&bind_group), &[]);
         pass.dispatch_workgroups(1, 1, 1);
@@ -278,7 +307,10 @@ fn compute_square() {
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = sender.send(r);
     });
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     receiver.recv().unwrap().unwrap();
     let data = slice.get_mapped_range().expect("mapped range");
     let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
@@ -315,11 +347,13 @@ fn sdf_fwidth_aa() {
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("sdf-pipe"),
-        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        })),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            }),
+        ),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
@@ -327,7 +361,11 @@ fn sdf_fwidth_aa() {
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 8,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+                attributes: &[wgpu::VertexAttribute {
+                    shader_location: 0,
+                    offset: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                }],
             })],
         },
         fragment: Some(wgpu::FragmentState {
@@ -340,13 +378,22 @@ fn sdf_fwidth_aa() {
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
         depth_stencil: None,
-        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });
-    let verts: [f32; 12] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+    let verts: [f32; 12] = [
+        -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+    ];
     let vbuffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("quad"),
         size: 48,
@@ -355,7 +402,8 @@ fn sdf_fwidth_aa() {
     });
     queue.write_buffer(&vbuffer, 0, bytemuck::cast_slice(&verts));
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -364,7 +412,12 @@ fn sdf_fwidth_aa() {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -386,7 +439,10 @@ fn sdf_fwidth_aa() {
     assert_eq!(px(32, 24), [255, 0, 0, 255], "centre must be fully red");
     assert_eq!(px(2, 2), [0, 0, 0, 255], "corner must be clear black");
     let edge = px(40, 24)[0];
-    assert!((10..=120).contains(&edge), "edge pixel must be AA-blended red, got {edge}");
+    assert!(
+        (10..=120).contains(&edge),
+        "edge pixel must be AA-blended red, got {edge}"
+    );
 }
 
 #[test]
@@ -396,7 +452,11 @@ fn textured_quad() {
     let target = make_target(&device, w, h);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("tex"),
-        size: wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -406,7 +466,9 @@ fn textured_quad() {
         view_formats: &[],
     });
     // red, green / blue, white (row0: red green, row1: blue white)
-    let texels: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    let texels: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &tex,
@@ -415,8 +477,16 @@ fn textured_quad() {
             aspect: wgpu::TextureAspect::All,
         },
         &texels,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(2) },
-        wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(2),
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
     );
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: None,
@@ -485,7 +555,11 @@ fn textured_quad() {
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 8,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[wgpu::VertexAttribute { shader_location: 0, offset: 0, format: wgpu::VertexFormat::Float32x2 }],
+                attributes: &[wgpu::VertexAttribute {
+                    shader_location: 0,
+                    offset: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                }],
             })],
         },
         fragment: Some(wgpu::FragmentState {
@@ -498,9 +572,16 @@ fn textured_quad() {
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
         depth_stencil: None,
-        multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });
@@ -509,11 +590,19 @@ fn textured_quad() {
         label: None,
         layout: &bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tex_view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&tex_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
         ],
     });
-    let verts: [f32; 12] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+    let verts: [f32; 12] = [
+        -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+    ];
     let vbuffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("quad"),
         size: 48,
@@ -522,7 +611,8 @@ fn textured_quad() {
     });
     queue.write_buffer(&vbuffer, 0, bytemuck::cast_slice(&verts));
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -530,7 +620,10 @@ fn textured_quad() {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -561,5 +654,8 @@ fn adapter_info_is_cpu() {
     let info = adapter.get_info();
     assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
     assert!(info.name.contains("recwgpu"), "{}", info.name);
-    assert_eq!(adapter.features() & wgpu::Features::MULTI_DRAW_INDIRECT_COUNT, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    assert_eq!(
+        adapter.features() & wgpu::Features::MULTI_DRAW_INDIRECT_COUNT,
+        wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+    );
 }

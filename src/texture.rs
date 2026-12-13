@@ -1,9 +1,9 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use naga::ir::{Expression, ImageQuery, SampleLevel, SwizzleComponent};
-use naga::Handle;
 use naga::Arena;
+use naga::Handle;
+use naga::ir::{Expression, ImageQuery, SampleLevel, SwizzleComponent};
 
 use crate::interp::{Runner, Val, atomic_apply};
 use crate::types::*;
@@ -31,7 +31,11 @@ fn srgb_decode_table() -> &'static [f32; 4097] {
         let mut t = Box::new([0.0f32; 4097]);
         for (i, slot) in t.iter_mut().enumerate() {
             let y = i as f32 / 4096.0;
-            *slot = if y <= 0.04045 { y / 12.92 } else { ((y + 0.055) / 1.055).powf(2.4) };
+            *slot = if y <= 0.04045 {
+                y / 12.92
+            } else {
+                ((y + 0.055) / 1.055).powf(2.4)
+            };
         }
         t
     })
@@ -43,7 +47,11 @@ fn srgb_encode_table() -> &'static [f32; 4097] {
         let mut t = Box::new([0.0f32; 4097]);
         for (i, slot) in t.iter_mut().enumerate() {
             let x = i as f32 / 4096.0;
-            *slot = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+            *slot = if x <= 0.0031308 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
         }
         t
     })
@@ -129,7 +137,14 @@ pub fn band_register_id(level: usize, ptr: usize, len: usize, y0: u32, y1: u32, 
     BANDS.with(|bands| {
         let mut bands = bands.borrow_mut();
         bands.retain(|b| b.level != level);
-        bands.push(BandEntry { level, ptr, len, y0, y1, pass_gen });
+        bands.push(BandEntry {
+            level,
+            ptr,
+            len,
+            y0,
+            y1,
+            pass_gen,
+        });
     });
 }
 
@@ -182,7 +197,9 @@ pub fn band_acquire_write(level: &TexLevel, y: u32) -> Option<(*mut u8, usize)> 
 }
 
 pub fn depth_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> f32 {
-    let Some(level) = tex.level(mip) else { return 0.0 };
+    let Some(level) = tex.level(mip) else {
+        return 0.0;
+    };
     let off = texel_offset(tex, mip, x, y, layer);
     if let Some((base, len)) = band_acquire_read(level) {
         let data: &[u8] = unsafe { std::slice::from_raw_parts(base, len) };
@@ -205,7 +222,9 @@ pub fn depth_write(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32, dep
 }
 
 pub fn stencil_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> u8 {
-    let Some(level) = tex.level(mip) else { return 0 };
+    let Some(level) = tex.level(mip) else {
+        return 0;
+    };
     {
         use wgpu::TextureFormat::*;
         let fast = match tex.format {
@@ -216,7 +235,10 @@ pub fn stencil_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) ->
         };
         if let Some((texel, soff)) = fast {
             let row_bytes = level.width as usize * texel;
-            let off = layer as usize * row_bytes * level.height as usize + y as usize * row_bytes + x as usize * texel + soff;
+            let off = layer as usize * row_bytes * level.height as usize
+                + y as usize * row_bytes
+                + x as usize * texel
+                + soff;
             if let Some((base, len)) = band_acquire_read(level) {
                 let data: &[u8] = unsafe { std::slice::from_raw_parts(base, len) };
                 return data.get(off).copied().unwrap_or(0);
@@ -264,7 +286,9 @@ fn layout_cached(format: wgpu::TextureFormat, level: &TexLevel) -> PlaneLayout {
 }
 
 pub fn texel_offset(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> usize {
-    let Some(level) = tex.level(mip) else { return 0 };
+    let Some(level) = tex.level(mip) else {
+        return 0;
+    };
     let pl = layout_cached(tex.format, level);
     (layer as usize) * pl.storage_layer_stride
         + (y as usize) * pl.storage_row_bytes
@@ -299,7 +323,13 @@ fn read_depth_bytes(format: wgpu::TextureFormat, data: &[u8], off: usize) -> f32
     }
 }
 
-fn write_depth_bytes(format: wgpu::TextureFormat, data: &mut [u8], off: usize, depth: f32, stencil: Option<u8>) {
+fn write_depth_bytes(
+    format: wgpu::TextureFormat,
+    data: &mut [u8],
+    off: usize,
+    depth: f32,
+    stencil: Option<u8>,
+) {
     match format {
         wgpu::TextureFormat::Depth32Float => {
             if off + 4 <= data.len() {
@@ -394,7 +424,12 @@ pub fn decode_texel_linear(format: wgpu::TextureFormat, bytes: &[u8]) -> [f32; 4
     let srgb = is_srgb(format);
     let raw = decode_texel_raw_f32(format, bytes);
     if srgb {
-        [srgb_to_linear(raw[0]), srgb_to_linear(raw[1]), srgb_to_linear(raw[2]), raw[3]]
+        [
+            srgb_to_linear(raw[0]),
+            srgb_to_linear(raw[1]),
+            srgb_to_linear(raw[2]),
+            raw[3],
+        ]
     } else {
         raw
     }
@@ -404,16 +439,14 @@ fn rgb565(c: u16) -> [u8; 3] {
     let r = ((c >> 11) & 31) as u8;
     let g = ((c >> 5) & 63) as u8;
     let b = (c & 31) as u8;
-    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+    [
+        (r << 3) | (r >> 2),
+        (g << 2) | (g >> 4),
+        (b << 3) | (b >> 2),
+    ]
 }
 
-fn bc_color(
-    block: &[u8],
-    tx: u32,
-    ty: u32,
-    force_four_color: bool,
-    has_alpha: bool,
-) -> [f32; 4] {
+fn bc_color(block: &[u8], tx: u32, ty: u32, force_four_color: bool, has_alpha: bool) -> [f32; 4] {
     let get = |i: usize| block.get(i).copied().unwrap_or(0);
     let c0 = u16::from_le_bytes([get(0), get(1)]);
     let c1 = u16::from_le_bytes([get(2), get(3)]);
@@ -426,8 +459,16 @@ fn bc_color(
     };
     let alpha = 255u8;
     let (r, g, b) = match idx {
-        0 => (e0[0] as f32 / 255.0, e0[1] as f32 / 255.0, e0[2] as f32 / 255.0),
-        1 => (e1[0] as f32 / 255.0, e1[1] as f32 / 255.0, e1[2] as f32 / 255.0),
+        0 => (
+            e0[0] as f32 / 255.0,
+            e0[1] as f32 / 255.0,
+            e0[2] as f32 / 255.0,
+        ),
+        1 => (
+            e1[0] as f32 / 255.0,
+            e1[1] as f32 / 255.0,
+            e1[2] as f32 / 255.0,
+        ),
         2 => (
             mix(e0[0], e1[0], 2, 1),
             mix(e0[1], e1[1], 2, 1),
@@ -463,9 +504,27 @@ fn bc_alpha_value(block: &[u8], tx: u32, ty: u32) -> u8 {
     }
     let idx = (idx48 >> ((ty * 4 + tx) * 3)) & 7;
     let table: [u32; 8] = if a0 > a1 {
-        [a0, a1, (6 * a0 + a1) / 7, (5 * a0 + 2 * a1) / 7, (4 * a0 + 3 * a1) / 7, (3 * a0 + 4 * a1) / 7, (2 * a0 + 5 * a1) / 7, (a0 + 6 * a1) / 7]
+        [
+            a0,
+            a1,
+            (6 * a0 + a1) / 7,
+            (5 * a0 + 2 * a1) / 7,
+            (4 * a0 + 3 * a1) / 7,
+            (3 * a0 + 4 * a1) / 7,
+            (2 * a0 + 5 * a1) / 7,
+            (a0 + 6 * a1) / 7,
+        ]
     } else {
-        [a0, a1, (4 * a0 + a1) / 5, (3 * a0 + 2 * a1) / 5, (2 * a0 + 3 * a1) / 5, (a0 + 4 * a1) / 5, 0, 255]
+        [
+            a0,
+            a1,
+            (4 * a0 + a1) / 5,
+            (3 * a0 + 2 * a1) / 5,
+            (2 * a0 + 3 * a1) / 5,
+            (a0 + 4 * a1) / 5,
+            0,
+            255,
+        ]
     };
     table[idx as usize].min(255) as u8
 }
@@ -481,8 +540,15 @@ pub fn decode_bc_texel(format: wgpu::TextureFormat, block: &[u8], tx: u32, ty: u
     match format {
         Bc1RgbaUnorm | Bc1RgbaUnormSrgb => bc_color(block, tx, ty, false, true),
         Bc2RgbaUnorm | Bc2RgbaUnormSrgb => {
-            let nibble = block.get(((ty * 4 + tx) / 2) as usize).copied().unwrap_or(0);
-            let a4 = if (tx + ty * 4) % 2 == 0 { nibble & 0x0f } else { nibble >> 4 };
+            let nibble = block
+                .get(((ty * 4 + tx) / 2) as usize)
+                .copied()
+                .unwrap_or(0);
+            let a4 = if (tx + ty * 4) % 2 == 0 {
+                nibble & 0x0f
+            } else {
+                nibble >> 4
+            };
             let a = (a4 * 17) as f32 / 255.0;
             let mut c = bc_color(&block[8..], tx, ty, true, false);
             c[3] = a;
@@ -583,17 +649,29 @@ pub fn decode_texel_raw_f32(format: wgpu::TextureFormat, b: &[u8]) -> [f32; 4] {
         Rgba32Float => [f32v(b, 0), f32v(b, 4), f32v(b, 8), f32v(b, 12)],
         R32Uint => [u32v(b, 0) as f32, 0.0, 0.0, 1.0],
         Rg32Uint => [u32v(b, 0) as f32, u32v(b, 4) as f32, 0.0, 1.0],
-        Rgba32Uint => [u32v(b, 0) as f32, u32v(b, 4) as f32, u32v(b, 8) as f32, u32v(b, 12) as f32],
+        Rgba32Uint => [
+            u32v(b, 0) as f32,
+            u32v(b, 4) as f32,
+            u32v(b, 8) as f32,
+            u32v(b, 12) as f32,
+        ],
         R32Sint => [i32v(b, 0) as f32, 0.0, 0.0, 1.0],
         Rg32Sint => [i32v(b, 0) as f32, i32v(b, 4) as f32, 0.0, 1.0],
-        Rgba32Sint => [i32v(b, 0) as f32, i32v(b, 4) as f32, i32v(b, 8) as f32, i32v(b, 12) as f32],
+        Rgba32Sint => [
+            i32v(b, 0) as f32,
+            i32v(b, 4) as f32,
+            i32v(b, 8) as f32,
+            i32v(b, 12) as f32,
+        ],
         Depth32Float | Depth24Plus | Depth24PlusStencil8 | Depth32FloatStencil8 => {
             [read_depth_bytes(format, b, 0), 0.0, 0.0, 1.0]
         }
         Stencil8 => [b.get(0).copied().unwrap_or(0) as f32 / 255.0, 0.0, 0.0, 1.0],
         _ => {
             if !BC_LOGGED.swap(true, Ordering::SeqCst) {
-                eprintln!("recwgpu: texel decode for compressed format {format:?} not implemented yet (Phase 3); returning magenta");
+                eprintln!(
+                    "recwgpu: texel decode for compressed format {format:?} not implemented yet (Phase 3); returning magenta"
+                );
             }
             [1.0, 0.0, 1.0, 1.0]
         }
@@ -621,7 +699,12 @@ fn i32v(b: &[u8], off: usize) -> i32 {
 pub fn encode_texel_linear(format: wgpu::TextureFormat, vals: [f32; 4]) -> Vec<u8> {
     let srgb = is_srgb(format);
     let v = if srgb {
-        [linear_to_srgb(vals[0]), linear_to_srgb(vals[1]), linear_to_srgb(vals[2]), vals[3]]
+        [
+            linear_to_srgb(vals[0]),
+            linear_to_srgb(vals[1]),
+            linear_to_srgb(vals[2]),
+            vals[3],
+        ]
     } else {
         vals
     };
@@ -654,8 +737,20 @@ pub fn encode_texel_raw(format: wgpu::TextureFormat, v: [f32; 4]) -> Vec<u8> {
             crate::interp::f32_to_half(v[1]).to_le_bytes(),
         ]
         .concat(),
-        Rgba16Unorm => [u16e(v[0]).to_le_bytes(), u16e(v[1]).to_le_bytes(), u16e(v[2]).to_le_bytes(), u16e(v[3]).to_le_bytes()].concat(),
-        Rgba16Snorm => [i16e(v[0]).to_le_bytes(), i16e(v[1]).to_le_bytes(), i16e(v[2]).to_le_bytes(), i16e(v[3]).to_le_bytes()].concat(),
+        Rgba16Unorm => [
+            u16e(v[0]).to_le_bytes(),
+            u16e(v[1]).to_le_bytes(),
+            u16e(v[2]).to_le_bytes(),
+            u16e(v[3]).to_le_bytes(),
+        ]
+        .concat(),
+        Rgba16Snorm => [
+            i16e(v[0]).to_le_bytes(),
+            i16e(v[1]).to_le_bytes(),
+            i16e(v[2]).to_le_bytes(),
+            i16e(v[3]).to_le_bytes(),
+        ]
+        .concat(),
         Rgba16Float => [
             crate::interp::f32_to_half(v[0]).to_le_bytes(),
             crate::interp::f32_to_half(v[1]).to_le_bytes(),
@@ -665,13 +760,31 @@ pub fn encode_texel_raw(format: wgpu::TextureFormat, v: [f32; 4]) -> Vec<u8> {
         .concat(),
         R32Float => v[0].to_le_bytes().to_vec(),
         Rg32Float => [v[0].to_le_bytes(), v[1].to_le_bytes()].concat(),
-        Rgba32Float => [v[0].to_le_bytes(), v[1].to_le_bytes(), v[2].to_le_bytes(), v[3].to_le_bytes()].concat(),
+        Rgba32Float => [
+            v[0].to_le_bytes(),
+            v[1].to_le_bytes(),
+            v[2].to_le_bytes(),
+            v[3].to_le_bytes(),
+        ]
+        .concat(),
         R32Uint => (v[0] as u32).to_le_bytes().to_vec(),
         Rg32Uint => [(v[0] as u32).to_le_bytes(), (v[1] as u32).to_le_bytes()].concat(),
-        Rgba32Uint => [(v[0] as u32).to_le_bytes(), (v[1] as u32).to_le_bytes(), (v[2] as u32).to_le_bytes(), (v[3] as u32).to_le_bytes()].concat(),
+        Rgba32Uint => [
+            (v[0] as u32).to_le_bytes(),
+            (v[1] as u32).to_le_bytes(),
+            (v[2] as u32).to_le_bytes(),
+            (v[3] as u32).to_le_bytes(),
+        ]
+        .concat(),
         R32Sint => (v[0] as i32).to_le_bytes().to_vec(),
         Rg32Sint => [(v[0] as i32).to_le_bytes(), (v[1] as i32).to_le_bytes()].concat(),
-        Rgba32Sint => [(v[0] as i32).to_le_bytes(), (v[1] as i32).to_le_bytes(), (v[2] as i32).to_le_bytes(), (v[3] as i32).to_le_bytes()].concat(),
+        Rgba32Sint => [
+            (v[0] as i32).to_le_bytes(),
+            (v[1] as i32).to_le_bytes(),
+            (v[2] as i32).to_le_bytes(),
+            (v[3] as i32).to_le_bytes(),
+        ]
+        .concat(),
         Depth32Float => v[0].to_le_bytes().to_vec(),
         Depth24Plus | Depth24PlusStencil8 => {
             let d24 = (v[0].clamp(0.0, 1.0) * 16777215.0).round() as u32;
@@ -693,7 +806,11 @@ pub(crate) fn dummy_texture_view() -> Arc<TextureViewInner> {
         .get_or_init(|| {
             let tex = crate::objects::make_texture_inner(&wgpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -769,7 +886,15 @@ fn wrap_index(i: i32, size: i32, mode: wgpu::AddressMode) -> Option<i32> {
     }
 }
 
-pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, layer: i32, sampler: Option<&SamplerInner>, coord3d: bool) -> Option<Vec<u8>> {
+pub fn fetch_texel_bytes(
+    view: &TextureViewInner,
+    mip: u32,
+    x: i32,
+    y: i32,
+    layer: i32,
+    sampler: Option<&SamplerInner>,
+    coord3d: bool,
+) -> Option<Vec<u8>> {
     let tex = &view.texture;
     let level_idx = (view.base_mip_level + mip) as usize;
     if level_idx >= tex.levels.len() {
@@ -777,11 +902,7 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
     }
     let level = &tex.levels[level_idx];
     let (bw, bh) = format_block_dims(tex.format);
-    let xi = if bw == 1 {
-        x
-    } else {
-        x
-    };
+    let xi = if bw == 1 { x } else { x };
     let (wx, wy) = if let Some(s) = sampler {
         if !coord3d {
             let mx = wrap_index(xi, level.width as i32, s.address_u);
@@ -790,23 +911,38 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
                 (Some(a), Some(b)) => (a, b),
                 _ => {
                     if !BORDER_LOGGED.swap(true, Ordering::SeqCst) {
-                        eprintln!("recwgpu: ClampToBorder fetch outside returns transparent black (border color unsupported)");
+                        eprintln!(
+                            "recwgpu: ClampToBorder fetch outside returns transparent black (border color unsupported)"
+                        );
                     }
                     return None;
                 }
             }
         } else {
-            (x.clamp(0, level.width as i32 - 1), y.clamp(0, level.height as i32 - 1))
+            (
+                x.clamp(0, level.width as i32 - 1),
+                y.clamp(0, level.height as i32 - 1),
+            )
         }
     } else {
-        (x.clamp(0, level.width as i32 - 1), y.clamp(0, level.height as i32 - 1))
+        (
+            x.clamp(0, level.width as i32 - 1),
+            y.clamp(0, level.height as i32 - 1),
+        )
     };
-    let pl = plane_layout(tex.format, wgpu::TextureAspect::All, level.width, level.height);
+    let pl = plane_layout(
+        tex.format,
+        wgpu::TextureAspect::All,
+        level.width,
+        level.height,
+    );
     let rb = pl.storage_row_bytes;
     let layer_idx = (view.base_array_layer as i32 + layer.max(0)) as usize;
     let fetch = |data: &[u8]| -> Option<Vec<u8>> {
         if bw == 1 && bh == 1 {
-            let off = layer_idx * pl.storage_layer_stride + (wy.max(0) as usize) * rb + (wx.max(0) as usize) * texel_bytes(tex.format);
+            let off = layer_idx * pl.storage_layer_stride
+                + (wy.max(0) as usize) * rb
+                + (wx.max(0) as usize) * texel_bytes(tex.format);
             let end = (off + texel_bytes(tex.format)).min(data.len());
             if off >= data.len() {
                 return None;
@@ -817,7 +953,9 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
         } else {
             let bx = (wx.max(0) as u32) / bw;
             let by = (wy.max(0) as u32) / bh;
-            let off = layer_idx * pl.storage_layer_stride + (by as usize) * rb + (bx as usize) * texel_bytes(tex.format);
+            let off = layer_idx * pl.storage_layer_stride
+                + (by as usize) * rb
+                + (bx as usize) * texel_bytes(tex.format);
             let end = (off + texel_bytes(tex.format)).min(data.len());
             if off >= data.len() {
                 return None;
@@ -835,7 +973,14 @@ pub fn fetch_texel_bytes(view: &TextureViewInner, mip: u32, x: i32, y: i32, laye
     fetch(&data)
 }
 
-pub fn fetch_texel_linear(view: &TextureViewInner, mip: u32, x: i32, y: i32, layer: i32, sampler: Option<&SamplerInner>) -> [f32; 4] {
+pub fn fetch_texel_linear(
+    view: &TextureViewInner,
+    mip: u32,
+    x: i32,
+    y: i32,
+    layer: i32,
+    sampler: Option<&SamplerInner>,
+) -> [f32; 4] {
     if is_bc(view.format) {
         let (lw, lh, _) = view.texture.level_dims(view.base_mip_level + mip);
         let (wx, wy) = match sampler {
@@ -855,7 +1000,12 @@ pub fn fetch_texel_linear(view: &TextureViewInner, mip: u32, x: i32, y: i32, lay
             Some(block) => {
                 let raw = decode_bc_texel(view.format, &block, (wx % 4) as u32, (wy % 4) as u32);
                 if is_srgb(view.format) {
-                    [srgb_to_linear(raw[0]), srgb_to_linear(raw[1]), srgb_to_linear(raw[2]), raw[3]]
+                    [
+                        srgb_to_linear(raw[0]),
+                        srgb_to_linear(raw[1]),
+                        srgb_to_linear(raw[2]),
+                        raw[3],
+                    ]
                 } else {
                     raw
                 }
@@ -878,7 +1028,12 @@ pub(crate) fn sample_texture_level(
     clamp_to_edge: bool,
 ) -> [f32; 4] {
     let max_level = (view.texture.mip_level_count.saturating_sub(1)) as f32;
-    let lod = lod.clamp(sampler.lod_min_clamp, sampler.lod_max_clamp.max(sampler.lod_min_clamp)).clamp(0.0, max_level);
+    let lod = lod
+        .clamp(
+            sampler.lod_min_clamp,
+            sampler.lod_max_clamp.max(sampler.lod_min_clamp),
+        )
+        .clamp(0.0, max_level);
     let base = lod.floor() as u32;
     let upper = (base + 1).min(view.texture.mip_level_count.saturating_sub(1));
     let frac = lod - lod.floor();
@@ -914,7 +1069,11 @@ fn sample_single_level(
         uv[0] = uv[0].clamp(0.5 / lw, 1.0 - 0.5 / lw);
         uv[1] = uv[1].clamp(0.5 / lh, 1.0 - 0.5 / lh);
     }
-    let filter = if is_mag { sampler.mag_filter } else { sampler.min_filter };
+    let filter = if is_mag {
+        sampler.mag_filter
+    } else {
+        sampler.min_filter
+    };
     if filter == wgpu::FilterMode::Nearest {
         let x = (uv[0] * lw).floor() as i32;
         let y = (uv[1] * lh).floor() as i32;
@@ -927,11 +1086,22 @@ fn sample_single_level(
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
         let (bw, bh) = format_block_dims(tex.format);
-        let slice_fetch = |x: i32, y: i32, data: &[u8], pl: &PlaneLayout, tb: usize, layer_idx: usize| -> [f32; 4] {
-            let (Some(wx), Some(wy)) = (wrap_index(x, lw_raw as i32, sampler.address_u), wrap_index(y, lh_raw as i32, sampler.address_v)) else {
+        let slice_fetch = |x: i32,
+                           y: i32,
+                           data: &[u8],
+                           pl: &PlaneLayout,
+                           tb: usize,
+                           layer_idx: usize|
+         -> [f32; 4] {
+            let (Some(wx), Some(wy)) = (
+                wrap_index(x, lw_raw as i32, sampler.address_u),
+                wrap_index(y, lh_raw as i32, sampler.address_v),
+            ) else {
                 return [0.0; 4];
             };
-            let off = layer_idx * pl.storage_layer_stride + (wy.max(0) as usize) * pl.storage_row_bytes + (wx.max(0) as usize) * tb;
+            let off = layer_idx * pl.storage_layer_stride
+                + (wy.max(0) as usize) * pl.storage_row_bytes
+                + (wx.max(0) as usize) * tb;
             if off >= data.len() {
                 return [0.0; 4];
             }
@@ -966,23 +1136,24 @@ fn sample_single_level(
                 slice_fetch(x0 + 1, y0 + 1, data, &pl, tb, layer_idx),
             )
         };
-        let (c00, c10, c01, c11) = if bw == 1 && bh == 1 && !is_bc(tex.format) && level_idx < tex.levels.len() {
-            let level = &tex.levels[level_idx];
-            match band_acquire_read(level) {
-                Some((base, n)) => corners(unsafe { std::slice::from_raw_parts(base, n) }),
-                None => {
-                    let data = level.data.lock().unwrap();
-                    corners(&data)
+        let (c00, c10, c01, c11) =
+            if bw == 1 && bh == 1 && !is_bc(tex.format) && level_idx < tex.levels.len() {
+                let level = &tex.levels[level_idx];
+                match band_acquire_read(level) {
+                    Some((base, n)) => corners(unsafe { std::slice::from_raw_parts(base, n) }),
+                    None => {
+                        let data = level.data.lock().unwrap();
+                        corners(&data)
+                    }
                 }
-            }
-        } else {
-            (
-                fetch_texel_linear(view, mip, x0, y0, layer, Some(sampler)),
-                fetch_texel_linear(view, mip, x0 + 1, y0, layer, Some(sampler)),
-                fetch_texel_linear(view, mip, x0, y0 + 1, layer, Some(sampler)),
-                fetch_texel_linear(view, mip, x0 + 1, y0 + 1, layer, Some(sampler)),
-            )
-        };
+            } else {
+                (
+                    fetch_texel_linear(view, mip, x0, y0, layer, Some(sampler)),
+                    fetch_texel_linear(view, mip, x0 + 1, y0, layer, Some(sampler)),
+                    fetch_texel_linear(view, mip, x0, y0 + 1, layer, Some(sampler)),
+                    fetch_texel_linear(view, mip, x0 + 1, y0 + 1, layer, Some(sampler)),
+                )
+            };
         let mut out = [0.0f32; 4];
         for i in 0..4 {
             let top = c00[i] + (c10[i] - c00[i]) * tx;
@@ -1041,7 +1212,10 @@ pub fn image_sample(
             }
         }
     };
-    let lod = lod.clamp(sampler.lod_min_clamp, sampler.lod_max_clamp.max(sampler.lod_min_clamp));
+    let lod = lod.clamp(
+        sampler.lod_min_clamp,
+        sampler.lod_max_clamp.max(sampler.lod_min_clamp),
+    );
     if let Some(gather_comp) = gather {
         let mip = lod as u32;
         let level_idx = (view.base_mip_level + mip) as usize;
@@ -1057,7 +1231,9 @@ pub fn image_sample(
         let offs = [(0, 0), (1, 0), (0, 1), (1, 1)];
         let vals: Vec<f32> = offs
             .iter()
-            .map(|(dx, dy)| fetch_texel_linear(&view, mip, x + dx, y + dy, layer_val, Some(&sampler))[comp])
+            .map(|(dx, dy)| {
+                fetch_texel_linear(&view, mip, x + dx, y + dy, layer_val, Some(&sampler))[comp]
+            })
             .collect();
         return Val::Vec(vals.iter().map(|v| Val::F32(*v)).collect());
     }
@@ -1121,7 +1297,13 @@ pub(crate) fn lod_from_grads(view: &TextureViewInner, dx: &Val, dy: &Val) -> f32
     rho_x.max(rho_y).max(1e-6).log2().max(0.0)
 }
 
-pub fn image_load(img: &Val, coord: &Val, layer: Option<i32>, mip: u32, _sample: Option<u32>) -> Val {
+pub fn image_load(
+    img: &Val,
+    coord: &Val,
+    layer: Option<i32>,
+    mip: u32,
+    _sample: Option<u32>,
+) -> Val {
     let view = view_of(img);
     let elems = coord.flat_scalars();
     let x = elems.first().map(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -1134,7 +1316,12 @@ pub fn image_load(img: &Val, coord: &Val, layer: Option<i32>, mip: u32, _sample:
         let cy = y.clamp(0, lh as i32 - 1).max(0);
         let raw = decode_bc_texel(view.format, &bytes, (cx % 4) as u32, (cy % 4) as u32);
         let v = if is_srgb(view.format) {
-            [srgb_to_linear(raw[0]), srgb_to_linear(raw[1]), srgb_to_linear(raw[2]), raw[3]]
+            [
+                srgb_to_linear(raw[0]),
+                srgb_to_linear(raw[1]),
+                srgb_to_linear(raw[2]),
+                raw[3],
+            ]
         } else {
             raw
         };
@@ -1147,14 +1334,30 @@ pub fn texel_to_val(format: wgpu::TextureFormat, bytes: &[u8]) -> Val {
     use wgpu::TextureFormat::*;
     match format {
         R32Uint | Rg32Uint | Rgba32Uint => {
-            let n = match format { R32Uint => 1, Rg32Uint => 2, _ => 4 };
+            let n = match format {
+                R32Uint => 1,
+                Rg32Uint => 2,
+                _ => 4,
+            };
             let vals: Vec<Val> = (0..n).map(|i| Val::U32(u32v(bytes, i * 4))).collect();
-            if n == 1 { vals[0].clone() } else { Val::Vec(vals) }
+            if n == 1 {
+                vals[0].clone()
+            } else {
+                Val::Vec(vals)
+            }
         }
         R32Sint | Rg32Sint | Rgba32Sint => {
-            let n = match format { R32Sint => 1, Rg32Sint => 2, _ => 4 };
+            let n = match format {
+                R32Sint => 1,
+                Rg32Sint => 2,
+                _ => 4,
+            };
             let vals: Vec<Val> = (0..n).map(|i| Val::I32(i32v(bytes, i * 4))).collect();
-            if n == 1 { vals[0].clone() } else { Val::Vec(vals) }
+            if n == 1 {
+                vals[0].clone()
+            } else {
+                Val::Vec(vals)
+            }
         }
         Depth32Float | Depth24Plus | Depth24PlusStencil8 | Depth32FloatStencil8 => {
             Val::F32(read_depth_bytes(format, bytes, 0))
@@ -1166,7 +1369,13 @@ pub fn texel_to_val(format: wgpu::TextureFormat, bytes: &[u8]) -> Val {
     }
 }
 
-pub fn image_store(img: &Val, coord: &Val, layer: Option<i32>, value: &Val, _shared: &crate::interp::ExecShared) {
+pub fn image_store(
+    img: &Val,
+    coord: &Val,
+    layer: Option<i32>,
+    value: &Val,
+    _shared: &crate::interp::ExecShared,
+) {
     let view = view_of(img);
     let tex = view.texture.clone();
     let elems = coord.flat_scalars();
@@ -1175,7 +1384,9 @@ pub fn image_store(img: &Val, coord: &Val, layer: Option<i32>, value: &Val, _sha
     if x < 0 || y < 0 {
         return;
     }
-    let Some(level) = tex.level(view.base_mip_level) else { return };
+    let Some(level) = tex.level(view.base_mip_level) else {
+        return;
+    };
     let vals: Vec<f32> = value.flat_scalars().iter().map(|v| v.as_f32()).collect();
     let mut arr = [0.0f32; 4];
     arr[3] = 1.0;
@@ -1183,14 +1394,24 @@ pub fn image_store(img: &Val, coord: &Val, layer: Option<i32>, value: &Val, _sha
         arr[i] = *v;
     }
     // integer storage textures: encode from original scalar values when integral
-    let bytes = if matches!(view.format, wgpu::TextureFormat::Rgba32Uint | wgpu::TextureFormat::R32Uint | wgpu::TextureFormat::Rg32Uint) {
+    let bytes = if matches!(
+        view.format,
+        wgpu::TextureFormat::Rgba32Uint
+            | wgpu::TextureFormat::R32Uint
+            | wgpu::TextureFormat::Rg32Uint
+    ) {
         let vs: Vec<Val> = value.flat_scalars();
         let mut out = Vec::new();
         for v in &vs {
             out.extend_from_slice(&(v.as_u64() as u32).to_le_bytes());
         }
         out
-    } else if matches!(view.format, wgpu::TextureFormat::Rgba32Sint | wgpu::TextureFormat::R32Sint | wgpu::TextureFormat::Rg32Sint) {
+    } else if matches!(
+        view.format,
+        wgpu::TextureFormat::Rgba32Sint
+            | wgpu::TextureFormat::R32Sint
+            | wgpu::TextureFormat::Rg32Sint
+    ) {
         let vs: Vec<Val> = value.flat_scalars();
         let mut out = Vec::new();
         for v in &vs {
@@ -1202,7 +1423,9 @@ pub fn image_store(img: &Val, coord: &Val, layer: Option<i32>, value: &Val, _sha
     };
     let rb = row_bytes(tex.format, level.width);
     let layer_idx = (view.base_array_layer as i32 + layer.unwrap_or(0).max(0)) as usize;
-    let off = layer_idx * rb * level.height as usize + (y as usize) * rb + (x as usize) * texel_bytes(tex.format);
+    let off = layer_idx * rb * level.height as usize
+        + (y as usize) * rb
+        + (x as usize) * texel_bytes(tex.format);
     if let Some((base, len)) = band_acquire_write(level, y as u32) {
         let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
         let end = (off + bytes.len()).min(data.len());
@@ -1218,7 +1441,13 @@ pub fn image_store(img: &Val, coord: &Val, layer: Option<i32>, value: &Val, _sha
     }
 }
 
-pub fn image_atomic(img: &Val, coord: &Val, layer: Option<i32>, fun: naga::ir::AtomicFunction, value: &Val) {
+pub fn image_atomic(
+    img: &Val,
+    coord: &Val,
+    layer: Option<i32>,
+    fun: naga::ir::AtomicFunction,
+    value: &Val,
+) {
     let view = view_of(img);
     let tex = view.texture.clone();
     let elems = coord.flat_scalars();
@@ -1227,10 +1456,14 @@ pub fn image_atomic(img: &Val, coord: &Val, layer: Option<i32>, fun: naga::ir::A
     if x < 0 || y < 0 {
         return;
     }
-    let Some(level) = tex.level(view.base_mip_level) else { return };
+    let Some(level) = tex.level(view.base_mip_level) else {
+        return;
+    };
     let rb = row_bytes(tex.format, level.width);
     let layer_idx = (view.base_array_layer as i32 + layer.unwrap_or(0).max(0)) as usize;
-    let off = layer_idx * rb * level.height as usize + (y as usize) * rb + (x as usize) * texel_bytes(tex.format);
+    let off = layer_idx * rb * level.height as usize
+        + (y as usize) * rb
+        + (x as usize) * texel_bytes(tex.format);
     if let Some((base, len)) = band_acquire_write(level, y as u32) {
         let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
         if off + 4 > data.len() {
@@ -1278,12 +1511,38 @@ mod tests {
     fn plane_layout_values() {
         use wgpu::TextureAspect::*;
         let all = plane_layout(wgpu::TextureFormat::Rgba8Unorm, All, 64, 32);
-        assert_eq!((all.storage_row_bytes, all.storage_layer_stride, all.block_bytes, all.offset_in_texel), (256, 8192, 4, 0));
+        assert_eq!(
+            (
+                all.storage_row_bytes,
+                all.storage_layer_stride,
+                all.block_bytes,
+                all.offset_in_texel
+            ),
+            (256, 8192, 4, 0)
+        );
         let depth = plane_layout(wgpu::TextureFormat::Depth32FloatStencil8, DepthOnly, 64, 32);
-        assert_eq!((depth.storage_row_bytes, depth.storage_layer_stride, depth.block_bytes, depth.offset_in_texel), (512, 16384, 4, 0));
-        let stencil = plane_layout(wgpu::TextureFormat::Depth32FloatStencil8, StencilOnly, 64, 32);
+        assert_eq!(
+            (
+                depth.storage_row_bytes,
+                depth.storage_layer_stride,
+                depth.block_bytes,
+                depth.offset_in_texel
+            ),
+            (512, 16384, 4, 0)
+        );
+        let stencil = plane_layout(
+            wgpu::TextureFormat::Depth32FloatStencil8,
+            StencilOnly,
+            64,
+            32,
+        );
         assert_eq!((stencil.block_bytes, stencil.offset_in_texel), (1, 4));
-        let stencil24 = plane_layout(wgpu::TextureFormat::Depth24PlusStencil8, StencilOnly, 64, 32);
+        let stencil24 = plane_layout(
+            wgpu::TextureFormat::Depth24PlusStencil8,
+            StencilOnly,
+            64,
+            32,
+        );
         assert_eq!((stencil24.block_bytes, stencil24.offset_in_texel), (1, 0));
     }
 
@@ -1303,7 +1562,12 @@ mod tests {
             let back = decode_texel_raw_f32(format, &bytes);
             for i in 0..4 {
                 if i < format.describe_channels() {
-                    assert!((back[i] - vals[i]).abs() < 0.02, "{format:?} ch{i}: {} vs {}", back[i], vals[i]);
+                    assert!(
+                        (back[i] - vals[i]).abs() < 0.02,
+                        "{format:?} ch{i}: {} vs {}",
+                        back[i],
+                        vals[i]
+                    );
                 }
             }
         }

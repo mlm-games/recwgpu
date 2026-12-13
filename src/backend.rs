@@ -37,7 +37,9 @@ pub struct QueueBody {
 
 fn build_pool(threads: usize) -> Option<rayon::ThreadPool> {
     let n = if threads == 0 {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
     } else {
         threads
     };
@@ -72,7 +74,9 @@ impl InstanceInterface for InstanceBody {
     where
         Self: Sized,
     {
-        Self { config: Config::default() }
+        Self {
+            config: Config::default(),
+        }
     }
 
     unsafe fn create_surface(
@@ -110,9 +114,9 @@ impl InstanceInterface for InstanceBody {
             limits: wgpu::Limits::default(),
             info: adapter_info(),
         });
-        Box::pin(std::future::ready(Ok(DispatchAdapter::custom(AdapterBody {
-            template,
-        }))))
+        Box::pin(std::future::ready(Ok(DispatchAdapter::custom(
+            AdapterBody { template },
+        ))))
     }
 
     fn poll_all_devices(&self, _force_wait: bool) -> bool {
@@ -133,9 +137,9 @@ impl InstanceInterface for InstanceBody {
             limits: wgpu::Limits::default(),
             info: adapter_info(),
         });
-        Box::pin(std::future::ready(vec![DispatchAdapter::custom(AdapterBody {
-            template,
-        })]))
+        Box::pin(std::future::ready(vec![DispatchAdapter::custom(
+            AdapterBody { template },
+        )]))
     }
 }
 
@@ -144,7 +148,10 @@ impl AdapterInterface for AdapterBody {
         &self,
         desc: &wgpu::DeviceDescriptor<'_>,
     ) -> Pin<Box<dyn RequestDeviceFuture>> {
-        let state = make_device_state(&self.template, desc.required_features & supported_features());
+        let state = make_device_state(
+            &self.template,
+            desc.required_features & supported_features(),
+        );
         let _ = &desc.required_limits;
         let queue_state = state.clone();
         let queue = Arc::new(QueueBody { state: queue_state });
@@ -356,7 +363,9 @@ impl DeviceInterface for DeviceBody {
     }
 
     fn queue(&self) -> DispatchQueue {
-        DispatchQueue::custom(QueueWrapper { inner: self.queue.clone() })
+        DispatchQueue::custom(QueueWrapper {
+            inner: self.queue.clone(),
+        })
     }
 
     fn create_shader_module(
@@ -394,7 +403,9 @@ impl DeviceInterface for DeviceBody {
             Arc::new(ShaderModuleBody {
                 label: desc.label.map(|s| s.to_string()),
                 module: None,
-                error: Some("recwgpu: passthrough shader source unsupported (only WGSL/SPIR-V)".to_string()),
+                error: Some(
+                    "recwgpu: passthrough shader source unsupported (only WGSL/SPIR-V)".to_string(),
+                ),
             })
         };
         DispatchShaderModule::custom(ShaderModuleWrapper { inner: body })
@@ -427,16 +438,22 @@ impl DeviceInterface for DeviceBody {
                     BoundResource::Sampler(expand_sampler_public(sampler))
                 }
                 wgpu::BindingResource::ExternalTexture(_) => {
-                    self.state.note_unsupported("external texture sampled as transparent black");
+                    self.state
+                        .note_unsupported("external texture sampled as transparent black");
                     BoundResource::TextureView(make_view_inner(
                         make_texture_inner(&wgpu::TextureDescriptor {
                             label: None,
-                            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                            size: wgpu::Extent3d {
+                                width: 1,
+                                height: 1,
+                                depth_or_array_layers: 1,
+                            },
                             mip_level_count: 1,
                             sample_count: 1,
                             dimension: wgpu::TextureDimension::D2,
                             format: wgpu::TextureFormat::Rgba8Unorm,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
                             texture_binding_view_dimension: None,
                             view_formats: &[],
                         }),
@@ -444,7 +461,8 @@ impl DeviceInterface for DeviceBody {
                     ))
                 }
                 _ => {
-                    self.state.note_unsupported("bind group entry external texture / blas / tlas");
+                    self.state
+                        .note_unsupported("bind group entry external texture / blas / tlas");
                     continue;
                 }
             };
@@ -467,7 +485,9 @@ impl DeviceInterface for DeviceBody {
             .iter()
             .map(|bgl| match bgl {
                 Some(bgl) => expand_bgl_public(bgl),
-                None => Arc::new(BindGroupLayoutBody { entries: Vec::new() }),
+                None => Arc::new(BindGroupLayoutBody {
+                    entries: Vec::new(),
+                }),
             })
             .collect();
         DispatchPipelineLayout::custom(PipelineLayoutWrapper {
@@ -686,11 +706,21 @@ impl DeviceInterface for DeviceBody {
         poll_type: wgpu::wgt::PollType<u64>,
     ) -> Result<wgpu::PollStatus, wgpu::PollError> {
         match poll_type {
-            wgpu::wgt::PollType::Wait { submission_index, .. } => match submission_index {
-                Some(idx) if idx > self.state.submissions.load(std::sync::atomic::Ordering::SeqCst) => {
+            wgpu::wgt::PollType::Wait {
+                submission_index, ..
+            } => match submission_index {
+                Some(idx)
+                    if idx
+                        > self
+                            .state
+                            .submissions
+                            .load(std::sync::atomic::Ordering::SeqCst) =>
+                {
                     Err(wgpu::PollError::WrongSubmissionIndex(
                         idx,
-                        self.state.submissions.load(std::sync::atomic::Ordering::SeqCst),
+                        self.state
+                            .submissions
+                            .load(std::sync::atomic::Ordering::SeqCst),
                     ))
                 }
                 _ => Ok(wgpu::PollStatus::WaitSucceeded),
@@ -713,4 +743,3 @@ impl DeviceInterface for DeviceBody {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
-

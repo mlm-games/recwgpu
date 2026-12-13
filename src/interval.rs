@@ -18,10 +18,22 @@ pub struct DLane {
 
 impl DLane {
     fn konst(kind: Lane, v: f64) -> Self {
-        DLane { lo: v, hi: v, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind }
+        DLane {
+            lo: v,
+            hi: v,
+            dx: (0.0, 0.0),
+            dy: (0.0, 0.0),
+            konst: true,
+            kind,
+        }
     }
     fn deriv_max(&self) -> f64 {
-        self.dx.0.abs().max(self.dx.1.abs()).max(self.dy.0.abs()).max(self.dy.1.abs())
+        self.dx
+            .0
+            .abs()
+            .max(self.dx.1.abs())
+            .max(self.dy.0.abs())
+            .max(self.dy.1.abs())
     }
     fn fwidth_bound(&self) -> f64 {
         self.dx.0.abs().max(self.dx.1.abs()) + self.dy.0.abs().max(self.dy.1.abs())
@@ -145,7 +157,9 @@ fn mdiv(a: &DLane, b: &DLane, kind: Lane, konst: bool) -> Option<DLane> {
     }
     let bound = |ga: (f64, f64), gb: (f64, f64)| {
         let amax = a.lo.abs().max(a.hi.abs());
-        let g = (ga.0.abs().max(ga.1.abs()) * b.lo.abs().max(b.hi.abs()) + amax * gb.0.abs().max(gb.1.abs())) / (bmin * bmin);
+        let g = (ga.0.abs().max(ga.1.abs()) * b.lo.abs().max(b.hi.abs())
+            + amax * gb.0.abs().max(gb.1.abs()))
+            / (bmin * bmin);
         (-g, g)
     };
     Some(DLane {
@@ -176,7 +190,14 @@ fn mabs(a: &DLane) -> DLane {
         let by = a.dy.0.abs().max(a.dy.1.abs());
         ((-bx, bx), (-by, by))
     };
-    DLane { lo, hi, dx, dy, konst: a.konst, kind: a.kind }
+    DLane {
+        lo,
+        hi,
+        dx,
+        dy,
+        konst: a.konst,
+        kind: a.kind,
+    }
 }
 
 pub struct CertifyCtx<'a> {
@@ -220,7 +241,9 @@ pub fn certify_constant(ctx: &CertifyCtx) -> bool {
         uniform_cache: HashMap::new(),
     };
     let entry = &ctx.module.entry_points[ctx.entry_idx];
-    let Some(arg_lanes) = ev.build_args() else { return false };
+    let Some(arg_lanes) = ev.build_args() else {
+        return false;
+    };
     let func = &entry.function;
     if ev.push_frame(func, arg_lanes).is_none() {
         return false;
@@ -246,7 +269,11 @@ impl<'a> Evaluator<'a> {
         Some(out)
     }
 
-    fn arg_duals(&self, ty: Handle<naga::ir::Type>, binding: Option<&Binding>) -> Option<Vec<DLane>> {
+    fn arg_duals(
+        &self,
+        ty: Handle<naga::ir::Type>,
+        binding: Option<&Binding>,
+    ) -> Option<Vec<DLane>> {
         let module = self.ctx.module;
         if let Some(b) = binding {
             match b {
@@ -267,16 +294,53 @@ impl<'a> Evaluator<'a> {
                         konst: false,
                         kind: Lane::F32,
                     };
-                    let z_lo = self.ctx.verts_depth01.iter().cloned().fold(f32::INFINITY, f32::min) as f64;
-                    let z_hi = self.ctx.verts_depth01.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
-                    let z_lane = DLane { lo: z_lo, hi: z_hi, dx: (-1e18, 1e18), dy: (-1e18, 1e18), konst: z_lo == z_hi, kind: Lane::F32 };
-                    let w_lo = self.ctx.verts_inv_w.iter().cloned().fold(f32::INFINITY, f32::min) as f64;
-                    let w_hi = self.ctx.verts_inv_w.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
-                    let w_lane = DLane { lo: w_lo, hi: w_hi, dx: (-1e18, 1e18), dy: (-1e18, 1e18), konst: w_lo == w_hi, kind: Lane::F32 };
+                    let z_lo = self
+                        .ctx
+                        .verts_depth01
+                        .iter()
+                        .cloned()
+                        .fold(f32::INFINITY, f32::min) as f64;
+                    let z_hi = self
+                        .ctx
+                        .verts_depth01
+                        .iter()
+                        .cloned()
+                        .fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let z_lane = DLane {
+                        lo: z_lo,
+                        hi: z_hi,
+                        dx: (-1e18, 1e18),
+                        dy: (-1e18, 1e18),
+                        konst: z_lo == z_hi,
+                        kind: Lane::F32,
+                    };
+                    let w_lo = self
+                        .ctx
+                        .verts_inv_w
+                        .iter()
+                        .cloned()
+                        .fold(f32::INFINITY, f32::min) as f64;
+                    let w_hi = self
+                        .ctx
+                        .verts_inv_w
+                        .iter()
+                        .cloned()
+                        .fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let w_lane = DLane {
+                        lo: w_lo,
+                        hi: w_hi,
+                        dx: (-1e18, 1e18),
+                        dy: (-1e18, 1e18),
+                        konst: w_lo == w_hi,
+                        kind: Lane::F32,
+                    };
                     return Some(vec![x_lane, y_lane, z_lane, w_lane]);
                 }
                 Binding::BuiltIn(BuiltIn::FrontFacing) => {
-                    return Some(vec![DLane::konst(Lane::Bool, self.ctx.front_facing as u32 as f64)]);
+                    return Some(vec![DLane::konst(
+                        Lane::Bool,
+                        self.ctx.front_facing as u32 as f64,
+                    )]);
                 }
                 Binding::BuiltIn(BuiltIn::PrimitiveIndex) => {
                     return Some(vec![DLane::konst(Lane::U32, self.ctx.prim_index as f64)]);
@@ -324,7 +388,11 @@ impl<'a> Evaluator<'a> {
         None
     }
 
-    fn push_frame(&mut self, func: &'a naga::ir::Function, arg_lanes: Vec<Vec<DLane>>) -> Option<()> {
+    fn push_frame(
+        &mut self,
+        func: &'a naga::ir::Function,
+        arg_lanes: Vec<Vec<DLane>>,
+    ) -> Option<()> {
         let module = self.ctx.module;
         let mut arg_tys = Vec::with_capacity(func.arguments.len());
         for a in &func.arguments {
@@ -339,15 +407,26 @@ impl<'a> Evaluator<'a> {
             cache: vec![None; arena.len()],
             call_results: HashMap::new(),
         });
-        let inits: Vec<(usize, Option<Handle<Expression>>)> = func.local_variables.iter().map(|(h, l)| (h.index(), l.init)).collect();
+        let inits: Vec<(usize, Option<Handle<Expression>>)> = func
+            .local_variables
+            .iter()
+            .map(|(h, l)| (h.index(), l.init))
+            .collect();
         for (idx, init) in inits {
             let v = match init {
                 Some(h) => self.eval(arena, h)?,
                 None => {
-                    let local = func.local_variables.iter().find(|(h, _)| h.index() == idx).map(|(_, l)| l)?;
+                    let local = func
+                        .local_variables
+                        .iter()
+                        .find(|(h, _)| h.index() == idx)
+                        .map(|(_, l)| l)?;
                     let pointee = crate::interp::pointee_handle(module, local.ty);
                     let jt = crate::jit::jtype_of(module, pointee)?;
-                    jt.lane_kinds().iter().map(|k| DLane::konst(*k, 0.0)).collect()
+                    jt.lane_kinds()
+                        .iter()
+                        .map(|k| DLane::konst(*k, 0.0))
+                        .collect()
                 }
             };
             self.frames.last_mut()?.locals.insert(idx, v);
@@ -366,7 +445,9 @@ impl<'a> Evaluator<'a> {
         }
         let binding = global.binding.as_ref()?;
         let bindings = self.ctx.bindings?;
-        let crate::types::BoundResource::Buffer { buffer, offset, .. } = bindings.get(binding.group, binding.binding)? else {
+        let crate::types::BoundResource::Buffer { buffer, offset, .. } =
+            bindings.get(binding.group, binding.binding)?
+        else {
             return None;
         };
         let pointee = crate::interp::pointee_handle(module, global.ty);
@@ -383,12 +464,20 @@ impl<'a> Evaluator<'a> {
         if scalars.len() != kinds.len() {
             return None;
         }
-        let lanes: Vec<DLane> = kinds.iter().zip(scalars.iter()).map(|(k, s)| DLane::konst(*k, s.as_f64())).collect();
+        let lanes: Vec<DLane> = kinds
+            .iter()
+            .zip(scalars.iter())
+            .map(|(k, s)| DLane::konst(*k, s.as_f64()))
+            .collect();
         self.uniform_cache.insert(g.index(), lanes.clone());
         Some(lanes)
     }
 
-    fn image_range(&self, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<(f64, f64)> {
+    fn image_range(
+        &self,
+        arena: &Arena<Expression>,
+        image_h: Handle<Expression>,
+    ) -> Option<(f64, f64)> {
         let module = self.ctx.module;
         let g = match &arena[image_h] {
             Expression::GlobalVariable(g) => *g,
@@ -397,7 +486,9 @@ impl<'a> Evaluator<'a> {
         let global = &module.global_variables[g];
         let binding = global.binding.as_ref()?;
         let bindings = self.ctx.bindings?;
-        let crate::types::BoundResource::TextureView(view) = bindings.get(binding.group, binding.binding)? else {
+        let crate::types::BoundResource::TextureView(view) =
+            bindings.get(binding.group, binding.binding)?
+        else {
             return None;
         };
         let format = view.format;
@@ -406,14 +497,22 @@ impl<'a> Evaluator<'a> {
             return Some((0.0, 1.0));
         }
         Some(match format {
-            R8Unorm | Rg8Unorm | Rgba8Unorm | Bgra8Unorm | R16Unorm | Rg16Unorm | Rgba16Unorm => (0.0, 1.0),
+            R8Unorm | Rg8Unorm | Rgba8Unorm | Bgra8Unorm | R16Unorm | Rg16Unorm | Rgba16Unorm => {
+                (0.0, 1.0)
+            }
             R8Snorm | Rg8Snorm | Rgba8Snorm | R16Snorm | Rg16Snorm | Rgba16Snorm => (-1.0, 1.0),
-            R32Float | Rg32Float | Rgba32Float | R16Float | Rg16Float | Rgba16Float => (-1e30, 1e30),
+            R32Float | Rg32Float | Rgba32Float | R16Float | Rg16Float | Rgba16Float => {
+                (-1e30, 1e30)
+            }
             _ => return None,
         })
     }
 
-    fn run_block(&mut self, block: &naga::ir::Block, returned: &mut Option<Vec<DLane>>) -> Option<bool> {
+    fn run_block(
+        &mut self,
+        block: &naga::ir::Block,
+        returned: &mut Option<Vec<DLane>>,
+    ) -> Option<bool> {
         use naga::ir::Statement::*;
         for stmt in block.iter() {
             let arena = self.frames.last()?.arena;
@@ -440,7 +539,11 @@ impl<'a> Evaluator<'a> {
                         return Some(true);
                     }
                 }
-                If { condition, accept, reject } => {
+                If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
                     let cond = self.eval(arena, *condition)?;
                     if cond.is_empty() || !cond.iter().all(|l| l.konst) {
                         return None;
@@ -453,7 +556,11 @@ impl<'a> Evaluator<'a> {
                         return Some(true);
                     }
                 }
-                Call { function, arguments, result } => {
+                Call {
+                    function,
+                    arguments,
+                    result,
+                } => {
                     let mut arg_vals = Vec::with_capacity(arguments.len());
                     for h in arguments {
                         arg_vals.push(self.eval(arena, *h)?);
@@ -462,7 +569,11 @@ impl<'a> Evaluator<'a> {
                         return None;
                     }
                     let module = self.ctx.module;
-                    let func: &'a naga::ir::Function = module.functions.iter().find(|(h, _)| h.index() == function.index()).map(|(_, f)| f)?;
+                    let func: &'a naga::ir::Function = module
+                        .functions
+                        .iter()
+                        .find(|(h, _)| h.index() == function.index())
+                        .map(|(_, f)| f)?;
                     self.push_frame(func, arg_vals)?;
                     let mut callee_returned: Option<Vec<DLane>> = None;
                     let diverted = self.run_block(&func.body, &mut callee_returned)?;
@@ -475,7 +586,9 @@ impl<'a> Evaluator<'a> {
                         Vec::new()
                     };
                     let frame = self.frames.last_mut()?;
-                    frame.call_results.insert(function.index(), result_val.clone());
+                    frame
+                        .call_results
+                        .insert(function.index(), result_val.clone());
                     if let Some(rh) = result {
                         if rh.index() < frame.cache.len() {
                             frame.cache[rh.index()] = Some(result_val);
@@ -491,14 +604,23 @@ impl<'a> Evaluator<'a> {
     fn local_root(&self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<usize> {
         match &arena[h] {
             Expression::LocalVariable(l) => Some(l.index()),
-            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => self.local_root(arena, *base),
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                self.local_root(arena, *base)
+            }
             _ => None,
         }
     }
 
-    fn ty_of_expr(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<crate::jit::JType> {
+    fn ty_of_expr(
+        &mut self,
+        arena: &Arena<Expression>,
+        h: Handle<Expression>,
+    ) -> Option<crate::jit::JType> {
         match &arena[h] {
-            Expression::FunctionArgument(i) => self.frames.last().and_then(|f| f.arg_tys.get(*i as usize).cloned()),
+            Expression::FunctionArgument(i) => self
+                .frames
+                .last()
+                .and_then(|f| f.arg_tys.get(*i as usize).cloned()),
             Expression::GlobalVariable(g) => {
                 let global = &self.ctx.module.global_variables[*g];
                 if global.space != naga::ir::AddressSpace::Uniform {
@@ -508,11 +630,19 @@ impl<'a> Evaluator<'a> {
                 crate::jit::jtype_of(self.ctx.module, pointee)
             }
             Expression::CallResult(f) => {
-                let func = self.ctx.module.functions.iter().find(|(h, _)| h.index() == f.index()).map(|(_, func)| func)?;
+                let func = self
+                    .ctx
+                    .module
+                    .functions
+                    .iter()
+                    .find(|(h, _)| h.index() == f.index())
+                    .map(|(_, func)| func)?;
                 let result = func.result.as_ref()?;
                 crate::jit::jtype_of(self.ctx.module, result.ty)
             }
-            Expression::ImageLoad { image, .. } => crate::jit::texture_result_ty(self.ctx.module, arena, *image),
+            Expression::ImageLoad { image, .. } => {
+                crate::jit::texture_result_ty(self.ctx.module, arena, *image)
+            }
             Expression::Load { pointer } => {
                 let pt = self.ty_of_expr(arena, *pointer)?;
                 match pt {
@@ -558,7 +688,11 @@ impl<'a> Evaluator<'a> {
             Expression::Binary { op, left, right } => {
                 let lt = self.ty_of_expr(arena, *left)?;
                 let rt = self.ty_of_expr(arena, *right)?;
-                let wider = if lt.lane_count() >= rt.lane_count() { lt } else { rt };
+                let wider = if lt.lane_count() >= rt.lane_count() {
+                    lt
+                } else {
+                    rt
+                };
                 use naga::ir::BinaryOperator::*;
                 match op {
                     Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
@@ -649,7 +783,11 @@ impl<'a> Evaluator<'a> {
         Some(v)
     }
 
-    fn eval_inner(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<Vec<DLane>> {
+    fn eval_inner(
+        &mut self,
+        arena: &Arena<Expression>,
+        h: Handle<Expression>,
+    ) -> Option<Vec<DLane>> {
         use naga::ir::{BinaryOperator, Literal, RelationalFunction, UnaryOperator};
         let module = self.ctx.module;
         let expr = &arena[h];
@@ -663,7 +801,9 @@ impl<'a> Evaluator<'a> {
                     Literal::I64(i) => (*i as f64, Lane::S64),
                     Literal::U64(u) => (*u as f64, Lane::U64),
                     Literal::Bool(b) => (*b as u32 as f64, Lane::Bool),
-                    Literal::F16(bits) => (crate::interp::half_to_f32(bits.to_bits()) as f64, Lane::F32),
+                    Literal::F16(bits) => {
+                        (crate::interp::half_to_f32(bits.to_bits()) as f64, Lane::F32)
+                    }
                     Literal::I16(i) => (*i as f64, Lane::S16),
                     Literal::U16(u) => (*u as f64, Lane::U16),
                     Literal::AbstractInt(i) => (*i as f64, Lane::S32),
@@ -677,7 +817,10 @@ impl<'a> Evaluator<'a> {
             }
             Expression::ZeroValue(ty) => {
                 let jt = crate::jit::jtype_of(module, *ty)?;
-                jt.lane_kinds().iter().map(|k| DLane::konst(*k, 0.0)).collect()
+                jt.lane_kinds()
+                    .iter()
+                    .map(|k| DLane::konst(*k, 0.0))
+                    .collect()
             }
             Expression::Compose { components, .. } => {
                 let mut out = Vec::new();
@@ -745,7 +888,11 @@ impl<'a> Evaluator<'a> {
                 };
                 vec![v[0]; n as usize]
             }
-            Expression::Swizzle { size, vector, pattern } => {
+            Expression::Swizzle {
+                size,
+                vector,
+                pattern,
+            } => {
                 let v = self.eval(arena, *vector)?;
                 let n = match size {
                     naga::ir::VectorSize::Bi => 2,
@@ -758,20 +905,37 @@ impl<'a> Evaluator<'a> {
                 }
                 out
             }
-            Expression::FunctionArgument(i) => self.frames.last().and_then(|f| f.arg_lanes.get(*i as usize).cloned())?,
-            Expression::LocalVariable(l) => match self.frames.last().and_then(|f| f.locals.get(&l.index()).cloned()) {
+            Expression::FunctionArgument(i) => self
+                .frames
+                .last()
+                .and_then(|f| f.arg_lanes.get(*i as usize).cloned())?,
+            Expression::LocalVariable(l) => match self
+                .frames
+                .last()
+                .and_then(|f| f.locals.get(&l.index()).cloned())
+            {
                 Some(v) => v,
                 None => return None,
             },
             Expression::GlobalVariable(g) => self.uniform_lanes(*g)?,
-            Expression::CallResult(f) => self.frames.last().and_then(|fr| fr.call_results.get(&f.index()).cloned())?,
+            Expression::CallResult(f) => self
+                .frames
+                .last()
+                .and_then(|fr| fr.call_results.get(&f.index()).cloned())?,
             Expression::ImageLoad { image, .. } => {
                 let result_ty = crate::jit::texture_result_ty(module, arena, *image)?;
                 let (lo, hi) = self.image_range(arena, *image)?;
                 result_ty
                     .lane_kinds()
                     .iter()
-                    .map(|k| DLane { lo, hi, dx: (-1e18, 1e18), dy: (-1e18, 1e18), konst: false, kind: *k })
+                    .map(|k| DLane {
+                        lo,
+                        hi,
+                        dx: (-1e18, 1e18),
+                        dy: (-1e18, 1e18),
+                        konst: false,
+                        kind: *k,
+                    })
                     .collect()
             }
             Expression::Load { pointer } => self.eval(arena, *pointer)?,
@@ -825,25 +989,35 @@ impl<'a> Evaluator<'a> {
                             let (lo, hi) = cmp_interval(*op, &x, &y);
                             let k = konst && lo == hi;
                             let jump = if k { (0.0, 0.0) } else { (-1.0, 1.0) };
-                            DLane { lo, hi, dx: jump, dy: jump, konst: k, kind: Lane::Bool }
+                            DLane {
+                                lo,
+                                hi,
+                                dx: jump,
+                                dy: jump,
+                                konst: k,
+                                kind: Lane::Bool,
+                            }
                         }
-                        BinaryOperator::And | BinaryOperator::InclusiveOr | BinaryOperator::ExclusiveOr | BinaryOperator::Modulo => return None,
+                        BinaryOperator::And
+                        | BinaryOperator::InclusiveOr
+                        | BinaryOperator::ExclusiveOr
+                        | BinaryOperator::Modulo => return None,
                         BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => return None,
                     };
                     out.push(d);
                 }
                 out
             }
-            Expression::Select { condition, accept, reject } => {
+            Expression::Select {
+                condition,
+                accept,
+                reject,
+            } => {
                 let cond = self.eval(arena, *condition)?;
                 let a = self.eval(arena, *accept)?;
                 let r = self.eval(arena, *reject)?;
                 if cond.len() == 1 && cond[0].konst {
-                    if cond[0].lo != 0.0 {
-                        a
-                    } else {
-                        r
-                    }
+                    if cond[0].lo != 0.0 { a } else { r }
                 } else if cond.iter().all(|c| c.konst) {
                     a.iter()
                         .zip(r.iter())
@@ -858,8 +1032,14 @@ impl<'a> Evaluator<'a> {
                                 DLane {
                                     lo: x.lo.min(y.lo),
                                     hi: x.hi.max(y.hi),
-                                    dx: (x.dx.0.min(y.dx.0).min(x.dx.1).min(y.dx.1), x.dx.0.max(y.dx.0).max(x.dx.1).max(y.dx.1)),
-                                    dy: (x.dy.0.min(y.dy.0).min(x.dy.1).min(y.dy.1), x.dy.0.max(y.dy.0).max(x.dy.1).max(y.dy.1)),
+                                    dx: (
+                                        x.dx.0.min(y.dx.0).min(x.dx.1).min(y.dx.1),
+                                        x.dx.0.max(y.dx.0).max(x.dx.1).max(y.dx.1),
+                                    ),
+                                    dy: (
+                                        x.dy.0.min(y.dy.0).min(x.dy.1).min(y.dy.1),
+                                        x.dy.0.max(y.dy.0).max(x.dy.1).max(y.dy.1),
+                                    ),
                                     konst: x.konst && y.konst && x.lo == y.lo && x.hi == y.hi,
                                     kind: x.kind,
                                 }
@@ -870,7 +1050,11 @@ impl<'a> Evaluator<'a> {
                     return None;
                 }
             }
-            Expression::Derivative { axis, ctrl: _, expr } => {
+            Expression::Derivative {
+                axis,
+                ctrl: _,
+                expr,
+            } => {
                 let v = self.eval(arena, *expr)?;
                 v.iter()
                     .map(|x| {
@@ -886,7 +1070,14 @@ impl<'a> Evaluator<'a> {
                         // bound so downstream fwidth uses cannot falsely
                         // certify (unless the operand is truly constant).
                         let big = if konst { (0.0, 0.0) } else { (-1e18, 1e18) };
-                        DLane { lo: dlo, hi: dhi, dx: big, dy: big, konst, kind: x.kind }
+                        DLane {
+                            lo: dlo,
+                            hi: dhi,
+                            dx: big,
+                            dy: big,
+                            konst,
+                            kind: x.kind,
+                        }
                     })
                     .collect()
             }
@@ -894,12 +1085,25 @@ impl<'a> Evaluator<'a> {
                 let v = self.eval(arena, *argument)?;
                 match fun {
                     RelationalFunction::All | RelationalFunction::Any => {
-                        vec![DLane { lo: 0.0, hi: 1.0, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: v.iter().all(|l| l.konst), kind: Lane::Bool }]
+                        vec![DLane {
+                            lo: 0.0,
+                            hi: 1.0,
+                            dx: (0.0, 0.0),
+                            dy: (0.0, 0.0),
+                            konst: v.iter().all(|l| l.konst),
+                            kind: Lane::Bool,
+                        }]
                     }
                     RelationalFunction::IsNan | RelationalFunction::IsInf => return None,
                 }
             }
-            Expression::Math { fun, arg, arg1, arg2, .. } => {
+            Expression::Math {
+                fun,
+                arg,
+                arg1,
+                arg2,
+                ..
+            } => {
                 let a = self.eval(arena, *arg)?;
                 let b = match arg1 {
                     Some(h) => Some(self.eval(arena, *h)?),
@@ -914,9 +1118,7 @@ impl<'a> Evaluator<'a> {
             Expression::As { expr, target } => {
                 let v = self.eval(arena, *expr)?;
                 let kind = Lane::from_scalar(target)?;
-                v.iter()
-                    .map(|x| DLane { kind, ..*x })
-                    .collect()
+                v.iter().map(|x| DLane { kind, ..*x }).collect()
             }
             Expression::Bitcast { .. } => return None,
             _ => return None,
@@ -924,7 +1126,13 @@ impl<'a> Evaluator<'a> {
         Some(out)
     }
 
-    fn eval_math(&mut self, fun: MathFunction, a: Vec<DLane>, b: Option<Vec<DLane>>, c: Option<Vec<DLane>>) -> Option<Vec<DLane>> {
+    fn eval_math(
+        &mut self,
+        fun: MathFunction,
+        a: Vec<DLane>,
+        b: Option<Vec<DLane>>,
+        c: Option<Vec<DLane>>,
+    ) -> Option<Vec<DLane>> {
         use MathFunction::*;
         match fun {
             Abs => Some(a.iter().map(mabs).collect()),
@@ -941,9 +1149,13 @@ impl<'a> Evaluator<'a> {
                         iv(x.lo.max(y.lo), x.hi.max(y.hi))
                     };
                     let konst = if fun == Min {
-                        (x.konst && y.konst) || (x.konst && x.hi <= y.lo) || (y.konst && y.hi <= x.lo)
+                        (x.konst && y.konst)
+                            || (x.konst && x.hi <= y.lo)
+                            || (y.konst && y.hi <= x.lo)
                     } else {
-                        (x.konst && y.konst) || (x.konst && x.lo >= y.hi) || (y.konst && y.lo >= x.hi)
+                        (x.konst && y.konst)
+                            || (x.konst && x.lo >= y.hi)
+                            || (y.konst && y.lo >= x.hi)
                     };
                     // Branch-aware derivative bounds: when one operand always
                     // wins, the derivative is exactly that operand's.
@@ -953,11 +1165,24 @@ impl<'a> Evaluator<'a> {
                         Max if x.lo >= y.hi => (x.dx, x.dy),
                         Max if y.lo >= x.hi => (y.dx, y.dy),
                         _ => (
-                            (x.dx.0.min(y.dx.0).min(x.dx.1).min(y.dx.1), x.dx.0.max(y.dx.0).max(x.dx.1).max(y.dx.1)),
-                            (x.dy.0.min(y.dy.0).min(x.dy.1).min(y.dy.1), x.dy.0.max(y.dy.0).max(x.dy.1).max(y.dy.1)),
+                            (
+                                x.dx.0.min(y.dx.0).min(x.dx.1).min(y.dx.1),
+                                x.dx.0.max(y.dx.0).max(x.dx.1).max(y.dx.1),
+                            ),
+                            (
+                                x.dy.0.min(y.dy.0).min(x.dy.1).min(y.dy.1),
+                                x.dy.0.max(y.dy.0).max(x.dy.1).max(y.dy.1),
+                            ),
                         ),
                     };
-                    out.push(DLane { lo, hi, dx, dy, konst, kind: x.kind });
+                    out.push(DLane {
+                        lo,
+                        hi,
+                        dx,
+                        dy,
+                        konst,
+                        kind: x.kind,
+                    });
                 }
                 Some(out)
             }
@@ -979,8 +1204,14 @@ impl<'a> Evaluator<'a> {
                     out.push(DLane {
                         lo,
                         hi,
-                        dx: (x.dx.0.min(lo_v.dx.0).min(hi_v.dx.0), x.dx.1.max(lo_v.dx.1).max(hi_v.dx.1)),
-                        dy: (x.dy.0.min(lo_v.dy.0).min(hi_v.dy.0), x.dy.1.max(lo_v.dy.1).max(hi_v.dy.1)),
+                        dx: (
+                            x.dx.0.min(lo_v.dx.0).min(hi_v.dx.0),
+                            x.dx.1.max(lo_v.dx.1).max(hi_v.dx.1),
+                        ),
+                        dy: (
+                            x.dy.0.min(lo_v.dy.0).min(hi_v.dy.0),
+                            x.dy.1.max(lo_v.dy.1).max(hi_v.dy.1),
+                        ),
                         konst,
                         kind: x.kind,
                     });
@@ -1056,7 +1287,11 @@ impl<'a> Evaluator<'a> {
                 let mut bx = 0.0f64;
                 let mut by = 0.0f64;
                 for v in &a {
-                    let term_lo = if v.lo <= 0.0 && v.hi >= 0.0 { 0.0 } else { v.lo.abs().min(v.hi.abs()).powi(2) };
+                    let term_lo = if v.lo <= 0.0 && v.hi >= 0.0 {
+                        0.0
+                    } else {
+                        v.lo.abs().min(v.hi.abs()).powi(2)
+                    };
                     let term_hi = v.lo.abs().max(v.hi.abs()).powi(2);
                     slo += term_lo;
                     shi += term_hi;
@@ -1099,7 +1334,12 @@ impl<'a> Evaluator<'a> {
                 let bv = b?;
                 let mut acc = DLane::konst(a.first().map(|v| v.kind).unwrap_or(Lane::F32), 0.0);
                 for (x, y) in a.iter().zip(bv.iter()) {
-                    acc = madd(&acc, &mmul(x, y, x.kind, x.konst && y.konst), x.kind, acc.konst && x.konst && y.konst);
+                    acc = madd(
+                        &acc,
+                        &mmul(x, y, x.kind, x.konst && y.konst),
+                        x.kind,
+                        acc.konst && x.konst && y.konst,
+                    );
                 }
                 Some(vec![acc])
             }
@@ -1112,7 +1352,14 @@ impl<'a> Evaluator<'a> {
                     let x = if a.len() == 1 { a[0] } else { a[i] };
                     let y = if bv.len() == 1 { bv[0] } else { bv[i] };
                     let z = if cv.len() == 1 { cv[0] } else { cv[i] };
-                    let omz = DLane { lo: 1.0 - z.hi, hi: 1.0 - z.lo, dx: (-z.dx.1, -z.dx.0), dy: (-z.dy.1, -z.dy.0), konst: z.konst, kind: z.kind };
+                    let omz = DLane {
+                        lo: 1.0 - z.hi,
+                        hi: 1.0 - z.lo,
+                        dx: (-z.dx.1, -z.dx.0),
+                        dy: (-z.dy.1, -z.dy.0),
+                        konst: z.konst,
+                        kind: z.kind,
+                    };
                     let term1 = mmul(&x, &omz, x.kind, x.konst && z.konst);
                     let term2 = mmul(&y, &z, x.kind, y.konst && z.konst);
                     out.push(madd(&term1, &term2, x.kind, term1.konst && term2.konst));
@@ -1147,7 +1394,14 @@ impl<'a> Evaluator<'a> {
                     };
                     match konst_val {
                         Some(v) => out.push(DLane::konst(x.kind, v)),
-                        None => out.push(DLane { lo: 0.0, hi: 1.0, dx: (-1.0, 1.0), dy: (-1.0, 1.0), konst: false, kind: x.kind }),
+                        None => out.push(DLane {
+                            lo: 0.0,
+                            hi: 1.0,
+                            dx: (-1.0, 1.0),
+                            dy: (-1.0, 1.0),
+                            konst: false,
+                            kind: x.kind,
+                        }),
                     }
                 }
                 Some(out)
@@ -1161,12 +1415,20 @@ fn shape_with_lane(ty: &crate::jit::JType, lane: Lane) -> crate::jit::JType {
     match ty {
         crate::jit::JType::Scalar(_) => crate::jit::JType::Scalar(lane),
         crate::jit::JType::Vector(n, _) => crate::jit::JType::Vector(*n, lane),
-        crate::jit::JType::Matrix { cols, rows, .. } => crate::jit::JType::Matrix { cols: *cols, rows: *rows, lane },
+        crate::jit::JType::Matrix { cols, rows, .. } => crate::jit::JType::Matrix {
+            cols: *cols,
+            rows: *rows,
+            lane,
+        },
         other => other.clone(),
     }
 }
 
-fn math_result_shape(fun: MathFunction, a: &crate::jit::JType, b: Option<crate::jit::JType>) -> crate::jit::JType {
+fn math_result_shape(
+    fun: MathFunction,
+    a: &crate::jit::JType,
+    b: Option<crate::jit::JType>,
+) -> crate::jit::JType {
     use MathFunction::*;
     let a_lane = a.lane_kinds().first().copied().unwrap_or(Lane::F32);
     match fun {
@@ -1180,23 +1442,34 @@ fn math_result_shape(fun: MathFunction, a: &crate::jit::JType, b: Option<crate::
                 Some(crate::jit::JType::Vector(n, _)) => *n,
                 _ => 1,
             };
-            crate::jit::JType::Matrix { cols, rows, lane: a_lane }
+            crate::jit::JType::Matrix {
+                cols,
+                rows,
+                lane: a_lane,
+            }
         }
         Transpose => match a {
-            crate::jit::JType::Matrix { cols, rows, lane } => crate::jit::JType::Matrix { cols: *rows, rows: *cols, lane: *lane },
+            crate::jit::JType::Matrix { cols, rows, lane } => crate::jit::JType::Matrix {
+                cols: *rows,
+                rows: *cols,
+                lane: *lane,
+            },
             _ => a.clone(),
         },
         Modf => crate::jit::JType::Struct(vec![a.clone(), a.clone()]),
         Frexp => crate::jit::JType::Struct(vec![a.clone(), shape_with_lane(a, Lane::S32)]),
-        Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float | Pack4xU8 | Pack4xU8Clamp => {
-            crate::jit::JType::Scalar(Lane::U32)
-        }
+        Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float | Pack4xU8
+        | Pack4xU8Clamp => crate::jit::JType::Scalar(Lane::U32),
         Pack4xI8 | Pack4xI8Clamp => crate::jit::JType::Scalar(Lane::S32),
         Unpack4x8snorm | Unpack4x8unorm => crate::jit::JType::Vector(4, Lane::F32),
-        Unpack2x16snorm | Unpack2x16unorm | Unpack2x16float => crate::jit::JType::Vector(2, Lane::F32),
+        Unpack2x16snorm | Unpack2x16unorm | Unpack2x16float => {
+            crate::jit::JType::Vector(2, Lane::F32)
+        }
         Unpack4xI8 => crate::jit::JType::Vector(4, Lane::S32),
         Unpack4xU8 => crate::jit::JType::Vector(4, Lane::U32),
-        CountTrailingZeros | CountLeadingZeros | CountOneBits | ReverseBits => shape_with_lane(a, Lane::U32),
+        CountTrailingZeros | CountLeadingZeros | CountOneBits | ReverseBits => {
+            shape_with_lane(a, Lane::U32)
+        }
         FirstTrailingBit | FirstLeadingBit => shape_with_lane(a, Lane::S32),
         _ => a.clone(),
     }
@@ -1205,8 +1478,14 @@ fn math_result_shape(fun: MathFunction, a: &crate::jit::JType, b: Option<crate::
 fn cmp_interval(op: naga::ir::BinaryOperator, x: &DLane, y: &DLane) -> (f64, f64) {
     use naga::ir::BinaryOperator::*;
     let (certain_true, certain_false) = match op {
-        Equal => (x.lo == x.hi && y.lo == y.hi && x.lo == y.lo, x.hi < y.lo || y.hi < x.lo),
-        NotEqual => (x.hi < y.lo || y.hi < x.lo, x.lo == x.hi && y.lo == y.hi && x.lo == y.lo),
+        Equal => (
+            x.lo == x.hi && y.lo == y.hi && x.lo == y.lo,
+            x.hi < y.lo || y.hi < x.lo,
+        ),
+        NotEqual => (
+            x.hi < y.lo || y.hi < x.lo,
+            x.lo == x.hi && y.lo == y.hi && x.lo == y.lo,
+        ),
         Less => (x.hi < y.lo, x.lo >= y.hi),
         LessEqual => (x.hi <= y.lo, x.lo > y.hi),
         Greater => (x.lo > y.hi, x.hi <= y.lo),
@@ -1241,7 +1520,9 @@ pub fn interval_scan_ok(module: &naga::Module, entry_idx: usize) -> bool {
             | Expression::AtomicResult { .. }
             | Expression::WorkGroupUniformLoadResult { .. }
             | Expression::Bitcast { .. } => false,
-            Expression::GlobalVariable(g) => module.global_variables[*g].space == naga::ir::AddressSpace::Uniform,
+            Expression::GlobalVariable(g) => {
+                module.global_variables[*g].space == naga::ir::AddressSpace::Uniform
+            }
             _ => true,
         })
     }
@@ -1260,18 +1541,27 @@ pub fn interval_scan_ok(module: &naga::Module, entry_idx: usize) -> bool {
     for arg in &entry.function.arguments {
         fn binding_ok(b: &Binding) -> bool {
             match b {
-                Binding::BuiltIn(BuiltIn::Barycentric { .. }) | Binding::BuiltIn(BuiltIn::PointCoord) | Binding::BuiltIn(BuiltIn::LocalInvocationId) | Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => false,
+                Binding::BuiltIn(BuiltIn::Barycentric { .. })
+                | Binding::BuiltIn(BuiltIn::PointCoord)
+                | Binding::BuiltIn(BuiltIn::LocalInvocationId)
+                | Binding::BuiltIn(BuiltIn::LocalInvocationIndex) => false,
                 _ => true,
             }
         }
-        fn walk_ty(module: &naga::Module, ty: Handle<naga::ir::Type>, binding: Option<&Binding>) -> bool {
+        fn walk_ty(
+            module: &naga::Module,
+            ty: Handle<naga::ir::Type>,
+            binding: Option<&Binding>,
+        ) -> bool {
             if let Some(b) = binding {
                 if !binding_ok(b) {
                     return false;
                 }
             }
             if let TypeInner::Struct { members, .. } = &module.types[ty].inner {
-                return members.iter().all(|m| walk_ty(module, m.ty, m.binding.as_ref()));
+                return members
+                    .iter()
+                    .all(|m| walk_ty(module, m.ty, m.binding.as_ref()));
             }
             true
         }

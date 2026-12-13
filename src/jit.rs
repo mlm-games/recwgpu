@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cranelift::codegen::ir::{AbiParam, Block, BlockArg, Function, Signature, StackSlot, Type};
 use cranelift::codegen::Context;
+use cranelift::codegen::ir::{AbiParam, Block, BlockArg, Function, Signature, StackSlot, Type};
 use cranelift::frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift::prelude::{types, MemFlags, Value};
+use cranelift::prelude::{MemFlags, Value, types};
 use cranelift_control::ControlPlane;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
@@ -12,7 +12,7 @@ use cranelift_module::{Linkage, Module};
 use naga::ir::{ArraySize, Expression, ScalarKind, TypeInner, VectorSize};
 use naga::{Arena, Handle, Module as NagaModule};
 
-use crate::interp::{half_to_f32, CaptureKey, Val};
+use crate::interp::{CaptureKey, Val, half_to_f32};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane {
@@ -165,7 +165,11 @@ pub(crate) fn jtype_of(module: &NagaModule, ty: Handle<naga::ir::Type>) -> Optio
             };
             Some(JType::Vector(n, Lane::from_scalar(scalar)?))
         }
-        TypeInner::Matrix { columns, rows, scalar } => {
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
             let cn = match columns {
                 VectorSize::Bi => 2,
                 VectorSize::Tri => 3,
@@ -176,7 +180,11 @@ pub(crate) fn jtype_of(module: &NagaModule, ty: Handle<naga::ir::Type>) -> Optio
                 VectorSize::Tri => 3,
                 VectorSize::Quad => 4,
             };
-            Some(JType::Matrix { cols: cn, rows: rn, lane: Lane::from_scalar(scalar)? })
+            Some(JType::Matrix {
+                cols: cn,
+                rows: rn,
+                lane: Lane::from_scalar(scalar)?,
+            })
         }
         TypeInner::Struct { members, .. } => {
             let mut out = Vec::with_capacity(members.len());
@@ -186,10 +194,14 @@ pub(crate) fn jtype_of(module: &NagaModule, ty: Handle<naga::ir::Type>) -> Optio
             Some(JType::Struct(out))
         }
         TypeInner::Array { base, size, .. } => match size {
-            ArraySize::Constant(n) => Some(JType::Array(Box::new(jtype_of(module, *base)?), n.get())),
+            ArraySize::Constant(n) => {
+                Some(JType::Array(Box::new(jtype_of(module, *base)?), n.get()))
+            }
             ArraySize::Dynamic | ArraySize::Pending(_) => None,
         },
-        TypeInner::Pointer { base, .. } => Some(JType::Pointer(Box::new(pointee_jtype(module, *base)?))),
+        TypeInner::Pointer { base, .. } => {
+            Some(JType::Pointer(Box::new(pointee_jtype(module, *base)?)))
+        }
         TypeInner::ValuePointer { size, scalar, .. } => {
             let lane = Lane::from_scalar(scalar)?;
             let inner = match size {
@@ -425,7 +437,11 @@ pub(crate) fn slots_to_val(slots: &[u64], ty: &JType) -> Val {
                     *pos += 1;
                     elems.push(scalar(slot, *lane));
                 }
-                Val::Mat { cols: *cols, rows: *rows, elems }
+                Val::Mat {
+                    cols: *cols,
+                    rows: *rows,
+                    elems,
+                }
             }
             JType::Struct(members) => {
                 let mut fields = Vec::with_capacity(members.len());
@@ -466,8 +482,16 @@ impl std::fmt::Debug for CompiledEntry {
 
 #[derive(Clone, Debug)]
 pub enum OutputSlot {
-    Color { location: u32, second: bool, offset: usize, lanes: Vec<Lane> },
-    FragDepth { offset: usize, lane: Lane },
+    Color {
+        location: u32,
+        second: bool,
+        offset: usize,
+        lanes: Vec<Lane>,
+    },
+    FragDepth {
+        offset: usize,
+        lane: Lane,
+    },
 }
 
 pub struct JitOutcome {
@@ -619,7 +643,10 @@ impl CompiledEntry {
         let use_neighbour = deriv.is_some() as u64;
         in_packet[pos] = use_neighbour;
         let killed = self.run_jit(in_packet, out_packet);
-        let result = self.result_ty.as_ref().map(|ty| slots_to_val(&out_packet, ty));
+        let result = self
+            .result_ty
+            .as_ref()
+            .map(|ty| slots_to_val(&out_packet, ty));
         let mut captures: Vec<(CaptureKey, Val)> = Vec::with_capacity(self.captures.len());
         let mut cpos = self.result_lanes;
         for (i, spec) in self.captures.iter().enumerate() {
@@ -639,7 +666,11 @@ impl CompiledEntry {
     }
 
     pub fn run_jit_capture(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
-        let ptr = if self.capture_func_ptr != 0 { self.capture_func_ptr } else { self.func_ptr };
+        let ptr = if self.capture_func_ptr != 0 {
+            self.capture_func_ptr
+        } else {
+            self.func_ptr
+        };
         let f: JitFn = unsafe { std::mem::transmute(ptr) };
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
     }
@@ -692,7 +723,11 @@ impl CompiledEntry {
     }
 
     pub fn run_batch4_capture(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
-        let ptr = if self.capture_func_ptr != 0 { self.capture_func_ptr } else { self.batch_func_ptr };
+        let ptr = if self.capture_func_ptr != 0 {
+            self.capture_func_ptr
+        } else {
+            self.batch_func_ptr
+        };
         if ptr == 0 {
             return false;
         }
@@ -706,11 +741,22 @@ impl CompiledEntry {
             (w >> ((px % 2) * 32)) & 0xffff_ffff
         }
         let mut outcomes: Vec<JitOutcome> = (0..4)
-            .map(|_| JitOutcome { killed: false, colors: Vec::new(), second: Vec::new(), frag_depth: None, captures: Vec::new() })
+            .map(|_| JitOutcome {
+                killed: false,
+                colors: Vec::new(),
+                second: Vec::new(),
+                frag_depth: None,
+                captures: Vec::new(),
+            })
             .collect();
         for slot in &self.outputs {
             match slot {
-                OutputSlot::Color { location, second: is_second, offset, lanes } => {
+                OutputSlot::Color {
+                    location,
+                    second: is_second,
+                    offset,
+                    lanes,
+                } => {
                     for px in 0..4 {
                         let mut c = [0.0f32, 0.0, 0.0, 1.0];
                         for (i, lane) in lanes.iter().enumerate() {
@@ -727,7 +773,8 @@ impl CompiledEntry {
                 }
                 OutputSlot::FragDepth { offset, lane } => {
                     for px in 0..4 {
-                        outcomes[px].frag_depth = Some(slot_as_f32(batch_word(out_packet, *offset, px), *lane));
+                        outcomes[px].frag_depth =
+                            Some(slot_as_f32(batch_word(out_packet, *offset, px), *lane));
                     }
                 }
             }
@@ -735,7 +782,9 @@ impl CompiledEntry {
         let mut cpos = self.result_lanes;
         for (si, spec) in self.captures.iter().enumerate() {
             for px in 0..4 {
-                let words: Vec<u64> = (0..spec.ty.lane_count()).map(|i| batch_word(out_packet, cpos + i, px)).collect();
+                let words: Vec<u64> = (0..spec.ty.lane_count())
+                    .map(|i| batch_word(out_packet, cpos + i, px))
+                    .collect();
                 let val = slots_to_val(&words, &spec.ty);
                 outcomes[px].captures.push((spec.key, val));
             }
@@ -750,11 +799,20 @@ impl CompiledEntry {
         }
     }
 
-    pub fn snapshot_uniforms(&self, module: &NagaModule, bindings: &crate::interp::Bindings) -> (usize, Vec<u64>) {
+    pub fn snapshot_uniforms(
+        &self,
+        module: &NagaModule,
+        bindings: &crate::interp::Bindings,
+    ) -> (usize, Vec<u64>) {
         if self.uniform_regions.is_empty() {
             return (0, Vec::new());
         }
-        let base = self.uniform_regions.iter().map(|r| r.slot_offset).min().unwrap_or(0);
+        let base = self
+            .uniform_regions
+            .iter()
+            .map(|r| r.slot_offset)
+            .min()
+            .unwrap_or(0);
         let end = self
             .uniform_regions
             .iter()
@@ -763,7 +821,9 @@ impl CompiledEntry {
             .unwrap_or(base);
         let mut words = vec![0u64; end - base];
         for region in &self.uniform_regions {
-            let Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) = bindings.get(region.group, region.binding) else {
+            let Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) =
+                bindings.get(region.group, region.binding)
+            else {
                 continue;
             };
             let backing = crate::interp::Backing::Buffer(buffer.clone(), *offset);
@@ -846,11 +906,19 @@ impl CompiledEntry {
         let mut frag_depth: Option<f32> = None;
         for slot in &self.outputs {
             match slot {
-                OutputSlot::Color { location, second: is_second, offset, lanes } => {
+                OutputSlot::Color {
+                    location,
+                    second: is_second,
+                    offset,
+                    lanes,
+                } => {
                     let mut c = [0.0f32, 0.0, 0.0, 1.0];
                     for (i, lane) in lanes.iter().enumerate() {
                         if i < 4 {
-                            c[i] = slot_as_f32(out_packet.get(offset + i).copied().unwrap_or(0), *lane);
+                            c[i] = slot_as_f32(
+                                out_packet.get(offset + i).copied().unwrap_or(0),
+                                *lane,
+                            );
                         }
                     }
                     if *is_second {
@@ -860,7 +928,10 @@ impl CompiledEntry {
                     }
                 }
                 OutputSlot::FragDepth { offset, lane } => {
-                    frag_depth = Some(slot_as_f32(out_packet.get(*offset).copied().unwrap_or(0), *lane));
+                    frag_depth = Some(slot_as_f32(
+                        out_packet.get(*offset).copied().unwrap_or(0),
+                        *lane,
+                    ));
                 }
             }
         }
@@ -871,7 +942,13 @@ impl CompiledEntry {
             captures.push((spec.key, v));
             cpos += self.capture_lanes[i];
         }
-        JitOutcome { killed: false, colors, second, frag_depth, captures }
+        JitOutcome {
+            killed: false,
+            colors,
+            second,
+            frag_depth,
+            captures,
+        }
     }
 
     pub fn outputs(&self) -> &[OutputSlot] {
@@ -889,7 +966,11 @@ fn collect_outputs(
 ) {
     if let Some(b) = binding {
         match b {
-            naga::ir::Binding::Location { location, blend_src, .. } => {
+            naga::ir::Binding::Location {
+                location,
+                blend_src,
+                ..
+            } => {
                 out.push(OutputSlot::Color {
                     location: *location,
                     second: *blend_src == Some(1),
@@ -1011,7 +1092,6 @@ const LIBM_F64_UNARY: &[(&str, unsafe extern "C" fn(f64) -> f64)] = &[
     ("trunc", trunc),
 ];
 
-
 use cranelift::prelude::*;
 
 const PACKET_SIG_PARAMS: [Type; 2] = [types::I64, types::I64];
@@ -1063,7 +1143,12 @@ struct Compiler<'m> {
 }
 
 impl<'m> Compiler<'m> {
-    fn libcall_ref(&mut self, jit: &mut JITModule, func: &mut Function, name: &'static str) -> cranelift::codegen::ir::FuncRef {
+    fn libcall_ref(
+        &mut self,
+        jit: &mut JITModule,
+        func: &mut Function,
+        name: &'static str,
+    ) -> cranelift::codegen::ir::FuncRef {
         let id = self.libcalls[name];
         jit.declare_func_in_func(id, func)
     }
@@ -1177,7 +1262,9 @@ fn convert_lane(b: &mut FunctionBuilder, v: Value, from: Lane, to: Lane) -> Valu
     if to.is_float() {
         return match to {
             Lane::F32 => match from {
-                Lane::S8 | Lane::S16 | Lane::S32 | Lane::S64 | Lane::Bool => b.ins().fcvt_from_sint(types::F32, v),
+                Lane::S8 | Lane::S16 | Lane::S32 | Lane::S64 | Lane::Bool => {
+                    b.ins().fcvt_from_sint(types::F32, v)
+                }
                 _ => b.ins().fcvt_from_uint(types::F32, v),
             },
             _ => to_f64(b, v, from),
@@ -1215,11 +1302,19 @@ fn make_bool(b: &mut FunctionBuilder, i8val: Value) -> Value {
     b.ins().uextend(types::I32, i8val)
 }
 
-fn int_min_guard<const DIV: bool>(b: &mut FunctionBuilder, lane: Lane, x: Value, y: Value, result: Value) -> Value {
+fn int_min_guard<const DIV: bool>(
+    b: &mut FunctionBuilder,
+    lane: Lane,
+    x: Value,
+    y: Value,
+    result: Value,
+) -> Value {
     if lane.width_bits() >= 64 {
         return result;
     }
-    let minv = b.ins().iconst(lane.crtype(), if DIV { i64::MIN } else { 0 });
+    let minv = b
+        .ins()
+        .iconst(lane.crtype(), if DIV { i64::MIN } else { 0 });
     let is_min_signed = lane.is_signed_int();
     if !is_min_signed {
         return result;
@@ -1228,7 +1323,11 @@ fn int_min_guard<const DIV: bool>(b: &mut FunctionBuilder, lane: Lane, x: Value,
     let c1 = b.ins().icmp(IntCC::Equal, x, minv);
     let c2 = b.ins().icmp(IntCC::Equal, y, minus_one);
     let both = b.ins().band(c1, c2);
-    let overflow_val = if DIV { x } else { b.ins().iconst(lane.crtype(), 0) };
+    let overflow_val = if DIV {
+        x
+    } else {
+        b.ins().iconst(lane.crtype(), 0)
+    };
     b.ins().select(both, overflow_val, result)
 }
 
@@ -1276,7 +1375,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             .iter()
             .map(|l| lane_zero(&mut self.builder, *l))
             .collect();
-        JVal { ty: ty.clone(), lanes }
+        JVal {
+            ty: ty.clone(),
+            lanes,
+        }
     }
 
     fn ty_of(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<JType> {
@@ -1331,7 +1433,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 match &bt {
                     JType::Struct(members) => members.get(*index as usize)?.clone(),
                     JType::Pointer(inner) => match &**inner {
-                        JType::Struct(members) => JType::Pointer(Box::new(members.get(*index as usize)?.clone())),
+                        JType::Struct(members) => {
+                            JType::Pointer(Box::new(members.get(*index as usize)?.clone()))
+                        }
                         _ => elem_type(&bt)?,
                     },
                     _ => elem_type(&bt)?,
@@ -1406,7 +1510,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     MathFunction::Length | MathFunction::Distance | MathFunction::Determinant => {
                         at.scalar_lane().map(JType::Scalar)?
                     }
-                    MathFunction::Normalize | MathFunction::FaceForward | MathFunction::Reflect | MathFunction::Refract => at,
+                    MathFunction::Normalize
+                    | MathFunction::FaceForward
+                    | MathFunction::Reflect
+                    | MathFunction::Refract => at,
                     MathFunction::Outer => {
                         let bt = self.ty_of(arena, (*arg1)?)?;
                         let al = at.scalar_lane()?;
@@ -1423,10 +1530,18 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         if let JType::Scalar(_) = &bt {
                             ac = 1;
                         }
-                        JType::Matrix { cols: ac, rows: ar, lane: al }
+                        JType::Matrix {
+                            cols: ac,
+                            rows: ar,
+                            lane: al,
+                        }
                     }
                     MathFunction::Transpose => match &at {
-                        JType::Matrix { cols, rows, lane } => JType::Matrix { cols: *rows, rows: *cols, lane: *lane },
+                        JType::Matrix { cols, rows, lane } => JType::Matrix {
+                            cols: *rows,
+                            rows: *cols,
+                            lane: *lane,
+                        },
                         _ => at,
                     },
                     MathFunction::Modf => JType::Struct(vec![at.clone(), at]),
@@ -1440,18 +1555,24 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     | MathFunction::Pack2x16snorm
                     | MathFunction::Pack2x16unorm
                     | MathFunction::Pack2x16float => JType::Scalar(Lane::U32),
-                    MathFunction::Pack4xI8 | MathFunction::Pack4xI8Clamp => JType::Scalar(Lane::S32),
-                    MathFunction::Unpack4x8snorm | MathFunction::Unpack4x8unorm | MathFunction::Unpack2x16float => {
-                        JType::Vector(4, Lane::F32)
+                    MathFunction::Pack4xI8 | MathFunction::Pack4xI8Clamp => {
+                        JType::Scalar(Lane::S32)
                     }
-                    MathFunction::Unpack2x16snorm | MathFunction::Unpack2x16unorm => JType::Vector(2, Lane::F32),
+                    MathFunction::Unpack4x8snorm
+                    | MathFunction::Unpack4x8unorm
+                    | MathFunction::Unpack2x16float => JType::Vector(4, Lane::F32),
+                    MathFunction::Unpack2x16snorm | MathFunction::Unpack2x16unorm => {
+                        JType::Vector(2, Lane::F32)
+                    }
                     MathFunction::Unpack4xI8 => JType::Vector(4, Lane::S32),
                     MathFunction::Unpack4xU8 => JType::Vector(4, Lane::U32),
                     MathFunction::CountTrailingZeros
                     | MathFunction::CountLeadingZeros
                     | MathFunction::CountOneBits
                     | MathFunction::ReverseBits => shape_with_lane(&at, Lane::U32),
-                    MathFunction::FirstTrailingBit | MathFunction::FirstLeadingBit => shape_with_lane(&at, Lane::S32),
+                    MathFunction::FirstTrailingBit | MathFunction::FirstLeadingBit => {
+                        shape_with_lane(&at, Lane::S32)
+                    }
                     MathFunction::Step => {
                         let lane = at.scalar_lane()?;
                         if !lane.is_float() {
@@ -1483,7 +1604,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             },
             Expression::CallResult(f) => self.call_result_tys.get(&f.index())?.clone(),
             Expression::GlobalVariable(g) => {
-                if let Some(region) = self.comp.uniform_by_handle.get(&g.index()).and_then(|i| self.comp.uniform_regions.get(*i)) {
+                if let Some(region) = self
+                    .comp
+                    .uniform_by_handle
+                    .get(&g.index())
+                    .and_then(|i| self.comp.uniform_regions.get(*i))
+                {
                     JType::Pointer(Box::new(region.pointee.clone()))
                 } else if self.comp.handle_by_handle.contains_key(&g.index()) {
                     JType::Scalar(Lane::U64)
@@ -1507,7 +1633,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 }
 
-fn image_dim_of(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<naga::ir::ImageDimension> {
+fn image_dim_of(
+    module: &NagaModule,
+    arena: &Arena<Expression>,
+    image_h: Handle<Expression>,
+) -> Option<naga::ir::ImageDimension> {
     let g = match &arena[image_h] {
         Expression::GlobalVariable(g) => *g,
         _ => return None,
@@ -1520,7 +1650,11 @@ fn image_dim_of(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<
     }
 }
 
-pub(crate) fn texture_result_ty(module: &NagaModule, arena: &Arena<Expression>, image_h: Handle<Expression>) -> Option<JType> {
+pub(crate) fn texture_result_ty(
+    module: &NagaModule,
+    arena: &Arena<Expression>,
+    image_h: Handle<Expression>,
+) -> Option<JType> {
     let g = match &arena[image_h] {
         Expression::GlobalVariable(g) => *g,
         _ => return None,
@@ -1550,7 +1684,9 @@ pub(crate) fn elem_type(bt: &JType) -> Option<JType> {
         JType::Pointer(inner) => match &**inner {
             JType::Array(elem, _) => Some(JType::Pointer(elem.clone())),
             JType::Vector(_, lane) => Some(JType::Pointer(Box::new(JType::Scalar(*lane)))),
-            JType::Matrix { rows, lane, .. } => Some(JType::Pointer(Box::new(JType::Vector(*rows, *lane)))),
+            JType::Matrix { rows, lane, .. } => {
+                Some(JType::Pointer(Box::new(JType::Vector(*rows, *lane))))
+            }
             JType::Scalar(_) => Some(bt.clone()),
             JType::Struct(_) => None,
             other => Some(JType::Pointer(Box::new(other.clone()))),
@@ -1564,7 +1700,11 @@ pub(crate) fn elem_type(bt: &JType) -> Option<JType> {
 }
 
 fn bool_shape(a: &JType, b: &JType) -> Option<JType> {
-    let shape = if a.lane_count() >= b.lane_count() { a } else { b };
+    let shape = if a.lane_count() >= b.lane_count() {
+        a
+    } else {
+        b
+    };
     Some(shape_with_lane(shape, Lane::Bool))
 }
 
@@ -1576,7 +1716,11 @@ fn shape_with_lane(ty: &JType, lane: Lane) -> JType {
     match ty {
         JType::Scalar(_) => JType::Scalar(lane),
         JType::Vector(n, _) => JType::Vector(*n, lane),
-        JType::Matrix { cols, rows, .. } => JType::Matrix { cols: *cols, rows: *rows, lane },
+        JType::Matrix { cols, rows, .. } => JType::Matrix {
+            cols: *cols,
+            rows: *rows,
+            lane,
+        },
         other => other.clone(),
     }
 }
@@ -1588,7 +1732,6 @@ fn result_shape(a: &JType, b: &JType) -> JType {
         b.clone()
     }
 }
-
 
 impl<'a, 'm> FnTranslator<'a, 'm> {
     fn lz(&mut self, lane: Lane) -> Value {
@@ -1604,7 +1747,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     fn ld(&mut self, addr: Value, off: u32, lane: Lane) -> Value {
         if self.batch {
             let vt = lane.batch_type().expect("batch lane");
-            self.builder.ins().load(vt, MemFlags::new(), addr, (off * 4) as i32)
+            self.builder
+                .ins()
+                .load(vt, MemFlags::new(), addr, (off * 4) as i32)
         } else {
             load_lane(&mut self.builder, addr, off, lane)
         }
@@ -1612,7 +1757,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
 
     fn st(&mut self, addr: Value, off: u32, lane: Lane, val: Value) {
         if self.batch {
-            self.builder.ins().store(MemFlags::new(), val, addr, (off * 4) as i32);
+            self.builder
+                .ins()
+                .store(MemFlags::new(), val, addr, (off * 4) as i32);
         } else {
             store_lane(&mut self.builder, addr, off, lane, val);
         }
@@ -1634,8 +1781,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 
     fn extract_jval(&mut self, v: &JVal, px: u8) -> JVal {
-        let lanes = v.lanes.iter().map(|x| self.builder.ins().extractlane(*x, px)).collect();
-        JVal { ty: v.ty.clone(), lanes }
+        let lanes = v
+            .lanes
+            .iter()
+            .map(|x| self.builder.ins().extractlane(*x, px))
+            .collect();
+        JVal {
+            ty: v.ty.clone(),
+            lanes,
+        }
     }
 
     fn insert_jval(&mut self, ty: &JType, parts: &[JVal]) -> JVal {
@@ -1648,7 +1802,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             }
             lanes.push(acc);
         }
-        JVal { ty: ty.clone(), lanes }
+        JVal {
+            ty: ty.clone(),
+            lanes,
+        }
     }
 
     fn zero_lanes(&mut self, ty: &JType) -> Vec<Value> {
@@ -1718,8 +1875,16 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 
     fn load_from(&mut self, addr: Value, ty: &JType) -> JVal {
-        let lanes = ty.lane_kinds().iter().enumerate().map(|(i, l)| self.ld(addr, (i * 8) as u32, *l)).collect();
-        JVal { ty: ty.clone(), lanes }
+        let lanes = ty
+            .lane_kinds()
+            .iter()
+            .enumerate()
+            .map(|(i, l)| self.ld(addr, (i * 8) as u32, *l))
+            .collect();
+        JVal {
+            ty: ty.clone(),
+            lanes,
+        }
     }
 
     fn store_to(&mut self, addr: Value, v: &JVal) {
@@ -1735,7 +1900,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             _ => return None,
         };
         let addr = self.builder.ins().iadd(base.lanes[0], offset_bytes);
-        Some(JVal { ty: JType::Pointer(Box::new(inner)), lanes: vec![addr] })
+        Some(JVal {
+            ty: JType::Pointer(Box::new(inner)),
+            lanes: vec![addr],
+        })
     }
 
     fn index_i64(&mut self, v: &JVal) -> Option<Value> {
@@ -1747,7 +1915,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         self.builder.ins().iconst(types::I64, bytes)
     }
 
-    fn eval_access_pointer(&mut self, base: JVal, index_v: Option<Value>, static_index: Option<usize>) -> Option<JVal> {
+    fn eval_access_pointer(
+        &mut self,
+        base: JVal,
+        index_v: Option<Value>,
+        static_index: Option<usize>,
+    ) -> Option<JVal> {
         let inner = match &base.ty {
             JType::Pointer(inner) => (**inner).clone(),
             _ => return None,
@@ -1771,7 +1944,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 } else {
                     self.builder.ins().iadd(addr, off)
                 };
-                Some(JVal { ty: JType::Pointer(Box::new((**elem).clone())), lanes: vec![a] })
+                Some(JVal {
+                    ty: JType::Pointer(Box::new((**elem).clone())),
+                    lanes: vec![a],
+                })
             }
             JType::Vector(_, lane) => {
                 let off = match (index_v, static_index) {
@@ -1789,7 +1965,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 } else {
                     self.builder.ins().iadd(addr, off)
                 };
-                Some(JVal { ty: JType::Pointer(Box::new(JType::Scalar(*lane))), lanes: vec![a] })
+                Some(JVal {
+                    ty: JType::Pointer(Box::new(JType::Scalar(*lane))),
+                    lanes: vec![a],
+                })
             }
             JType::Matrix { rows, lane, .. } => {
                 let stride = (*rows as i64) * 8;
@@ -1808,7 +1987,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 } else {
                     self.builder.ins().iadd(addr, off)
                 };
-                Some(JVal { ty: JType::Pointer(Box::new(JType::Vector(*rows, *lane))), lanes: vec![a] })
+                Some(JVal {
+                    ty: JType::Pointer(Box::new(JType::Vector(*rows, *lane))),
+                    lanes: vec![a],
+                })
             }
             JType::Struct(members) => {
                 let i = static_index?;
@@ -1824,7 +2006,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                             let off_v = self.const_offset(off);
                             self.builder.ins().iadd(addr, off_v)
                         };
-                        return Some(JVal { ty: JType::Pointer(Box::new(m.clone())), lanes: vec![a] });
+                        return Some(JVal {
+                            ty: JType::Pointer(Box::new(m.clone())),
+                            lanes: vec![a],
+                        });
                     }
                     off += m.packed_size() as i64;
                 }
@@ -1846,13 +2031,21 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 } else {
                     self.builder.ins().iadd(addr, off)
                 };
-                Some(JVal { ty: JType::Pointer(Box::new(JType::Scalar(*lane))), lanes: vec![a] })
+                Some(JVal {
+                    ty: JType::Pointer(Box::new(JType::Scalar(*lane))),
+                    lanes: vec![a],
+                })
             }
             _ => None,
         }
     }
 
-    fn select_chain(&mut self, chunks: &[Vec<Value>], idx: Value, elem_lane_kinds: &[Lane]) -> Vec<Value> {
+    fn select_chain(
+        &mut self,
+        chunks: &[Vec<Value>],
+        idx: Value,
+        elem_lane_kinds: &[Lane],
+    ) -> Vec<Value> {
         let elem_len = elem_lane_kinds.len();
         let mut out = Vec::with_capacity(elem_len);
         for j in 0..elem_len {
@@ -1867,8 +2060,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         out
     }
 
-
-    fn binary_scalarized(&mut self, op: naga::ir::BinaryOperator, a: &JVal, b: &JVal) -> Option<JVal> {
+    fn binary_scalarized(
+        &mut self,
+        op: naga::ir::BinaryOperator,
+        a: &JVal,
+        b: &JVal,
+    ) -> Option<JVal> {
         let mut parts = Vec::with_capacity(4);
         for px in 0..4u8 {
             let ap = self.extract_jval(a, px);
@@ -1879,7 +2076,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         Some(self.insert_jval(&ty, &parts))
     }
 
-    fn eval_binary_batch(&mut self, op: naga::ir::BinaryOperator, a: JVal, b: JVal) -> Option<JVal> {
+    fn eval_binary_batch(
+        &mut self,
+        op: naga::ir::BinaryOperator,
+        a: JVal,
+        b: JVal,
+    ) -> Option<JVal> {
         use naga::ir::BinaryOperator::*;
         let a_lane = a.ty.scalar_lane()?;
         let b_lane = b.ty.scalar_lane()?;
@@ -1887,15 +2089,25 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         let lane = result_ty.scalar_lane()?;
         let vectorizable = matches!(op, Add | Subtract | Multiply)
             || (op == Divide && (a_lane == Lane::F32 || b_lane == Lane::F32))
-            || (matches!(op, And | InclusiveOr | ExclusiveOr) && !a_lane.is_float() && !b_lane.is_float());
+            || (matches!(op, And | InclusiveOr | ExclusiveOr)
+                && !a_lane.is_float()
+                && !b_lane.is_float());
         if !vectorizable {
             return self.binary_scalarized(op, &a, &b);
         }
         let n = a.lanes.len().max(b.lanes.len());
         let mut lanes = Vec::with_capacity(n);
         for i in 0..n {
-            let x = if a.lanes.len() == 1 { a.lanes[0] } else { a.lanes[i] };
-            let y_raw = if b.lanes.len() == 1 { b.lanes[0] } else { b.lanes[i] };
+            let x = if a.lanes.len() == 1 {
+                a.lanes[0]
+            } else {
+                a.lanes[i]
+            };
+            let y_raw = if b.lanes.len() == 1 {
+                b.lanes[0]
+            } else {
+                b.lanes[i]
+            };
             let x = convert_lane_b(&mut self.builder, x, a_lane, lane)?;
             let y = convert_lane_b(&mut self.builder, y_raw, b_lane, lane)?;
             let v = match op {
@@ -1928,15 +2140,24 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             };
             lanes.push(v);
         }
-        Some(JVal { ty: result_ty, lanes })
+        Some(JVal {
+            ty: result_ty,
+            lanes,
+        })
     }
 
-    fn batch_uniform_load(&mut self, arena: &Arena<Expression>, expr_h: Handle<Expression>) -> Option<JVal> {
+    fn batch_uniform_load(
+        &mut self,
+        arena: &Arena<Expression>,
+        expr_h: Handle<Expression>,
+    ) -> Option<JVal> {
         let mut steps: Vec<usize> = Vec::new();
         let mut cur = expr_h;
         let region_idx = loop {
             match &arena[cur] {
-                Expression::GlobalVariable(g) => break *self.comp.uniform_by_handle.get(&g.index())?,
+                Expression::GlobalVariable(g) => {
+                    break *self.comp.uniform_by_handle.get(&g.index())?;
+                }
                 Expression::AccessIndex { base, index } => {
                     steps.push(*index as usize);
                     cur = *base;
@@ -1987,33 +2208,64 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         }
         let mut parts = Vec::with_capacity(4);
         for px in 0..4u8 {
-            let base_off = self.uniform_base_bytes * 4 + region.byte_offset as i64 + off + px as i64 * self.comp.uniform_total_bytes as i64;
+            let base_off = self.uniform_base_bytes * 4
+                + region.byte_offset as i64
+                + off
+                + px as i64 * self.comp.uniform_total_bytes as i64;
             let base = self.builder.ins().iconst(types::I64, base_off);
             let addr = self.builder.ins().iadd(self.in_ptr, base);
-            let lanes = ty.lane_kinds().iter().enumerate().map(|(i, l)| load_lane(&mut self.builder, addr, (i * 8) as u32, *l)).collect();
-            parts.push(JVal { ty: ty.clone(), lanes });
+            let lanes = ty
+                .lane_kinds()
+                .iter()
+                .enumerate()
+                .map(|(i, l)| load_lane(&mut self.builder, addr, (i * 8) as u32, *l))
+                .collect();
+            parts.push(JVal {
+                ty: ty.clone(),
+                lanes,
+            });
         }
         Some(self.insert_jval(&ty, &parts))
     }
 
-    fn eval_inner_batch(&mut self, arena: &Arena<Expression>, h: Handle<Expression>) -> Option<JVal> {
+    fn eval_inner_batch(
+        &mut self,
+        arena: &Arena<Expression>,
+        h: Handle<Expression>,
+    ) -> Option<JVal> {
         use naga::ir::{BinaryOperator, Literal, RelationalFunction, UnaryOperator};
         let expr = &arena[h];
         match expr {
             Expression::Literal(lit) => {
                 let (value, lane): (Value, Lane) = match lit {
                     Literal::F32(f) => (self.builder.ins().f32const(*f), Lane::F32),
-                    Literal::F16(bits) => (self.builder.ins().f32const(half_to_f32(bits.to_bits())), Lane::F32),
-                    Literal::AbstractFloat(f) => (self.builder.ins().f32const(*f as f32), Lane::F32),
-                    Literal::I32(i) => (self.builder.ins().iconst(types::I32, *i as i64), Lane::S32),
-                    Literal::AbstractInt(i) => (self.builder.ins().iconst(types::I32, *i), Lane::S32),
-                    Literal::U32(u) => (self.builder.ins().iconst(types::I32, *u as i64), Lane::U32),
-                    Literal::Bool(b) => (self.builder.ins().iconst(types::I32, *b as i64), Lane::Bool),
+                    Literal::F16(bits) => (
+                        self.builder.ins().f32const(half_to_f32(bits.to_bits())),
+                        Lane::F32,
+                    ),
+                    Literal::AbstractFloat(f) => {
+                        (self.builder.ins().f32const(*f as f32), Lane::F32)
+                    }
+                    Literal::I32(i) => {
+                        (self.builder.ins().iconst(types::I32, *i as i64), Lane::S32)
+                    }
+                    Literal::AbstractInt(i) => {
+                        (self.builder.ins().iconst(types::I32, *i), Lane::S32)
+                    }
+                    Literal::U32(u) => {
+                        (self.builder.ins().iconst(types::I32, *u as i64), Lane::U32)
+                    }
+                    Literal::Bool(b) => {
+                        (self.builder.ins().iconst(types::I32, *b as i64), Lane::Bool)
+                    }
                     _ => return None,
                 };
                 let vt = lane.batch_type()?;
                 let v = self.builder.ins().splat(vt, value);
-                Some(JVal { ty: JType::Scalar(lane), lanes: vec![v] })
+                Some(JVal {
+                    ty: JType::Scalar(lane),
+                    lanes: vec![v],
+                })
             }
             Expression::Constant(c) => {
                 let init = self.module.constants[*c].init;
@@ -2057,7 +2309,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     if end > bv.lanes.len() {
                         return None;
                     }
-                    return Some(JVal { ty: elem, lanes: bv.lanes[offset..end].to_vec() });
+                    return Some(JVal {
+                        ty: elem,
+                        lanes: bv.lanes[offset..end].to_vec(),
+                    });
                 }
                 let iv = self.eval(arena, *index)?;
                 let ilane = iv.ty.scalar_lane()?;
@@ -2117,7 +2372,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     JType::Struct(members) => members.get(*index as usize)?.clone(),
                     _ => crate::jit::elem_type(&bt)?,
                 };
-                Some(JVal { ty, lanes: bv.lanes[offset..end].to_vec() })
+                Some(JVal {
+                    ty,
+                    lanes: bv.lanes[offset..end].to_vec(),
+                })
             }
             Expression::Splat { size, value } => {
                 let v = self.eval(arena, *value)?;
@@ -2126,9 +2384,16 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     naga::ir::VectorSize::Tri => 3,
                     naga::ir::VectorSize::Quad => 4,
                 };
-                Some(JVal { ty: self.ty_of(arena, h)?, lanes: vec![v.lanes[0]; n as usize] })
+                Some(JVal {
+                    ty: self.ty_of(arena, h)?,
+                    lanes: vec![v.lanes[0]; n as usize],
+                })
             }
-            Expression::Swizzle { size, vector, pattern } => {
+            Expression::Swizzle {
+                size,
+                vector,
+                pattern,
+            } => {
                 let v = self.eval(arena, *vector)?;
                 let n = match size {
                     naga::ir::VectorSize::Bi => 2,
@@ -2139,7 +2404,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 for i in 0..n as usize {
                     lanes.push(*v.lanes.get(pattern[i] as usize)?);
                 }
-                Some(JVal { ty: self.ty_of(arena, h)?, lanes })
+                Some(JVal {
+                    ty: self.ty_of(arena, h)?,
+                    lanes,
+                })
             }
             Expression::FunctionArgument(i) => self.arg_vals.get(*i as usize).cloned(),
             Expression::Unary { op, expr } => {
@@ -2161,11 +2429,21 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                                 }
                             })
                             .collect();
-                        Some(JVal { ty: v.ty.clone(), lanes })
+                        Some(JVal {
+                            ty: v.ty.clone(),
+                            lanes,
+                        })
                     }
                     UnaryOperator::BitwiseNot => {
-                        let lanes = v.lanes.iter().map(|x| self.builder.ins().bnot(*x)).collect();
-                        Some(JVal { ty: v.ty.clone(), lanes })
+                        let lanes = v
+                            .lanes
+                            .iter()
+                            .map(|x| self.builder.ins().bnot(*x))
+                            .collect();
+                        Some(JVal {
+                            ty: v.ty.clone(),
+                            lanes,
+                        })
                     }
                     UnaryOperator::LogicalNot => {
                         let mut parts = Vec::with_capacity(4);
@@ -2175,7 +2453,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                             let z = lane_zero(&mut self.builder, lane);
                             let c = self.builder.ins().icmp(IntCC::Equal, x, z);
                             let r = self.builder.ins().uextend(types::I32, c);
-                            parts.push(JVal { ty: v.ty.clone(), lanes: vec![r] });
+                            parts.push(JVal {
+                                ty: v.ty.clone(),
+                                lanes: vec![r],
+                            });
                         }
                         let ty = v.ty.clone();
                         Some(self.insert_jval(&ty, &parts))
@@ -2188,7 +2469,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let b = self.eval(arena, *right)?;
                 self.eval_binary_batch(*op, a, b)
             }
-            Expression::Select { condition, accept, reject } => {
+            Expression::Select {
+                condition,
+                accept,
+                reject,
+            } => {
                 let cond = self.eval(arena, *condition)?;
                 let a = self.eval(arena, *accept)?;
                 let r = self.eval(arena, *reject)?;
@@ -2199,11 +2484,18 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     let rp = self.extract_jval(&r, px);
                     let mut lanes = Vec::with_capacity(ap.lanes.len());
                     for i in 0..ap.lanes.len() {
-                        let c = if cp.lanes.len() == 1 { cp.lanes[0] } else { cp.lanes[i] };
+                        let c = if cp.lanes.len() == 1 {
+                            cp.lanes[0]
+                        } else {
+                            cp.lanes[i]
+                        };
                         let ci8 = bool_i8(&mut self.builder, c);
                         lanes.push(self.builder.ins().select(ci8, ap.lanes[i], rp.lanes[i]));
                     }
-                    parts.push(JVal { ty: a.ty.clone(), lanes });
+                    parts.push(JVal {
+                        ty: a.ty.clone(),
+                        lanes,
+                    });
                 }
                 let ty = a.ty.clone();
                 Some(self.insert_jval(&ty, &parts))
@@ -2224,15 +2516,31 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                                     self.builder.ins().bor(acc, c)
                                 };
                             }
-                            JVal { ty: JType::Scalar(Lane::Bool), lanes: vec![make_bool(&mut self.builder, acc)] }
+                            JVal {
+                                ty: JType::Scalar(Lane::Bool),
+                                lanes: vec![make_bool(&mut self.builder, acc)],
+                            }
                         }
                         RelationalFunction::IsNan | RelationalFunction::IsInf => {
                             let lane = vp.ty.scalar_lane()?;
                             if !lane.is_float() {
                                 return None;
                             }
-                            let lanes = vp.lanes.iter().map(|x| self.is_nan_inf_lane(*x, lane, *fun == RelationalFunction::IsNan)).collect();
-                            JVal { ty: shape_with_lane(&vp.ty, Lane::Bool), lanes }
+                            let lanes = vp
+                                .lanes
+                                .iter()
+                                .map(|x| {
+                                    self.is_nan_inf_lane(
+                                        *x,
+                                        lane,
+                                        *fun == RelationalFunction::IsNan,
+                                    )
+                                })
+                                .collect();
+                            JVal {
+                                ty: shape_with_lane(&vp.ty, Lane::Bool),
+                                lanes,
+                            }
                         }
                     };
                     parts.push(out);
@@ -2240,7 +2548,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let ty = parts[0].ty.clone();
                 Some(self.insert_jval(&ty, &parts))
             }
-            Expression::Math { fun, arg, arg1, arg2, arg3 } => {
+            Expression::Math {
+                fun,
+                arg,
+                arg1,
+                arg2,
+                arg3,
+            } => {
                 let a = self.eval(arena, *arg)?;
                 let mut b = match arg1 {
                     Some(hh) => Some(self.eval(arena, *hh)?),
@@ -2258,32 +2572,60 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let a_lane = a.ty.scalar_lane()?;
                 let vectorized = match fun {
                     Abs => a_lane == Lane::F32,
-                    Min | Max => a_lane == Lane::F32 && b.as_ref().map(|bv| bv.ty.scalar_lane() == Some(Lane::F32)).unwrap_or(false),
+                    Min | Max => {
+                        a_lane == Lane::F32
+                            && b.as_ref()
+                                .map(|bv| bv.ty.scalar_lane() == Some(Lane::F32))
+                                .unwrap_or(false)
+                    }
                     Clamp => {
                         a_lane == Lane::F32
-                            && b.as_ref().map(|bv| bv.ty.scalar_lane() == Some(Lane::F32)).unwrap_or(false)
-                            && c.as_ref().map(|cv| cv.ty.scalar_lane() == Some(Lane::F32)).unwrap_or(false)
+                            && b.as_ref()
+                                .map(|bv| bv.ty.scalar_lane() == Some(Lane::F32))
+                                .unwrap_or(false)
+                            && c.as_ref()
+                                .map(|cv| cv.ty.scalar_lane() == Some(Lane::F32))
+                                .unwrap_or(false)
                     }
                     _ => false,
                 };
                 if *fun == Abs && a_lane == Lane::F32 {
-                    let lanes = a.lanes.iter().map(|x| self.builder.ins().fabs(*x)).collect();
-                    return Some(JVal { ty: a.ty.clone(), lanes });
+                    let lanes = a
+                        .lanes
+                        .iter()
+                        .map(|x| self.builder.ins().fabs(*x))
+                        .collect();
+                    return Some(JVal {
+                        ty: a.ty.clone(),
+                        lanes,
+                    });
                 }
                 if vectorized {
                     let bv = b.take().unwrap();
                     let n = a.lanes.len().max(bv.lanes.len());
                     let mut lanes = Vec::with_capacity(n);
                     for i in 0..n {
-                        let x = if a.lanes.len() == 1 { a.lanes[0] } else { a.lanes[i] };
-                        let y = if bv.lanes.len() == 1 { bv.lanes[0] } else { bv.lanes[i] };
+                        let x = if a.lanes.len() == 1 {
+                            a.lanes[0]
+                        } else {
+                            a.lanes[i]
+                        };
+                        let y = if bv.lanes.len() == 1 {
+                            bv.lanes[0]
+                        } else {
+                            bv.lanes[i]
+                        };
                         lanes.push(match fun {
                             Abs => self.builder.ins().fabs(x),
                             Min => self.builder.ins().fmin(x, y),
                             Max => self.builder.ins().fmax(x, y),
                             Clamp => {
                                 let cv = c.as_ref().unwrap();
-                                let hi = if cv.lanes.len() == 1 { cv.lanes[0] } else { cv.lanes[i] };
+                                let hi = if cv.lanes.len() == 1 {
+                                    cv.lanes[0]
+                                } else {
+                                    cv.lanes[i]
+                                };
                                 let lo = y;
                                 let t = self.builder.ins().fmax(x, lo);
                                 self.builder.ins().fmin(t, hi)
@@ -2292,7 +2634,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         });
                     }
                     let _ = d;
-                    return Some(JVal { ty: a.ty.clone(), lanes });
+                    return Some(JVal {
+                        ty: a.ty.clone(),
+                        lanes,
+                    });
                 }
                 let mut parts = Vec::with_capacity(4);
                 for px in 0..4u8 {
@@ -2324,14 +2669,24 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         }
                     }
                     if ok {
-                        return Some(JVal { ty: result_ty, lanes });
+                        return Some(JVal {
+                            ty: result_ty,
+                            lanes,
+                        });
                     }
                 }
                 let mut parts = Vec::with_capacity(4);
                 for px in 0..4u8 {
                     let vp = self.extract_jval(&v, px);
-                    let lanes = vp.lanes.iter().map(|x| convert_lane(&mut self.builder, *x, from_lane, to_lane)).collect();
-                    parts.push(JVal { ty: result_ty.clone(), lanes });
+                    let lanes = vp
+                        .lanes
+                        .iter()
+                        .map(|x| convert_lane(&mut self.builder, *x, from_lane, to_lane))
+                        .collect();
+                    parts.push(JVal {
+                        ty: result_ty.clone(),
+                        lanes,
+                    });
                 }
                 Some(self.insert_jval(&result_ty, &parts))
             }
@@ -2348,7 +2703,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             Expression::LocalVariable(l) => {
                 let (slot, pointee) = self.local_slots_map().get(&l.index())?.clone();
                 let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
-                Some(JVal { ty: JType::Pointer(Box::new(pointee)), lanes: vec![addr] })
+                Some(JVal {
+                    ty: JType::Pointer(Box::new(pointee)),
+                    lanes: vec![addr],
+                })
             }
             Expression::Load { pointer } => {
                 if let Some(v) = self.batch_uniform_load(arena, *pointer) {
@@ -2369,7 +2727,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                             .enumerate()
                             .map(|(i, l)| load_lane(&mut self.builder, addr, (i * 8) as u32, *l))
                             .collect();
-                        parts.push(JVal { ty: inner.clone(), lanes });
+                        parts.push(JVal {
+                            ty: inner.clone(),
+                            lanes,
+                        });
                     }
                     Some(self.insert_jval(&inner, &parts))
                 } else {
@@ -2383,12 +2744,21 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     let base = self.builder.ins().iconst(types::I64, off);
                     let a = self.builder.ins().iadd(self.in_ptr, base);
                     let ptr = load_lane(&mut self.builder, a, 0, Lane::U64);
-                    Some(JVal { ty: JType::Scalar(Lane::U64), lanes: vec![ptr] })
+                    Some(JVal {
+                        ty: JType::Scalar(Lane::U64),
+                        lanes: vec![ptr],
+                    })
                 } else {
                     None
                 }
             }
-            Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+            Expression::ImageLoad {
+                image,
+                coordinate,
+                array_index,
+                sample,
+                level,
+            } => {
                 if sample.is_some() {
                     return None;
                 }
@@ -2427,7 +2797,17 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 Some(self.insert_jval(&result_ty, &parts))
             }
-            Expression::ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            Expression::ImageSample {
+                image,
+                sampler,
+                gather,
+                coordinate,
+                array_index,
+                offset,
+                level,
+                depth_ref,
+                clamp_to_edge,
+            } => {
                 if gather.is_some() || offset.is_some() {
                     return None;
                 }
@@ -2445,7 +2825,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 };
                 let (mode, lod_val, grads_val, bias_val) = match level {
                     naga::ir::SampleLevel::Zero => (0, None, None, None),
-                    naga::ir::SampleLevel::Exact(hh) => (0, Some(self.eval(arena, *hh)?), None, None),
+                    naga::ir::SampleLevel::Exact(hh) => {
+                        (0, Some(self.eval(arena, *hh)?), None, None)
+                    }
                     naga::ir::SampleLevel::Bias(hh) => {
                         let bv = self.eval(arena, *hh)?;
                         let g = self.coord_grads(arena, *coordinate, &coord)?;
@@ -2511,7 +2893,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     let (dr_v, has_dr_v) = match &depth_val {
                         Some(dv) => {
                             let dp = self.extract_jval(dv, px);
-                            (self.lane_f32(&dp, 0)?, self.builder.ins().iconst(types::I32, 1))
+                            (
+                                self.lane_f32(&dp, 0)?,
+                                self.builder.ins().iconst(types::I32, 1),
+                            )
                         }
                         None => (zero_f, zero_i),
                     };
@@ -2525,7 +2910,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     } else {
                         samp.lanes[0]
                     };
-                    parts.push(self.call_tex_sample(ptr, sptr, u, v, w, layer, lod_v, mode_v, grads_p, bias_v, clamp_v, dr_v, has_dr_v, &result_ty)?);
+                    parts.push(self.call_tex_sample(
+                        ptr, sptr, u, v, w, layer, lod_v, mode_v, grads_p, bias_v, clamp_v, dr_v,
+                        has_dr_v, &result_ty,
+                    )?);
                 }
                 Some(self.insert_jval(&result_ty, &parts))
             }
@@ -2534,7 +2922,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 .get(&f.index())
                 .cloned()
                 .or_else(|| self.cache.get(&f.index()).cloned()),
-            Expression::Derivative { axis, ctrl: _, expr } => {
+            Expression::Derivative {
+                axis,
+                ctrl: _,
+                expr,
+            } => {
                 if !self.is_entry {
                     return None;
                 }
@@ -2576,7 +2968,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     };
                     lanes.push(r);
                 }
-                let raw = JVal { ty: cur.ty.clone(), lanes };
+                let raw = JVal {
+                    ty: cur.ty.clone(),
+                    lanes,
+                };
                 let mut parts = Vec::with_capacity(4);
                 for px in 0..4u8 {
                     let rp = self.extract_jval(&raw, px);
@@ -2593,7 +2988,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                             self.builder.ins().select(both, *x, z)
                         })
                         .collect();
-                    parts.push(JVal { ty: raw.ty.clone(), lanes });
+                    parts.push(JVal {
+                        ty: raw.ty.clone(),
+                        lanes,
+                    });
                 }
                 let ty = raw.ty.clone();
                 Some(self.insert_jval(&ty, &parts))
@@ -2613,18 +3011,40 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let (value, lane): (Value, Lane) = match lit {
                     Literal::F32(f) => (self.builder.ins().f32const(*f), Lane::F32),
                     Literal::F64(f) => (self.builder.ins().f64const(*f), Lane::F64),
-                    Literal::I32(i) => (self.builder.ins().iconst(types::I32, *i as i64), Lane::S32),
-                    Literal::I16(i) => (self.builder.ins().iconst(types::I16, *i as i64), Lane::S16),
-                    Literal::U16(u) => (self.builder.ins().iconst(types::I16, *u as i64), Lane::U16),
-                    Literal::U32(u) => (self.builder.ins().iconst(types::I32, *u as i64), Lane::U32),
+                    Literal::I32(i) => {
+                        (self.builder.ins().iconst(types::I32, *i as i64), Lane::S32)
+                    }
+                    Literal::I16(i) => {
+                        (self.builder.ins().iconst(types::I16, *i as i64), Lane::S16)
+                    }
+                    Literal::U16(u) => {
+                        (self.builder.ins().iconst(types::I16, *u as i64), Lane::U16)
+                    }
+                    Literal::U32(u) => {
+                        (self.builder.ins().iconst(types::I32, *u as i64), Lane::U32)
+                    }
                     Literal::I64(i) => (self.builder.ins().iconst(types::I64, *i), Lane::S64),
-                    Literal::U64(u) => (self.builder.ins().iconst(types::I64, *u as i64), Lane::U64),
-                    Literal::Bool(b) => (self.builder.ins().iconst(types::I32, *b as i64), Lane::Bool),
-                    Literal::F16(bits) => (self.builder.ins().f32const(half_to_f32(bits.to_bits())), Lane::F32),
-                    Literal::AbstractInt(i) => (self.builder.ins().iconst(types::I32, *i), Lane::S32),
-                    Literal::AbstractFloat(f) => (self.builder.ins().f32const(*f as f32), Lane::F32),
+                    Literal::U64(u) => {
+                        (self.builder.ins().iconst(types::I64, *u as i64), Lane::U64)
+                    }
+                    Literal::Bool(b) => {
+                        (self.builder.ins().iconst(types::I32, *b as i64), Lane::Bool)
+                    }
+                    Literal::F16(bits) => (
+                        self.builder.ins().f32const(half_to_f32(bits.to_bits())),
+                        Lane::F32,
+                    ),
+                    Literal::AbstractInt(i) => {
+                        (self.builder.ins().iconst(types::I32, *i), Lane::S32)
+                    }
+                    Literal::AbstractFloat(f) => {
+                        (self.builder.ins().f32const(*f as f32), Lane::F32)
+                    }
                 };
-                Some(JVal { ty: JType::Scalar(lane), lanes: vec![value] })
+                Some(JVal {
+                    ty: JType::Scalar(lane),
+                    lanes: vec![value],
+                })
             }
             Expression::Constant(c) => {
                 let init = self.module.constants[*c].init;
@@ -2677,9 +3097,16 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     VectorSize::Quad => 4,
                 };
                 let first = v.lanes[0];
-                Some(JVal { ty: JType::Vector(n, lane), lanes: vec![first; n as usize] })
+                Some(JVal {
+                    ty: JType::Vector(n, lane),
+                    lanes: vec![first; n as usize],
+                })
             }
-            Expression::Swizzle { size, vector, pattern } => {
+            Expression::Swizzle {
+                size,
+                vector,
+                pattern,
+            } => {
                 let v = self.eval(arena, *vector)?;
                 let lane = v.ty.scalar_lane()?;
                 let n = match size {
@@ -2690,10 +3117,17 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let mut lanes = Vec::with_capacity(n as usize);
                 for i in 0..n as usize {
                     let p = pattern[i] as usize;
-                    let val = v.lanes.get(p).copied().unwrap_or_else(|| lane_zero(&mut self.builder, lane));
+                    let val = v
+                        .lanes
+                        .get(p)
+                        .copied()
+                        .unwrap_or_else(|| lane_zero(&mut self.builder, lane));
                     lanes.push(val);
                 }
-                Some(JVal { ty: JType::Vector(n, lane), lanes })
+                Some(JVal {
+                    ty: JType::Vector(n, lane),
+                    lanes,
+                })
             }
             Expression::FunctionArgument(i) => self.arg_vals.get(*i as usize).cloned(),
             Expression::GlobalVariable(g) => {
@@ -2702,18 +3136,27 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     let off = self.uniform_base_bytes + region.byte_offset as i64;
                     let base = self.builder.ins().iconst(types::I64, off);
                     let addr = self.builder.ins().iadd(self.in_ptr, base);
-                    return Some(JVal { ty: JType::Pointer(Box::new(region.pointee.clone())), lanes: vec![addr] });
+                    return Some(JVal {
+                        ty: JType::Pointer(Box::new(region.pointee.clone())),
+                        lanes: vec![addr],
+                    });
                 }
                 let region_idx = *self.comp.handle_by_handle.get(&g.index())?;
                 let region = self.comp.handle_regions.get(region_idx)?.clone();
                 let off = (self.handle_base_bytes + region.byte_offset as i64) as u32;
                 let ptr = load_lane(&mut self.builder, self.in_ptr, off, Lane::U64);
-                Some(JVal { ty: JType::Scalar(Lane::U64), lanes: vec![ptr] })
+                Some(JVal {
+                    ty: JType::Scalar(Lane::U64),
+                    lanes: vec![ptr],
+                })
             }
             Expression::LocalVariable(l) => {
                 let (slot, pointee) = self.local_slots_map().get(&l.index())?.clone();
                 let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
-                Some(JVal { ty: JType::Pointer(Box::new(pointee)), lanes: vec![addr] })
+                Some(JVal {
+                    ty: JType::Pointer(Box::new(pointee)),
+                    lanes: vec![addr],
+                })
             }
             Expression::Load { pointer } => {
                 let pv = self.eval(arena, *pointer)?;
@@ -2750,26 +3193,44 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         UnaryOperator::BitwiseNot => self.builder.ins().bnot(*x),
                     })
                     .collect();
-                Some(JVal { ty: v.ty.clone(), lanes })
+                Some(JVal {
+                    ty: v.ty.clone(),
+                    lanes,
+                })
             }
             Expression::Binary { op, left, right } => {
                 let a = self.eval(arena, *left)?;
                 let b = self.eval(arena, *right)?;
                 self.eval_binary(*op, a, b)
             }
-            Expression::Select { condition, accept, reject } => {
+            Expression::Select {
+                condition,
+                accept,
+                reject,
+            } => {
                 let cond = self.eval(arena, *condition)?;
                 let a = self.eval(arena, *accept)?;
                 let r = self.eval(arena, *reject)?;
                 let mut lanes = Vec::with_capacity(a.lanes.len());
                 for i in 0..a.lanes.len() {
-                    let c = if cond.lanes.len() == 1 { cond.lanes[0] } else { cond.lanes[i] };
+                    let c = if cond.lanes.len() == 1 {
+                        cond.lanes[0]
+                    } else {
+                        cond.lanes[i]
+                    };
                     let ci8 = bool_i8(&mut self.builder, c);
                     lanes.push(self.builder.ins().select(ci8, a.lanes[i], r.lanes[i]));
                 }
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
-            Expression::Derivative { axis, ctrl: _, expr } => {
+            Expression::Derivative {
+                axis,
+                ctrl: _,
+                expr,
+            } => {
                 if !self.is_entry {
                     return None;
                 }
@@ -2793,8 +3254,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let mut lanes = Vec::with_capacity(cur.lanes.len());
                 for i in 0..cur.lanes.len() {
                     let mut result = match axis {
-                        naga::ir::DerivativeAxis::X => sub(&mut self.builder, loaded_x[i], cur.lanes[i]),
-                        naga::ir::DerivativeAxis::Y => sub(&mut self.builder, loaded_y[i], cur.lanes[i]),
+                        naga::ir::DerivativeAxis::X => {
+                            sub(&mut self.builder, loaded_x[i], cur.lanes[i])
+                        }
+                        naga::ir::DerivativeAxis::Y => {
+                            sub(&mut self.builder, loaded_y[i], cur.lanes[i])
+                        }
                         naga::ir::DerivativeAxis::Width => {
                             let dx = sub(&mut self.builder, loaded_x[i], cur.lanes[i]);
                             let dy = sub(&mut self.builder, loaded_y[i], cur.lanes[i]);
@@ -2814,7 +3279,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     result = self.builder.ins().select(both, result, zero);
                     lanes.push(result);
                 }
-                Some(JVal { ty: cur.ty.clone(), lanes })
+                Some(JVal {
+                    ty: cur.ty.clone(),
+                    lanes,
+                })
             }
             Expression::Relational { fun, argument } => {
                 let v = self.eval(arena, *argument)?;
@@ -2830,7 +3298,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                                 self.builder.ins().bor(acc, c)
                             };
                         }
-                        Some(JVal { ty: JType::Scalar(Lane::Bool), lanes: vec![make_bool(&mut self.builder, acc)] })
+                        Some(JVal {
+                            ty: JType::Scalar(Lane::Bool),
+                            lanes: vec![make_bool(&mut self.builder, acc)],
+                        })
                     }
                     RelationalFunction::IsNan | RelationalFunction::IsInf => {
                         let lane = v.ty.scalar_lane()?;
@@ -2840,13 +3311,24 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         let lanes = v
                             .lanes
                             .iter()
-                            .map(|x| self.is_nan_inf_lane(*x, lane, *fun == RelationalFunction::IsNan))
+                            .map(|x| {
+                                self.is_nan_inf_lane(*x, lane, *fun == RelationalFunction::IsNan)
+                            })
                             .collect();
-                        Some(JVal { ty: shape_with_lane(&v.ty, Lane::Bool), lanes })
+                        Some(JVal {
+                            ty: shape_with_lane(&v.ty, Lane::Bool),
+                            lanes,
+                        })
                     }
                 }
             }
-            Expression::Math { fun, arg, arg1, arg2, arg3 } => {
+            Expression::Math {
+                fun,
+                arg,
+                arg1,
+                arg2,
+                arg3,
+            } => {
                 let a = self.eval(arena, *arg)?;
                 let b = match arg1 {
                     Some(h) => Some(self.eval(arena, *h)?),
@@ -2866,8 +3348,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let v = self.eval(arena, *expr)?;
                 let from_lane = v.ty.scalar_lane()?;
                 let to_lane = Lane::from_scalar(target)?;
-                let lanes = v.lanes.iter().map(|x| convert_lane(&mut self.builder, *x, from_lane, to_lane)).collect();
-                Some(JVal { ty: shape_with_lane(&v.ty.clone(), to_lane), lanes })
+                let lanes = v
+                    .lanes
+                    .iter()
+                    .map(|x| convert_lane(&mut self.builder, *x, from_lane, to_lane))
+                    .collect();
+                Some(JVal {
+                    ty: shape_with_lane(&v.ty.clone(), to_lane),
+                    lanes,
+                })
             }
             Expression::Bitcast { expr, ty } => {
                 let v = self.eval(arena, *expr)?;
@@ -2893,24 +3382,44 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         };
                         (0, lv)
                     }
-                    naga::ir::ImageQuery::NumLevels => (1, self.builder.ins().iconst(types::I32, 0)),
-                    naga::ir::ImageQuery::NumLayers => (2, self.builder.ins().iconst(types::I32, 0)),
-                    naga::ir::ImageQuery::NumSamples => (3, self.builder.ins().iconst(types::I32, 0)),
+                    naga::ir::ImageQuery::NumLevels => {
+                        (1, self.builder.ins().iconst(types::I32, 0))
+                    }
+                    naga::ir::ImageQuery::NumLayers => {
+                        (2, self.builder.ins().iconst(types::I32, 0))
+                    }
+                    naga::ir::ImageQuery::NumSamples => {
+                        (3, self.builder.ins().iconst(types::I32, 0))
+                    }
                 };
-                let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    32,
-                    3,
-                ));
+                let out_slot = self.builder.create_sized_stack_slot(
+                    cranelift::codegen::ir::StackSlotData::new(
+                        cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                        32,
+                        3,
+                    ),
+                );
                 let out_addr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
                 let kind_v = self.builder.ins().iconst(types::I32, kind as i64);
                 let id = self.comp.libcalls["recwgpu_image_query"];
                 let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
-                let _ = self.builder.ins().call(f, &[img.lanes[0], kind_v, level_v, out_addr]);
+                let _ = self
+                    .builder
+                    .ins()
+                    .call(f, &[img.lanes[0], kind_v, level_v, out_addr]);
                 let lanes = self.load_out_lanes(out_addr, &result_ty);
-                Some(JVal { ty: result_ty, lanes })
+                Some(JVal {
+                    ty: result_ty,
+                    lanes,
+                })
             }
-            Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+            Expression::ImageLoad {
+                image,
+                coordinate,
+                array_index,
+                sample,
+                level,
+            } => {
                 if sample.is_some() {
                     return None;
                 }
@@ -2937,7 +3446,17 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 };
                 self.call_tex_load(img.lanes[0], x, y, z, layer, mip, &result_ty)
             }
-            Expression::ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            Expression::ImageSample {
+                image,
+                sampler,
+                gather,
+                coordinate,
+                array_index,
+                offset,
+                level,
+                depth_ref,
+                clamp_to_edge,
+            } => {
                 if gather.is_some() || offset.is_some() {
                     return None;
                 }
@@ -2988,7 +3507,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let (dr_v, has_dr_v) = match depth_ref {
                     Some(hh) => {
                         let dv = self.eval(arena, *hh)?;
-                        (self.lane_f32(&dv, 0)?, self.builder.ins().iconst(types::I32, 1))
+                        (
+                            self.lane_f32(&dv, 0)?,
+                            self.builder.ins().iconst(types::I32, 1),
+                        )
                     }
                     None => (zero_f, zero_i),
                 };
@@ -3017,7 +3539,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     JType::Pointer(inner) => match &**inner {
                         JType::Array(_, n) => {
                             let val = self.builder.ins().iconst(types::I32, *n as i64);
-                            Some(JVal { ty: JType::Scalar(Lane::U32), lanes: vec![val] })
+                            Some(JVal {
+                                ty: JType::Scalar(Lane::U32),
+                                lanes: vec![val],
+                            })
                         }
                         _ => None,
                     },
@@ -3044,7 +3569,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         Some(convert_lane(&mut self.builder, raw, lane, Lane::S32))
     }
 
-    fn coord_grads(&mut self, _arena: &Arena<Expression>, coord_h: Handle<Expression>, coord: &JVal) -> Option<[Value; 4]> {
+    fn coord_grads(
+        &mut self,
+        _arena: &Arena<Expression>,
+        coord_h: Handle<Expression>,
+        coord: &JVal,
+    ) -> Option<[Value; 4]> {
         let site_idx = *self.deriv_by_operand.get(&coord_h.index())?;
         let loaded = self
             .deriv_loaded
@@ -3089,18 +3619,35 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         lanes
     }
 
-    fn call_tex_load(&mut self, tex_ptr: Value, x: Value, y: Value, z: Value, layer: Value, mip: Value, result_ty: &JType) -> Option<JVal> {
-        let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-            32,
-            3,
-        ));
+    fn call_tex_load(
+        &mut self,
+        tex_ptr: Value,
+        x: Value,
+        y: Value,
+        z: Value,
+        layer: Value,
+        mip: Value,
+        result_ty: &JType,
+    ) -> Option<JVal> {
+        let out_slot =
+            self.builder
+                .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                    32,
+                    3,
+                ));
         let out_addr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
         let id = self.comp.libcalls["recwgpu_tex_load"];
         let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
-        let _ = self.builder.ins().call(f, &[tex_ptr, x, y, z, layer, mip, out_addr]);
+        let _ = self
+            .builder
+            .ins()
+            .call(f, &[tex_ptr, x, y, z, layer, mip, out_addr]);
         let lanes = self.load_out_lanes(out_addr, result_ty);
-        Some(JVal { ty: result_ty.clone(), lanes })
+        Some(JVal {
+            ty: result_ty.clone(),
+            lanes,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3121,62 +3668,90 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         has_dr: Value,
         result_ty: &JType,
     ) -> Option<JVal> {
-        let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-            32,
-            3,
-        ));
+        let out_slot =
+            self.builder
+                .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                    32,
+                    3,
+                ));
         let out_addr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
         let id = self.comp.libcalls["recwgpu_tex_sample"];
         let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
         let _ = self.builder.ins().call(
             f,
-            &[tex_ptr, samp_ptr, u, v, w, layer, lod, mode, grads[0], grads[1], grads[2], grads[3], bias, clamp_v, depth_ref, has_dr, out_addr],
+            &[
+                tex_ptr, samp_ptr, u, v, w, layer, lod, mode, grads[0], grads[1], grads[2],
+                grads[3], bias, clamp_v, depth_ref, has_dr, out_addr,
+            ],
         );
         let lanes = self.load_out_lanes(out_addr, result_ty);
-        Some(JVal { ty: result_ty.clone(), lanes })
+        Some(JVal {
+            ty: result_ty.clone(),
+            lanes,
+        })
     }
 
     fn access_value(&mut self, bv: JVal, idx: Value, static_index: Option<usize>) -> Option<JVal> {
         match &bv.ty {
             JType::Array(elem, n) => {
                 let el = elem.lane_count();
-                let chunks: Vec<Vec<Value>> = (0..*n as usize).map(|e| bv.lanes[e * el..(e + 1) * el].to_vec()).collect();
+                let chunks: Vec<Vec<Value>> = (0..*n as usize)
+                    .map(|e| bv.lanes[e * el..(e + 1) * el].to_vec())
+                    .collect();
                 let kinds = elem.lane_kinds();
                 let lanes = match static_index {
                     Some(i) => chunks.get(i)?.clone(),
                     None => self.select_chain(&chunks, idx, &kinds),
                 };
-                Some(JVal { ty: (**elem).clone(), lanes })
+                Some(JVal {
+                    ty: (**elem).clone(),
+                    lanes,
+                })
             }
             JType::Vector(n, lane) => {
                 let lanes = match static_index {
                     Some(i) => vec![*bv.lanes.get(i)?],
                     None => {
-                        let chunks: Vec<Vec<Value>> = (0..*n as usize).map(|i| vec![bv.lanes[i]]).collect();
+                        let chunks: Vec<Vec<Value>> =
+                            (0..*n as usize).map(|i| vec![bv.lanes[i]]).collect();
                         self.select_chain(&chunks, idx, &[*lane])
                     }
                 };
-                Some(JVal { ty: JType::Scalar(*lane), lanes })
+                Some(JVal {
+                    ty: JType::Scalar(*lane),
+                    lanes,
+                })
             }
             JType::Matrix { cols, rows, lane } => {
                 let rl = *rows as usize;
-                let chunks: Vec<Vec<Value>> = (0..*cols as usize).map(|c| bv.lanes[c * rl..(c + 1) * rl].to_vec()).collect();
+                let chunks: Vec<Vec<Value>> = (0..*cols as usize)
+                    .map(|c| bv.lanes[c * rl..(c + 1) * rl].to_vec())
+                    .collect();
                 let kinds = vec![*lane; rl];
                 let lanes = match static_index {
                     Some(i) => chunks.get(i)?.clone(),
                     None => self.select_chain(&chunks, idx, &kinds),
                 };
-                Some(JVal { ty: JType::Vector(*rows, *lane), lanes })
+                Some(JVal {
+                    ty: JType::Vector(*rows, *lane),
+                    lanes,
+                })
             }
-            JType::Scalar(lane) => Some(JVal { ty: JType::Scalar(*lane), lanes: vec![bv.lanes[0]] }),
+            JType::Scalar(lane) => Some(JVal {
+                ty: JType::Scalar(*lane),
+                lanes: vec![bv.lanes[0]],
+            }),
             JType::Struct(members) => {
                 let i = static_index?;
                 let mut off = 0usize;
                 for (mi, m) in members.iter().enumerate() {
                     if mi == i {
                         let n = m.lane_count();
-                        return Some(JVal { ty: m.clone(), lanes: bv.lanes[off..off + n].to_vec() });
+                        return Some(JVal {
+                            ty: m.clone(),
+                            lanes: bv.lanes[off..off + n].to_vec(),
+                        });
                     }
                     off += m.lane_count();
                 }
@@ -3189,23 +3764,34 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     fn eval_bitcast(&mut self, v: JVal, target_ty: JType) -> Option<JVal> {
         let from_kinds = v.ty.lane_kinds();
         let to_kinds = target_ty.lane_kinds();
-        let from_bytes: usize = from_kinds.iter().map(|l| (l.width_bits() / 8) as usize).sum();
+        let from_bytes: usize = from_kinds
+            .iter()
+            .map(|l| (l.width_bits() / 8) as usize)
+            .sum();
         let to_bytes: usize = to_kinds.iter().map(|l| (l.width_bits() / 8) as usize).sum();
         if from_bytes != to_bytes {
             return None;
         }
-        let slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-            (from_bytes.max(8)) as u32,
-            3,
-        ));
+        let slot =
+            self.builder
+                .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                    (from_bytes.max(8)) as u32,
+                    3,
+                ));
         let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
         let mut off = 0u32;
         for (lane, val) in from_kinds.iter().zip(v.lanes.iter()) {
             let sz = (lane.width_bits() / 8) as u32;
             let stored = match lane {
-                Lane::F32 => self.builder.ins().bitcast(types::I32, MemFlags::new(), *val),
-                Lane::F64 => self.builder.ins().bitcast(types::I64, MemFlags::new(), *val),
+                Lane::F32 => self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MemFlags::new(), *val),
+                Lane::F64 => self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MemFlags::new(), *val),
                 _ => *val,
             };
             let flags = MemFlags::new();
@@ -3218,8 +3804,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             let sz = (lane.width_bits() / 8) as u32;
             let flags = MemFlags::new();
             let raw = match lane {
-                Lane::F64 | Lane::S64 | Lane::U64 => self.builder.ins().load(types::I64, flags, addr, off as i32),
-                Lane::S16 | Lane::U16 => self.builder.ins().load(types::I16, flags, addr, off as i32),
+                Lane::F64 | Lane::S64 | Lane::U64 => {
+                    self.builder.ins().load(types::I64, flags, addr, off as i32)
+                }
+                Lane::S16 | Lane::U16 => {
+                    self.builder.ins().load(types::I16, flags, addr, off as i32)
+                }
                 Lane::S8 | Lane::U8 => self.builder.ins().load(types::I8, flags, addr, off as i32),
                 _ => self.builder.ins().load(types::I32, flags, addr, off as i32),
             };
@@ -3231,7 +3821,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             lanes.push(val);
             off += sz;
         }
-        Some(JVal { ty: target_ty, lanes })
+        Some(JVal {
+            ty: target_ty,
+            lanes,
+        })
     }
 
     fn abs_lane(&mut self, x: Value, lane: Lane) -> Value {
@@ -3330,7 +3923,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         let out_ty = {
             let lt = a.ty.clone();
             let rt = b.ty.clone();
-            if matches!(op, Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual) {
+            if matches!(
+                op,
+                Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
+            ) {
                 bool_shape(&lt, &rt)?
             } else if matches!(op, ShiftLeft | ShiftRight) {
                 lt
@@ -3341,8 +3937,16 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         let n = out_ty.lane_count();
         let mut lanes = Vec::with_capacity(n);
         for i in 0..n {
-            let x = if a.lanes.len() == 1 { a.lanes[0] } else { a.lanes[i] };
-            let y = if b.lanes.len() == 1 { b.lanes[0] } else { b.lanes[i] };
+            let x = if a.lanes.len() == 1 {
+                a.lanes[0]
+            } else {
+                a.lanes[i]
+            };
+            let y = if b.lanes.len() == 1 {
+                b.lanes[0]
+            } else {
+                b.lanes[i]
+            };
             let v = self.binop_lane(op, a_lane, b_lane, x, y)?;
             lanes.push(v);
         }
@@ -3367,7 +3971,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             }
         };
         match &b.ty {
-            JType::Matrix { cols: bc, rows: br, lane: bl } if *br as usize == ac && *bl == al => {
+            JType::Matrix {
+                cols: bc,
+                rows: br,
+                lane: bl,
+            } if *br as usize == ac && *bl == al => {
                 let (bc, br) = (*bc as usize, *br as usize);
                 let mut lanes = Vec::with_capacity(bc * ar);
                 for c in 0..bc {
@@ -3380,7 +3988,14 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         lanes.push(acc);
                     }
                 }
-                Some(JVal { ty: JType::Matrix { cols: bc as u8, rows: ar as u8, lane: al }, lanes })
+                Some(JVal {
+                    ty: JType::Matrix {
+                        cols: bc as u8,
+                        rows: ar as u8,
+                        lane: al,
+                    },
+                    lanes,
+                })
             }
             JType::Vector(n, bl) if *n as usize == ac && *bl == al => {
                 let mut lanes = Vec::with_capacity(ar);
@@ -3391,13 +4006,23 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     }
                     lanes.push(acc);
                 }
-                Some(JVal { ty: JType::Vector(ar as u8, al), lanes })
+                Some(JVal {
+                    ty: JType::Vector(ar as u8, al),
+                    lanes,
+                })
             }
             _ => None,
         }
     }
 
-    fn binop_lane(&mut self, op: naga::ir::BinaryOperator, a_lane: Lane, b_lane: Lane, x: Value, y: Value) -> Option<Value> {
+    fn binop_lane(
+        &mut self,
+        op: naga::ir::BinaryOperator,
+        a_lane: Lane,
+        b_lane: Lane,
+        x: Value,
+        y: Value,
+    ) -> Option<Value> {
         use naga::ir::BinaryOperator::*;
         let float_op = a_lane.is_float() || b_lane.is_float();
         Some(match op {
@@ -3415,7 +4040,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     };
                     let c = self.builder.ins().fcmp(cc, xf, yf);
                     make_bool(&mut self.builder, c)
-                } else if a_lane.is_unsigned_int() || b_lane.is_unsigned_int() || a_lane == Lane::Bool {
+                } else if a_lane.is_unsigned_int()
+                    || b_lane.is_unsigned_int()
+                    || a_lane == Lane::Bool
+                {
                     let cc = match op {
                         Equal => IntCC::Equal,
                         NotEqual => IntCC::NotEqual,
@@ -3424,7 +4052,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         Greater => IntCC::UnsignedGreaterThan,
                         _ => IntCC::UnsignedGreaterThanOrEqual,
                     };
-                    let y = if a_lane.crtype() != b_lane.crtype() { convert_lane(&mut self.builder, y, b_lane, a_lane) } else { y };
+                    let y = if a_lane.crtype() != b_lane.crtype() {
+                        convert_lane(&mut self.builder, y, b_lane, a_lane)
+                    } else {
+                        y
+                    };
                     let c = self.builder.ins().icmp(cc, x, y);
                     make_bool(&mut self.builder, c)
                 } else {
@@ -3436,7 +4068,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         Greater => IntCC::SignedGreaterThan,
                         _ => IntCC::SignedGreaterThanOrEqual,
                     };
-                    let y = if a_lane.crtype() != b_lane.crtype() { convert_lane(&mut self.builder, y, b_lane, a_lane) } else { y };
+                    let y = if a_lane.crtype() != b_lane.crtype() {
+                        convert_lane(&mut self.builder, y, b_lane, a_lane)
+                    } else {
+                        y
+                    };
                     let c = self.builder.ins().icmp(cc, x, y);
                     make_bool(&mut self.builder, c)
                 }
@@ -3495,7 +4131,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     }
                 } else {
                     let lane = a_lane;
-                    let y = if a_lane.crtype() != b_lane.crtype() { convert_lane(&mut self.builder, y, b_lane, a_lane) } else { y };
+                    let y = if a_lane.crtype() != b_lane.crtype() {
+                        convert_lane(&mut self.builder, y, b_lane, a_lane)
+                    } else {
+                        y
+                    };
                     match op {
                         Add => self.builder.ins().iadd(x, y),
                         Subtract => self.builder.ins().isub(x, y),
@@ -3551,7 +4191,6 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
     }
 }
 
-
 impl<'a, 'm> FnTranslator<'a, 'm> {
     fn f64_unary_lane(&mut self, name: &'static str, x: Value, from: Lane, to: Lane) -> Value {
         let xf = to_f64(&mut self.builder, x, from);
@@ -3587,7 +4226,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         self.builder.ins().iadd(acc, p)
                     };
                 }
-                Some(JVal { ty: JType::Scalar(a_lane), lanes: vec![acc] })
+                Some(JVal {
+                    ty: JType::Scalar(a_lane),
+                    lanes: vec![acc],
+                })
             }
             Cross => {
                 let bv = b?;
@@ -3601,8 +4243,16 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let x = pad(self, &a);
                 let y = pad(self, &bv);
                 let sub_mul = |tr: &mut Self, x1: Value, y1: Value, x2: Value, y2: Value| {
-                    let p1 = if a_lane.is_float() { tr.builder.ins().fmul(x1, y1) } else { tr.builder.ins().imul(x1, y1) };
-                    let p2 = if a_lane.is_float() { tr.builder.ins().fmul(x2, y2) } else { tr.builder.ins().imul(x2, y2) };
+                    let p1 = if a_lane.is_float() {
+                        tr.builder.ins().fmul(x1, y1)
+                    } else {
+                        tr.builder.ins().imul(x1, y1)
+                    };
+                    let p2 = if a_lane.is_float() {
+                        tr.builder.ins().fmul(x2, y2)
+                    } else {
+                        tr.builder.ins().imul(x2, y2)
+                    };
                     if a_lane.is_float() {
                         tr.builder.ins().fsub(p1, p2)
                     } else {
@@ -3614,7 +4264,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     sub_mul(self, x[2], y[0], x[0], y[2]),
                     sub_mul(self, x[0], y[1], x[1], y[0]),
                 ];
-                Some(JVal { ty: JType::Vector(3, a_lane), lanes })
+                Some(JVal {
+                    ty: JType::Vector(3, a_lane),
+                    lanes,
+                })
             }
             Length => {
                 let mut acc = self.builder.ins().f64const(0.0);
@@ -3625,7 +4278,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 let r = self.builder.ins().sqrt(acc);
                 let out = from_f64(&mut self.builder, r, a_lane);
-                Some(JVal { ty: JType::Scalar(a_lane), lanes: vec![out] })
+                Some(JVal {
+                    ty: JType::Scalar(a_lane),
+                    lanes: vec![out],
+                })
             }
             Distance => {
                 let bv = b?;
@@ -3639,7 +4295,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 let r = self.builder.ins().sqrt(acc);
                 let out = from_f64(&mut self.builder, r, a_lane);
-                Some(JVal { ty: JType::Scalar(a_lane), lanes: vec![out] })
+                Some(JVal {
+                    ty: JType::Scalar(a_lane),
+                    lanes: vec![out],
+                })
             }
             Normalize => {
                 let mut acc = self.builder.ins().f64const(0.0);
@@ -3661,7 +4320,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         self.builder.ins().select(is_zero, *x, conv)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             FaceForward => {
                 let bv = b?;
@@ -3684,7 +4346,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         self.builder.ins().select(neg, *x, conv)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Reflect => {
                 let bv = b?;
@@ -3709,7 +4374,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Refract => {
                 let bv = b?;
@@ -3748,7 +4416,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         self.builder.ins().select(k_neg, z, conv)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Outer => {
                 let bv = b?;
@@ -3765,7 +4436,14 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 let cols = bv.lanes.len() as u8;
                 let rows = a.lanes.len() as u8;
-                Some(JVal { ty: JType::Matrix { cols, rows, lane: a_lane }, lanes })
+                Some(JVal {
+                    ty: JType::Matrix {
+                        cols,
+                        rows,
+                        lane: a_lane,
+                    },
+                    lanes,
+                })
             }
             Transpose => match &a.ty {
                 JType::Matrix { cols, rows, lane } => {
@@ -3776,7 +4454,14 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                             lanes[rr * c + cc] = a.lanes[cc * r + rr];
                         }
                     }
-                    Some(JVal { ty: JType::Matrix { cols: r as u8, rows: c as u8, lane: l }, lanes })
+                    Some(JVal {
+                        ty: JType::Matrix {
+                            cols: r as u8,
+                            rows: c as u8,
+                            lane: l,
+                        },
+                        lanes,
+                    })
                 }
                 _ => Some(a),
             },
@@ -3793,7 +4478,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 let mut lanes = first;
                 lanes.extend(second);
-                Some(JVal { ty: JType::Struct(vec![a.ty.clone(), a.ty.clone()]), lanes })
+                Some(JVal {
+                    ty: JType::Struct(vec![a.ty.clone(), a.ty.clone()]),
+                    lanes,
+                })
             }
             Frexp => {
                 let mut first = Vec::with_capacity(a.lanes.len());
@@ -3824,14 +4512,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 }
                 let mut lanes = first;
                 lanes.extend(second);
-                Some(JVal { ty: JType::Struct(vec![a.ty.clone(), shape_with_lane(&a.ty, Lane::S32)]), lanes })
+                Some(JVal {
+                    ty: JType::Struct(vec![a.ty.clone(), shape_with_lane(&a.ty, Lane::S32)]),
+                    lanes,
+                })
             }
-            Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float | Pack4xI8 | Pack4xU8 | Pack4xI8Clamp | Pack4xU8Clamp => {
-                self.eval_pack(fun, &a)
-            }
-            Unpack4x8snorm | Unpack4x8unorm | Unpack2x16snorm | Unpack2x16unorm | Unpack2x16float | Unpack4xI8 | Unpack4xU8 => {
-                self.eval_unpack(fun, &a)
-            }
+            Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack2x16float
+            | Pack4xI8 | Pack4xU8 | Pack4xI8Clamp | Pack4xU8Clamp => self.eval_pack(fun, &a),
+            Unpack4x8snorm | Unpack4x8unorm | Unpack2x16snorm | Unpack2x16unorm
+            | Unpack2x16float | Unpack4xI8 | Unpack4xU8 => self.eval_unpack(fun, &a),
             QuantizeToF16 => {
                 let lanes = a
                     .lanes
@@ -3842,7 +4531,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         convert_lane(&mut self.builder, r, Lane::F32, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             ExtractBits => {
                 let off_v = b.as_ref().map(|v| v.lanes[0]);
@@ -3854,12 +4546,19 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     .iter()
                     .map(|x| {
                         let bits = self.to_bits64(*x, a_lane);
-                        let off64 = off_v.map(|o| self.to_bits64(o, off_lane)).unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0));
-                        let cnt64 = cnt_v.map(|o| self.to_bits64(o, cnt_lane)).unwrap_or_else(|| self.builder.ins().iconst(types::I64, 32));
+                        let off64 = off_v
+                            .map(|o| self.to_bits64(o, off_lane))
+                            .unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0));
+                        let cnt64 = cnt_v
+                            .map(|o| self.to_bits64(o, cnt_lane))
+                            .unwrap_or_else(|| self.builder.ins().iconst(types::I64, 32));
                         self.extract_bits_lane(bits, off64, cnt64, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             InsertBits => {
                 let bv = b?;
@@ -3875,7 +4574,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     .zip(bv.lanes.iter())
                     .map(|(base_v, ins_v)| {
                         let base_bits = self.to_bits64(*base_v, a_lane);
-                        let ins_bits = self.to_bits64(*ins_v, bv.ty.scalar_lane().unwrap_or(Lane::U32));
+                        let ins_bits =
+                            self.to_bits64(*ins_v, bv.ty.scalar_lane().unwrap_or(Lane::U32));
                         let m63 = self.builder.ins().iconst(types::I64, 63);
                         let off = self.builder.ins().band(off64, m63);
                         let c64v = self.builder.ins().iconst(types::I64, 64);
@@ -3885,7 +4585,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         let minus1 = self.builder.ins().iconst(types::I64, -1);
                         let mask0 = self.builder.ins().isub(sh, minus1);
                         let c64v = self.builder.ins().iconst(types::I64, 64);
-                        let is64 = self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, cnt64, c64v);
+                        let is64 =
+                            self.builder
+                                .ins()
+                                .icmp(IntCC::SignedGreaterThanOrEqual, cnt64, c64v);
                         let mask_base = self.builder.ins().select(is64, minus1, mask0);
                         let mask = self.builder.ins().ishl(mask_base, off);
                         let not_mask = self.builder.ins().bnot(mask);
@@ -3896,7 +4599,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         self.from_bits64(joined, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             _ => self.eval_math_scalar(fun, a, b, c),
         }
@@ -3943,7 +4649,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         };
         let mask = {
             let c64 = self.builder.ins().iconst(types::I64, 64);
-            let is64 = self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, cnt64, c64);
+            let is64 = self
+                .builder
+                .ins()
+                .icmp(IntCC::SignedGreaterThanOrEqual, cnt64, c64);
             let all_ones = self.builder.ins().iconst(types::I64, -1);
             self.builder.ins().select(is64, all_ones, mask)
         };
@@ -4008,13 +4717,33 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let bits = self.builder.func.dfg.first_result(inst);
                 acc = pack_lane(self, acc, bits, (i * 16) as u32);
             }
-            return Some(JVal { ty: result_ty, lanes: vec![acc] });
+            return Some(JVal {
+                ty: result_ty,
+                lanes: vec![acc],
+            });
         }
-        if !matches!(fun, Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm | Pack4xI8 | Pack4xI8Clamp | Pack4xU8 | Pack4xU8Clamp) {
+        if !matches!(
+            fun,
+            Pack4x8snorm
+                | Pack4x8unorm
+                | Pack2x16snorm
+                | Pack2x16unorm
+                | Pack4xI8
+                | Pack4xI8Clamp
+                | Pack4xU8
+                | Pack4xU8Clamp
+        ) {
             return None;
         }
-        let n = if matches!(fun, Pack2x16snorm | Pack2x16unorm) { 2 } else { 4 };
-        let is_float_pack = matches!(fun, Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm);
+        let n = if matches!(fun, Pack2x16snorm | Pack2x16unorm) {
+            2
+        } else {
+            4
+        };
+        let is_float_pack = matches!(
+            fun,
+            Pack4x8snorm | Pack4x8unorm | Pack2x16snorm | Pack2x16unorm
+        );
         for i in 0..n {
             let byte_val = if is_float_pack {
                 let (lo, hi, scale) = match fun {
@@ -4058,7 +4787,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             let shift = (i * if n == 4 { 8 } else { 16 }) as u32;
             acc = pack_lane(self, acc, byte_val, shift);
         }
-        Some(JVal { ty: result_ty, lanes: vec![acc] })
+        Some(JVal {
+            ty: result_ty,
+            lanes: vec![acc],
+        })
     }
 
     fn eval_unpack(&mut self, fun: naga::ir::MathFunction, a: &JVal) -> Option<JVal> {
@@ -4079,28 +4811,40 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 .map(|i| {
                     let b = extract(self, (i * 8) as u32, types::I8);
                     let f = self.builder.ins().fcvt_from_sint(types::F32, b);
-                    { let kc = self.builder.ins().f32const(127.0); self.builder.ins().fdiv(f, kc) }
+                    {
+                        let kc = self.builder.ins().f32const(127.0);
+                        self.builder.ins().fdiv(f, kc)
+                    }
                 })
                 .collect(),
             Unpack4x8unorm => (0..4)
                 .map(|i| {
                     let b = extract(self, (i * 8) as u32, types::I8);
                     let f = self.builder.ins().fcvt_from_uint(types::F32, b);
-                    { let kc = self.builder.ins().f32const(255.0); self.builder.ins().fdiv(f, kc) }
+                    {
+                        let kc = self.builder.ins().f32const(255.0);
+                        self.builder.ins().fdiv(f, kc)
+                    }
                 })
                 .collect(),
             Unpack2x16snorm => (0..2)
                 .map(|i| {
                     let b = extract(self, (i * 16) as u32, types::I16);
                     let f = self.builder.ins().fcvt_from_sint(types::F32, b);
-                    { let kc = self.builder.ins().f32const(32767.0); self.builder.ins().fdiv(f, kc) }
+                    {
+                        let kc = self.builder.ins().f32const(32767.0);
+                        self.builder.ins().fdiv(f, kc)
+                    }
                 })
                 .collect(),
             Unpack2x16unorm => (0..2)
                 .map(|i| {
                     let b = extract(self, (i * 16) as u32, types::I16);
                     let f = self.builder.ins().fcvt_from_uint(types::F32, b);
-                    { let kc = self.builder.ins().f32const(65535.0); self.builder.ins().fdiv(f, kc) }
+                    {
+                        let kc = self.builder.ins().f32const(65535.0);
+                        self.builder.ins().fdiv(f, kc)
+                    }
                 })
                 .collect(),
             Unpack2x16float => (0..2)
@@ -4136,7 +4880,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         Some(JVal { ty, lanes })
     }
 
-    fn eval_math_scalar(&mut self, fun: naga::ir::MathFunction, a: JVal, b: Option<JVal>, c: Option<JVal>) -> Option<JVal> {
+    fn eval_math_scalar(
+        &mut self,
+        fun: naga::ir::MathFunction,
+        a: JVal,
+        b: Option<JVal>,
+        c: Option<JVal>,
+    ) -> Option<JVal> {
         use naga::ir::MathFunction::*;
         let a_lane = a.ty.scalar_lane()?;
         match fun {
@@ -4157,17 +4907,28 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                             };
                             from_f64(&mut self.builder, r, a_lane)
                         } else if a_lane.is_unsigned_int() {
-                            let cc = if fun == Min { IntCC::UnsignedLessThan } else { IntCC::UnsignedGreaterThan };
+                            let cc = if fun == Min {
+                                IntCC::UnsignedLessThan
+                            } else {
+                                IntCC::UnsignedGreaterThan
+                            };
                             let cond = self.builder.ins().icmp(cc, *x, *y);
                             self.builder.ins().select(cond, *x, *y)
                         } else {
-                            let cc = if fun == Min { IntCC::SignedLessThan } else { IntCC::SignedGreaterThan };
+                            let cc = if fun == Min {
+                                IntCC::SignedLessThan
+                            } else {
+                                IntCC::SignedGreaterThan
+                            };
                             let cond = self.builder.ins().icmp(cc, *x, *y);
                             self.builder.ins().select(cond, *x, *y)
                         }
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Pow => {
                 let bv = b?;
@@ -4188,7 +4949,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         }
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Atan2 => {
                 let bv = b?;
@@ -4203,7 +4967,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Step => {
                 let bv = b?;
@@ -4224,7 +4991,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Ldexp => {
                 let bv = b?;
@@ -4240,7 +5010,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Clamp => {
                 let bv = b?;
@@ -4271,7 +5044,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         }
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Mix => {
                 let bv = b?;
@@ -4288,7 +5064,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         let z = cv.lanes[i % cv.lanes.len().max(1)];
                         let xf = to_f64(&mut self.builder, *x, a_lane);
                         let yf = to_f64(&mut self.builder, *y, a_lane);
-                        let zf = to_f64(&mut self.builder, z, cv.ty.scalar_lane().unwrap_or(Lane::F32));
+                        let zf = to_f64(
+                            &mut self.builder,
+                            z,
+                            cv.ty.scalar_lane().unwrap_or(Lane::F32),
+                        );
                         let one = self.builder.ins().f64const(1.0);
                         let omz = self.builder.ins().fsub(one, zf);
                         let p1 = self.builder.ins().fmul(xf, omz);
@@ -4297,7 +5077,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Fma => {
                 let bv = b?;
@@ -4317,7 +5100,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         }
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             SmoothStep => {
                 let bv = b?;
@@ -4333,7 +5119,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     .map(|((e0v, e1v), tv)| {
                         let e0 = to_f64(&mut self.builder, *e0v, a_lane);
                         let e1 = to_f64(&mut self.builder, *e1v, bvTY(&bv));
-                        let t = to_f64(&mut self.builder, *tv, cv.ty.scalar_lane().unwrap_or(Lane::F32));
+                        let t = to_f64(
+                            &mut self.builder,
+                            *tv,
+                            cv.ty.scalar_lane().unwrap_or(Lane::F32),
+                        );
                         let denom = self.builder.ins().fsub(e1, e0);
                         let numer = self.builder.ins().fsub(t, e0);
                         let q = self.builder.ins().fdiv(numer, denom);
@@ -4352,7 +5142,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Abs => {
                 let lanes = a
@@ -4364,7 +5157,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Saturate => {
                 let lanes = a
@@ -4381,7 +5177,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Sign => {
                 let lanes = a
@@ -4412,9 +5211,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         }
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
-            CountTrailingZeros | CountLeadingZeros | CountOneBits | ReverseBits | FirstTrailingBit | FirstLeadingBit => {
+            CountTrailingZeros | CountLeadingZeros | CountOneBits | ReverseBits
+            | FirstTrailingBit | FirstLeadingBit => {
                 if !(a_lane.is_signed_int() || a_lane.is_unsigned_int()) {
                     return None;
                 }
@@ -4455,10 +5258,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     })
                     .collect();
                 let out_lane = match fun {
-                    CountTrailingZeros | CountLeadingZeros | CountOneBits | ReverseBits => Lane::U32,
+                    CountTrailingZeros | CountLeadingZeros | CountOneBits | ReverseBits => {
+                        Lane::U32
+                    }
                     _ => Lane::S32,
                 };
-                Some(JVal { ty: shape_with_lane(&a.ty, out_lane), lanes })
+                Some(JVal {
+                    ty: shape_with_lane(&a.ty, out_lane),
+                    lanes,
+                })
             }
             Sqrt => {
                 let lanes = a
@@ -4470,7 +5278,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             InverseSqrt => {
                 let lanes = a
@@ -4484,7 +5295,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Fract => {
                 let lanes = a
@@ -4497,9 +5311,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
-            Cos | Cosh | Sin | Sinh | Tan | Tanh | Acos | Asin | Atan | Asinh | Acosh | Atanh | Exp | Exp2 | Log | Log2 | Ceil | Floor | Round | Trunc => {
+            Cos | Cosh | Sin | Sinh | Tan | Tanh | Acos | Asin | Atan | Asinh | Acosh | Atanh
+            | Exp | Exp2 | Log | Log2 | Ceil | Floor | Round | Trunc => {
                 let name: &'static str = match fun {
                     Cos => "cos",
                     Cosh => "cosh",
@@ -4532,10 +5350,17 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             Radians | Degrees => {
-                let k = if fun == Radians { (std::f64::consts::PI / 180.0) } else { (180.0 / std::f64::consts::PI) };
+                let k = if fun == Radians {
+                    (std::f64::consts::PI / 180.0)
+                } else {
+                    (180.0 / std::f64::consts::PI)
+                };
                 let lanes = a
                     .lanes
                     .iter()
@@ -4546,7 +5371,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         from_f64(&mut self.builder, r, a_lane)
                     })
                     .collect();
-                Some(JVal { ty: a.ty.clone(), lanes })
+                Some(JVal {
+                    ty: a.ty.clone(),
+                    lanes,
+                })
             }
             _ => None,
         }
@@ -4605,7 +5433,6 @@ fn d_val(_c: &JVal) -> Option<()> {
     None
 }
 
-
 impl<'a, 'm> FnTranslator<'a, 'm> {
     fn jump_exit(&mut self, killed: i32, lanes: &[Value]) {
         let k = self.builder.ins().iconst(types::I32, killed as i64);
@@ -4645,16 +5472,28 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             let rp = self.extract_jval(r, px);
             let mut lanes = Vec::with_capacity(ap.lanes.len());
             for i in 0..ap.lanes.len() {
-                let c = if cp.lanes.len() == 1 { cp.lanes[0] } else { cp.lanes[i] };
+                let c = if cp.lanes.len() == 1 {
+                    cp.lanes[0]
+                } else {
+                    cp.lanes[i]
+                };
                 let ci8 = bool_i8(&mut self.builder, c);
                 lanes.push(self.builder.ins().select(ci8, ap.lanes[i], rp.lanes[i]));
             }
-            parts.push(JVal { ty: a.ty.clone(), lanes });
+            parts.push(JVal {
+                ty: a.ty.clone(),
+                lanes,
+            });
         }
         Some(self.insert_jval(&a.ty, &parts))
     }
 
-    fn merge_local_states(&mut self, cond: &JVal, a: &[(usize, JVal)], b: &[(usize, JVal)]) -> Option<()> {
+    fn merge_local_states(
+        &mut self,
+        cond: &JVal,
+        a: &[(usize, JVal)],
+        b: &[(usize, JVal)],
+    ) -> Option<()> {
         for ((k, av), (_, bv)) in a.iter().zip(b.iter()) {
             let merged = self.select_scalarized(cond, av, bv)?;
             let (slot, _) = self.local_map.get(k)?.clone();
@@ -4711,7 +5550,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         for i in 0..nlanes {
             let mut acc: Option<Value> = None;
             for cond in &self.pred_conds {
-                let c = if cond.lanes.len() == 1 { cond.lanes[0] } else { cond.lanes[i] };
+                let c = if cond.lanes.len() == 1 {
+                    cond.lanes[0]
+                } else {
+                    cond.lanes[i]
+                };
                 acc = Some(match acc {
                     None => c,
                     Some(a) => self.builder.ins().band(a, c),
@@ -4771,9 +5614,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         }
         let cont = self.builder.create_block();
         let zeros = self.zero_result_lanes();
-        let mut args: Vec<BlockArg> = vec![BlockArg::Value(self.builder.ins().iconst(types::I32, 0))];
+        let mut args: Vec<BlockArg> =
+            vec![BlockArg::Value(self.builder.ins().iconst(types::I32, 0))];
         args.extend(zeros.iter().map(|v| BlockArg::Value(*v)));
-        self.builder.ins().brif(acc, self.exit_block, &args, cont, &[]);
+        self.builder
+            .ins()
+            .brif(acc, self.exit_block, &args, cont, &[]);
         self.builder.switch_to_block(cont);
         self.builder.seal_block(cont);
         Some(())
@@ -4803,7 +5649,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.cache.clear();
                 Some(false)
             }
-            Call { function, arguments, result } => {
+            Call {
+                function,
+                arguments,
+                result,
+            } => {
                 let callee_idx = function.index();
                 let info = self.comp.fn_infos.get(&callee_idx)?.clone();
                 let arg_vals: Vec<JVal> = arguments
@@ -4812,17 +5662,23 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     .collect::<Option<Vec<_>>>()?;
                 let in_lanes: usize = info.arg_tys.iter().map(|t| t.lane_count()).sum();
                 let out_lanes: usize = info.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
-                let in_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    (((in_lanes.max(1) + 1) * 8 + self.comp.uniform_total_bytes + self.comp.handle_total_slots * 8)
-                        * if self.batch { 4 } else { 1 }) as u32,
-                    3,
-                ));
-                let out_slot = self.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    ((out_lanes.max(1) * 8) * if self.batch { 4 } else { 1 }) as u32,
-                    3,
-                ));
+                let in_slot = self.builder.create_sized_stack_slot(
+                    cranelift::codegen::ir::StackSlotData::new(
+                        cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                        (((in_lanes.max(1) + 1) * 8
+                            + self.comp.uniform_total_bytes
+                            + self.comp.handle_total_slots * 8)
+                            * if self.batch { 4 } else { 1 }) as u32,
+                        3,
+                    ),
+                );
+                let out_slot = self.builder.create_sized_stack_slot(
+                    cranelift::codegen::ir::StackSlotData::new(
+                        cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                        ((out_lanes.max(1) * 8) * if self.batch { 4 } else { 1 }) as u32,
+                        3,
+                    ),
+                );
                 let in_addr = self.builder.ins().stack_addr(types::I64, in_slot, 0);
                 let out_addr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
                 let mut off = 0u32;
@@ -4850,11 +5706,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         for (byte_offset, byte_len) in &regions {
                             let words = byte_len / 8;
                             for w in 0..words {
-                                let src_off = my_base * 4 + px * total + *byte_offset as i64 + w as i64 * 8;
+                                let src_off =
+                                    my_base * 4 + px * total + *byte_offset as i64 + w as i64 * 8;
                                 let src_base = self.builder.ins().iconst(types::I64, src_off);
                                 let src_addr = self.builder.ins().iadd(my_in, src_base);
                                 let v = load_lane(&mut self.builder, src_addr, 0, Lane::U64);
-                                let dst_off = callee_base * 4 + px * total + *byte_offset as i64 + w as i64 * 8;
+                                let dst_off = callee_base * 4
+                                    + px * total
+                                    + *byte_offset as i64
+                                    + w as i64 * 8;
                                 let dst_base = self.builder.ins().iconst(types::I64, dst_off);
                                 let dst_addr = self.builder.ins().iadd(in_addr, dst_base);
                                 store_lane(&mut self.builder, dst_addr, 0, Lane::U64, v);
@@ -4888,7 +5748,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         for w in 0..words {
                             let src_off = (my_base + byte_offset as i64 + (w as i64) * 8) as u32;
                             let v = load_lane(&mut self.builder, my_in, src_off, Lane::U64);
-                            let dst_off = (callee_base + byte_offset as i64 + (w as i64) * 8) as u32;
+                            let dst_off =
+                                (callee_base + byte_offset as i64 + (w as i64) * 8) as u32;
                             store_lane(&mut self.builder, in_addr, dst_off, Lane::U64, v);
                         }
                     }
@@ -4909,9 +5770,12 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let cond = self.builder.ins().icmp(IntCC::NotEqual, killed_v, zero);
                 let cont = self.builder.create_block();
                 let zeros = self.zero_result_lanes();
-                let mut exit_args: Vec<BlockArg> = vec![BlockArg::Value(self.builder.ins().iconst(types::I32, 1))];
+                let mut exit_args: Vec<BlockArg> =
+                    vec![BlockArg::Value(self.builder.ins().iconst(types::I32, 1))];
                 exit_args.extend(zeros.iter().map(|v| BlockArg::Value(*v)));
-                self.builder.ins().brif(cond, self.exit_block, &exit_args, cont, &[]);
+                self.builder
+                    .ins()
+                    .brif(cond, self.exit_block, &exit_args, cont, &[]);
                 self.builder.switch_to_block(cont);
                 self.builder.seal_block(cont);
                 self.cache.clear();
@@ -4920,7 +5784,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     for (i, lane) in rty.lane_kinds().iter().enumerate() {
                         lanes.push(self.ld(out_addr, (i * 8) as u32, *lane));
                     }
-                    let rv = JVal { ty: rty.clone(), lanes };
+                    let rv = JVal {
+                        ty: rty.clone(),
+                        lanes,
+                    };
                     self.call_results.insert(callee_idx, rv.clone());
                     self.cache.insert(rh.index(), rv.clone());
                     if self.is_entry {
@@ -4937,7 +5804,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         Some(h) => self.eval(self.arena, *h)?,
                         None => {
                             let ty = self.result_jtype()?;
-                            JVal { ty, lanes: self.zero_result_lanes() }
+                            JVal {
+                                ty,
+                                lanes: self.zero_result_lanes(),
+                            }
                         }
                     };
                     let n = v.lanes.len();
@@ -4945,7 +5815,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     for i in 0..n {
                         let mut acc: Option<Value> = None;
                         for cond in &self.pred_conds {
-                            let c = if cond.lanes.len() == 1 { cond.lanes[0] } else { cond.lanes[i] };
+                            let c = if cond.lanes.len() == 1 {
+                                cond.lanes[0]
+                            } else {
+                                cond.lanes[i]
+                            };
                             acc = Some(match acc {
                                 None => c,
                                 Some(a) => self.builder.ins().band(a, c),
@@ -4986,17 +5860,20 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     }
                     None => self.zero_result_lanes(),
                 };
-                let lanes = if self.batch && self.pred_conds.is_empty() && self.pred_ret_slot.is_some() {
-                    self.pred_merge(lanes)?
-                } else {
-                    lanes
-                };
+                let lanes =
+                    if self.batch && self.pred_conds.is_empty() && self.pred_ret_slot.is_some() {
+                        self.pred_merge(lanes)?
+                    } else {
+                        lanes
+                    };
                 self.jump_exit(0, &lanes);
                 Some(true)
             }
             Kill => {
                 if self.batch && !self.pred_conds.is_empty() {
-                    let Some(ks) = self.pred_kill_slot else { return None };
+                    let Some(ks) = self.pred_kill_slot else {
+                        return None;
+                    };
                     let eff = self.effective_cond(1);
                     let kaddr = self.builder.ins().stack_addr(types::I64, ks, 0);
                     let old = self.ld(kaddr, 0, Lane::S32);
@@ -5008,7 +5885,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.jump_exit(1, &zeros);
                 Some(true)
             }
-            If { condition, accept, reject } => {
+            If {
+                condition,
+                accept,
+                reject,
+            } => {
                 if self.batch {
                     let cond_v = self.eval(self.arena, *condition)?;
                     let snaps0 = self.snapshot_locals();
@@ -5023,7 +5904,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     let ones = self.builder.ins().splat(types::I32.by(4).unwrap(), c255);
                     let neg_cond = JVal {
                         ty: cond_v.ty.clone(),
-                        lanes: cond_v.lanes.iter().map(|l| self.builder.ins().bxor(*l, ones)).collect(),
+                        lanes: cond_v
+                            .lanes
+                            .iter()
+                            .map(|l| self.builder.ins().bxor(*l, ones))
+                            .collect(),
                     };
                     self.pred_conds.push(neg_cond);
                     self.restore_locals(&snaps0);
@@ -5038,13 +5923,19 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                             let c255 = self.builder.ins().iconst(types::I32, 255);
                             let ones = self.builder.ins().splat(types::I32.by(4).unwrap(), c255);
                             let mut combined = self.builder.ins().iconst(types::I32, 0);
-                            let czero = self.builder.ins().splat(types::I32.by(4).unwrap(), combined);
+                            let czero = self
+                                .builder
+                                .ins()
+                                .splat(types::I32.by(4).unwrap(), combined);
                             combined = czero;
                             for m in stack_top[break_mark..].iter() {
                                 combined = self.builder.ins().bor(combined, *m);
                             }
                             let not_break = self.builder.ins().bxor(combined, ones);
-                            self.pred_conds.push(JVal { ty: JType::Scalar(Lane::Bool), lanes: vec![not_break] });
+                            self.pred_conds.push(JVal {
+                                ty: JType::Scalar(Lane::Bool),
+                                lanes: vec![not_break],
+                            });
                         }
                     }
                     self.cache = saved_cache;
@@ -5086,7 +5977,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.call_results = saved_calls;
                 Some(false)
             }
-            Loop { body, continuing, break_if } => {
+            Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
                 if self.batch {
                     let header = self.builder.create_block();
                     let body_b = self.builder.create_block();
@@ -5106,7 +6001,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         let ones = self.builder.ins().splat(act_ty, c255);
                         let czero = self.builder.ins().iconst(types::I32, 0);
                         let mut ret_any = self.builder.ins().splat(act_ty, czero);
-                        let maddr = self.builder.ins().stack_addr(types::I64, self.pred_ret_mask_slot.unwrap(), 0);
+                        let maddr = self.builder.ins().stack_addr(
+                            types::I64,
+                            self.pred_ret_mask_slot.unwrap(),
+                            0,
+                        );
                         for i in 0..self.exit_result_lanes.len() {
                             let m = self.ld(maddr, (i * 8) as u32, Lane::S32);
                             ret_any = self.builder.ins().bor(ret_any, m);
@@ -5114,29 +6013,44 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         let not_ret = self.builder.ins().bxor(ret_any, ones);
                         init_active = self.builder.ins().band(init_active, not_ret);
                     }
-                    self.builder.ins().jump(header, &[BlockArg::Value(init_active)]);
+                    self.builder
+                        .ins()
+                        .jump(header, &[BlockArg::Value(init_active)]);
                     self.builder.switch_to_block(header);
                     let header_active = self.builder.block_params(header)[0];
-                    self.builder.ins().jump(body_b, &[BlockArg::Value(header_active)]);
+                    self.builder
+                        .ins()
+                        .jump(body_b, &[BlockArg::Value(header_active)]);
                     self.builder.switch_to_block(body_b);
                     self.builder.seal_block(body_b);
                     let active_v = self.builder.block_params(body_b)[0];
-                    let active_cond = JVal { ty: JType::Scalar(Lane::Bool), lanes: vec![active_v] };
+                    let active_cond = JVal {
+                        ty: JType::Scalar(Lane::Bool),
+                        lanes: vec![active_v],
+                    };
                     let snaps = self.snapshot_locals();
                     let saved_cache = self.cache.clone();
                     let saved_calls = self.call_results.clone();
-                    self.loop_stack.push(LoopCtx { continuing: cont_b, end: end_b });
+                    self.loop_stack.push(LoopCtx {
+                        continuing: cont_b,
+                        end: end_b,
+                    });
                     self.loop_break_stack.push(Vec::new());
                     self.pred_conds.push(active_cond.clone());
                     let _ = self.tr_block(body)?;
                     self.pred_conds.pop();
                     let break_masks = self.loop_break_stack.pop().unwrap_or_default();
                     self.loop_stack.pop();
-                    self.builder.ins().jump(cont_b, &[BlockArg::Value(active_v)]);
+                    self.builder
+                        .ins()
+                        .jump(cont_b, &[BlockArg::Value(active_v)]);
                     self.builder.switch_to_block(cont_b);
                     self.builder.seal_block(cont_b);
                     let cont_active = self.builder.block_params(cont_b)[0];
-                    let cont_cond = JVal { ty: JType::Scalar(Lane::Bool), lanes: vec![cont_active] };
+                    let cont_cond = JVal {
+                        ty: JType::Scalar(Lane::Bool),
+                        lanes: vec![cont_active],
+                    };
                     let after_body = self.snapshot_locals();
                     self.pred_conds.push(cont_cond.clone());
                     let _ = self.tr_block(continuing)?;
@@ -5170,7 +6084,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     }
                     let czero = self.builder.ins().iconst(types::I32, 0);
                     let is_active = self.builder.ins().icmp(IntCC::NotEqual, any, czero);
-                    self.builder.ins().brif(is_active, header, &[BlockArg::Value(new_active)], end_b, &[]);
+                    self.builder.ins().brif(
+                        is_active,
+                        header,
+                        &[BlockArg::Value(new_active)],
+                        end_b,
+                        &[],
+                    );
                     self.builder.seal_block(header);
                     self.builder.switch_to_block(end_b);
                     self.builder.seal_block(end_b);
@@ -5187,7 +6107,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.builder.ins().jump(body_b, &[]);
                 self.builder.switch_to_block(body_b);
                 self.builder.seal_block(body_b);
-                self.loop_stack.push(LoopCtx { continuing: cont_b, end: end_b });
+                self.loop_stack.push(LoopCtx {
+                    continuing: cont_b,
+                    end: end_b,
+                });
                 self.cache = saved_cache.clone();
                 self.call_results = saved_calls.clone();
                 let d_body = self.tr_block(body)?;
@@ -5199,7 +6122,10 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.builder.seal_block(cont_b);
                 self.cache = saved_cache.clone();
                 self.call_results = saved_calls.clone();
-                self.loop_stack.push(LoopCtx { continuing: cont_b, end: end_b });
+                self.loop_stack.push(LoopCtx {
+                    continuing: cont_b,
+                    end: end_b,
+                });
                 let d_cont = self.tr_block(continuing)?;
                 self.loop_stack.pop();
                 if !d_cont {
@@ -5228,8 +6154,11 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 let saved_cache = self.cache.clone();
                 let saved_calls = self.call_results.clone();
                 let end_b = self.builder.create_block();
-                let case_blocks: Vec<cranelift::codegen::ir::Block> = cases.iter().map(|_| self.builder.create_block()).collect();
-                let default_idx = cases.iter().position(|cs| cs.value == naga::ir::SwitchValue::Default);
+                let case_blocks: Vec<cranelift::codegen::ir::Block> =
+                    cases.iter().map(|_| self.builder.create_block()).collect();
+                let default_idx = cases
+                    .iter()
+                    .position(|cs| cs.value == naga::ir::SwitchValue::Default);
                 let default_target = default_idx.map(|i| case_blocks[i]).unwrap_or(end_b);
                 let mut fallthrough_target = default_target;
                 for (i, cs) in cases.iter().enumerate() {
@@ -5241,7 +6170,9 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     if let Some(n) = case_val {
                         let cmp = self.builder.ins().icmp_imm(IntCC::Equal, sel64, n);
                         let next_check = self.builder.create_block();
-                        self.builder.ins().brif(cmp, case_blocks[i], &[], next_check, &[]);
+                        self.builder
+                            .ins()
+                            .brif(cmp, case_blocks[i], &[], next_check, &[]);
                         self.builder.switch_to_block(next_check);
                         self.builder.seal_block(next_check);
                         fallthrough_target = next_check;
@@ -5333,7 +6264,9 @@ fn collect_call_result_tys(
         use naga::ir::Statement::*;
         for stmt in block.iter() {
             match stmt {
-                Call { function, result, .. } => {
+                Call {
+                    function, result, ..
+                } => {
                     if result.is_some() {
                         if let Some(info) = fn_infos.get(&function.index()) {
                             if let Some(rt) = &info.result_ty {
@@ -5347,7 +6280,9 @@ fn collect_call_result_tys(
                     walk_block(module, accept, fn_infos, out);
                     walk_block(module, reject, fn_infos, out);
                 }
-                Loop { body, continuing, .. } => {
+                Loop {
+                    body, continuing, ..
+                } => {
                     walk_block(module, body, fn_infos, out);
                     walk_block(module, continuing, fn_infos, out);
                 }
@@ -5383,7 +6318,11 @@ fn reachable_functions(module: &NagaModule, entry_idx: usize) -> Option<Vec<usiz
                         2 => {}
                         _ => {
                             state.insert(idx, 1);
-                            let f = module.functions.iter().find(|(h, _)| h.index() == idx).map(|(_, f)| f)?;
+                            let f = module
+                                .functions
+                                .iter()
+                                .find(|(h, _)| h.index() == idx)
+                                .map(|(_, f)| f)?;
                             scan_block(&f.body, out, seen, state, module)?;
                             state.insert(idx, 2);
                             if seen.insert(idx) {
@@ -5397,7 +6336,9 @@ fn reachable_functions(module: &NagaModule, entry_idx: usize) -> Option<Vec<usiz
                     scan_block(accept, out, seen, state, module)?;
                     scan_block(reject, out, seen, state, module)?;
                 }
-                Loop { body, continuing, .. } => {
+                Loop {
+                    body, continuing, ..
+                } => {
                     scan_block(body, out, seen, state, module)?;
                     scan_block(continuing, out, seen, state, module)?;
                 }
@@ -5415,14 +6356,29 @@ fn reachable_functions(module: &NagaModule, entry_idx: usize) -> Option<Vec<usiz
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut state = HashMap::new();
-    scan_block(&entry.function.body, &mut out, &mut seen, &mut state, module)?;
+    scan_block(
+        &entry.function.body,
+        &mut out,
+        &mut seen,
+        &mut state,
+        module,
+    )?;
     Some(out)
 }
 
-fn scan_bail(module: &NagaModule, arena: &Arena<Expression>, body: &naga::ir::Block, is_entry_arena: bool) -> Option<()> {
+fn scan_bail(
+    module: &NagaModule,
+    arena: &Arena<Expression>,
+    body: &naga::ir::Block,
+    is_entry_arena: bool,
+) -> Option<()> {
     for (_, e) in arena.iter() {
         match e {
-            Expression::ImageSample { gather, offset, .. } if gather.is_some() || offset.is_some() => return None,
+            Expression::ImageSample { gather, offset, .. }
+                if gather.is_some() || offset.is_some() =>
+            {
+                return None;
+            }
             Expression::ImageLoad { sample, .. } if sample.is_some() => return None,
             Expression::Override(_)
             | Expression::AtomicResult { .. }
@@ -5443,13 +6399,20 @@ fn scan_bail(module: &NagaModule, arena: &Arena<Expression>, body: &naga::ir::Bl
         use naga::ir::Statement::*;
         for stmt in block.iter() {
             match stmt {
-                ImageStore { .. } | ImageAtomic { .. } | Atomic { .. } | WorkGroupUniformLoad { .. } | ControlBarrier(_) | MemoryBarrier(_) => return None,
+                ImageStore { .. }
+                | ImageAtomic { .. }
+                | Atomic { .. }
+                | WorkGroupUniformLoad { .. }
+                | ControlBarrier(_)
+                | MemoryBarrier(_) => return None,
                 Block(b) => walk(b)?,
                 If { accept, reject, .. } => {
                     walk(accept)?;
                     walk(reject)?;
                 }
-                Loop { body, continuing, .. } => {
+                Loop {
+                    body, continuing, ..
+                } => {
                     walk(body)?;
                     walk(continuing)?;
                 }
@@ -5466,11 +6429,19 @@ fn scan_bail(module: &NagaModule, arena: &Arena<Expression>, body: &naga::ir::Bl
     walk(body)
 }
 
-pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashSet<CaptureKey>) -> Option<Arc<CompiledEntry>> {
+pub fn compile_entry(
+    module: &NagaModule,
+    entry_idx: usize,
+    capture_keys: &HashSet<CaptureKey>,
+) -> Option<Arc<CompiledEntry>> {
     compile_entry_inner(module, entry_idx, capture_keys, false)
 }
 
-pub fn compile_entry_batch(module: &NagaModule, entry_idx: usize, capture_keys: &HashSet<CaptureKey>) -> Option<Arc<CompiledEntry>> {
+pub fn compile_entry_batch(
+    module: &NagaModule,
+    entry_idx: usize,
+    capture_keys: &HashSet<CaptureKey>,
+) -> Option<Arc<CompiledEntry>> {
     if !batch_scan_ok(module, entry_idx) {
         return None;
     }
@@ -5485,13 +6456,18 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
             Emit(_) | Store { .. } | Return { .. } | Call { .. } | Kill => true,
             Block(b) => block_ok(b, arena),
             If { accept, reject, .. } => block_ok(accept, arena) && block_ok(reject, arena),
-            Loop { body, continuing, .. } => block_ok(body, arena) && block_ok(continuing, arena),
+            Loop {
+                body, continuing, ..
+            } => block_ok(body, arena) && block_ok(continuing, arena),
             _ => false,
         })
     }
     fn lanes_ok(jt: &JType) -> bool {
         !jt.contains_pointer()
-            && jt.lane_kinds().iter().all(|l| matches!(l, Lane::F32 | Lane::S32 | Lane::U32 | Lane::Bool))
+            && jt
+                .lane_kinds()
+                .iter()
+                .all(|l| matches!(l, Lane::F32 | Lane::S32 | Lane::U32 | Lane::Bool))
     }
     fn fn_ok(module: &NagaModule, func: &naga::ir::Function) -> bool {
         if !block_ok(&func.body, &func.expressions) {
@@ -5539,7 +6515,9 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
                 | Expression::ImageLoad { .. }
                 | Expression::ImageSample { .. }
                 | Expression::Bitcast { .. } => true,
-                Expression::ZeroValue(ty) => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
+                Expression::ZeroValue(ty) => crate::jit::jtype_of(module, *ty)
+                    .map(|jt| lanes_ok(&jt))
+                    .unwrap_or(false),
                 Expression::Access { .. } => true,
                 Expression::GlobalVariable(g) => matches!(
                     module.global_variables[*g].space,
@@ -5551,8 +6529,12 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
                 return false;
             }
             let ty_ok = match e {
-                Expression::Compose { ty, .. } => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
-                Expression::Bitcast { ty, .. } => crate::jit::jtype_of(module, *ty).map(|jt| lanes_ok(&jt)).unwrap_or(false),
+                Expression::Compose { ty, .. } => crate::jit::jtype_of(module, *ty)
+                    .map(|jt| lanes_ok(&jt))
+                    .unwrap_or(false),
+                Expression::Bitcast { ty, .. } => crate::jit::jtype_of(module, *ty)
+                    .map(|jt| lanes_ok(&jt))
+                    .unwrap_or(false),
                 _ => true,
             };
             if !ty_ok {
@@ -5584,7 +6566,12 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
     true
 }
 
-pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture_keys: &HashSet<CaptureKey>, batch: bool) -> Option<Arc<CompiledEntry>> {
+pub(crate) fn compile_entry_inner(
+    module: &NagaModule,
+    entry_idx: usize,
+    capture_keys: &HashSet<CaptureKey>,
+    batch: bool,
+) -> Option<Arc<CompiledEntry>> {
     if std::env::var("RECWGPU_DISABLE_JIT").as_deref() == Ok("1") {
         return None;
     }
@@ -5635,16 +6622,30 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
     }
     let handle_total_slots = handle_regions.len();
     let _ = batch;
-    if capture_keys.iter().any(|(kind, idx, _)| *kind != 0 || *idx != entry_idx) {
+    if capture_keys
+        .iter()
+        .any(|(kind, idx, _)| *kind != 0 || *idx != entry_idx)
+    {
         return None;
     }
     let reachable = reachable_functions(module, entry_idx)?;
     let entry = &module.entry_points[entry_idx];
-    if scan_bail(module, &entry.function.expressions, &entry.function.body, true).is_none() {
+    if scan_bail(
+        module,
+        &entry.function.expressions,
+        &entry.function.body,
+        true,
+    )
+    .is_none()
+    {
         return None;
     }
     for &fi in &reachable {
-        let f = module.functions.iter().find(|(h, _)| h.index() == fi).map(|(_, f)| f)?;
+        let f = module
+            .functions
+            .iter()
+            .find(|(h, _)| h.index() == fi)
+            .map(|(_, f)| f)?;
         if scan_bail(module, &f.expressions, &f.body, false).is_none() {
             return None;
         }
@@ -5678,15 +6679,22 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
         }
     };
     for &fi in &reachable {
-        let f = module.functions.iter().find(|(h, _)| h.index() == fi).map(|(_, f)| f)?;
+        let f = module
+            .functions
+            .iter()
+            .find(|(h, _)| h.index() == fi)
+            .map(|(_, f)| f)?;
         match make_info(f) {
-            Some(info) => { fn_infos.insert(fi, info); }
+            Some(info) => {
+                fn_infos.insert(fi, info);
+            }
             None => {
                 return None;
             }
         }
     }
-    let mut builder = JITBuilder::with_flags(&[], cranelift_module::default_libcall_names()).ok()?;
+    let mut builder =
+        JITBuilder::with_flags(&[], cranelift_module::default_libcall_names()).ok()?;
     for (name, f) in LIBM_F64_UNARY {
         builder.symbol(*name, *f as *const u8);
     }
@@ -5696,16 +6704,27 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
     builder.symbol("fmod", fmod as *const u8);
     builder.symbol("ldexp", ldexp as *const u8);
     builder.symbol("fmodf", fmodf as *const u8);
-    builder.symbol("recwgpu_half_roundtrip", recwgpu_half_roundtrip as *const u8);
+    builder.symbol(
+        "recwgpu_half_roundtrip",
+        recwgpu_half_roundtrip as *const u8,
+    );
     builder.symbol("recwgpu_half_to_f32", recwgpu_half_to_f32_host as *const u8);
-    builder.symbol("recwgpu_f32_to_half_bits", recwgpu_f32_to_half_bits_host as *const u8);
+    builder.symbol(
+        "recwgpu_f32_to_half_bits",
+        recwgpu_f32_to_half_bits_host as *const u8,
+    );
     builder.symbol("recwgpu_tex_load", recwgpu_tex_load_host as *const u8);
     builder.symbol("recwgpu_tex_sample", recwgpu_tex_sample_host as *const u8);
     builder.symbol("recwgpu_image_query", recwgpu_image_query_host as *const u8);
     let mut jit = JITModule::new(builder);
     let sig = packet_sig();
     let mut libcalls: HashMap<&'static str, cranelift_module::FuncId> = HashMap::new();
-    let declare_lib = |jit: &mut JITModule, libcalls: &mut HashMap<&'static str, cranelift_module::FuncId>, name: &'static str, params: &[Type], ret: Type| -> Option<()> {
+    let declare_lib = |jit: &mut JITModule,
+                       libcalls: &mut HashMap<&'static str, cranelift_module::FuncId>,
+                       name: &'static str,
+                       params: &[Type],
+                       ret: Type|
+     -> Option<()> {
         let mut s = Signature::new(cranelift::codegen::isa::CallConv::Fast);
         for p in params {
             s.params.push(AbiParam::new(*p));
@@ -5718,20 +6737,82 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
     for (name, _) in LIBM_F64_UNARY {
         declare_lib(&mut jit, &mut libcalls, name, &[types::F64], types::F64)?;
     }
-    declare_lib(&mut jit, &mut libcalls, "pow", &[types::F64, types::F64], types::F64)?;
-    declare_lib(&mut jit, &mut libcalls, "powf", &[types::F32, types::F32], types::F32)?;
-    declare_lib(&mut jit, &mut libcalls, "atan2", &[types::F64, types::F64], types::F64)?;
-    declare_lib(&mut jit, &mut libcalls, "fmod", &[types::F64, types::F64], types::F64)?;
-    declare_lib(&mut jit, &mut libcalls, "ldexp", &[types::F64, types::I32], types::F64)?;
-    declare_lib(&mut jit, &mut libcalls, "fmodf", &[types::F32, types::F32], types::F32)?;
-    declare_lib(&mut jit, &mut libcalls, "recwgpu_half_roundtrip", &[types::F32], types::F32)?;
-    declare_lib(&mut jit, &mut libcalls, "recwgpu_half_to_f32", &[types::I32], types::F32)?;
-    declare_lib(&mut jit, &mut libcalls, "recwgpu_f32_to_half_bits", &[types::F32], types::I32)?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "pow",
+        &[types::F64, types::F64],
+        types::F64,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "powf",
+        &[types::F32, types::F32],
+        types::F32,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "atan2",
+        &[types::F64, types::F64],
+        types::F64,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "fmod",
+        &[types::F64, types::F64],
+        types::F64,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "ldexp",
+        &[types::F64, types::I32],
+        types::F64,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "fmodf",
+        &[types::F32, types::F32],
+        types::F32,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "recwgpu_half_roundtrip",
+        &[types::F32],
+        types::F32,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "recwgpu_half_to_f32",
+        &[types::I32],
+        types::F32,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "recwgpu_f32_to_half_bits",
+        &[types::F32],
+        types::I32,
+    )?;
     declare_lib(
         &mut jit,
         &mut libcalls,
         "recwgpu_tex_load",
-        &[types::I64, types::I32, types::I32, types::I32, types::I32, types::I32, types::I64],
+        &[
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I64,
+        ],
         types::I32,
     )?;
     declare_lib(
@@ -5746,15 +6827,31 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
         &mut libcalls,
         "recwgpu_tex_sample",
         &[
-            types::I64, types::I64, types::F32, types::F32, types::F32, types::I32, types::F32, types::I32,
-            types::F32, types::F32, types::F32, types::F32, types::F32, types::I32, types::F32, types::I32,
+            types::I64,
+            types::I64,
+            types::F32,
+            types::F32,
+            types::F32,
+            types::I32,
+            types::F32,
+            types::I32,
+            types::F32,
+            types::F32,
+            types::F32,
+            types::F32,
+            types::F32,
+            types::I32,
+            types::F32,
+            types::I32,
             types::I64,
         ],
         types::I32,
     )?;
     let mut func_ids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
     for &fi in &reachable {
-        let id = jit.declare_function(&format!("fn{fi}"), Linkage::Export, &sig).ok()?;
+        let id = jit
+            .declare_function(&format!("fn{fi}"), Linkage::Export, &sig)
+            .ok()?;
         func_ids.insert(fi, id);
     }
     let entry_id = jit.declare_function("entry", Linkage::Export, &sig).ok()?;
@@ -5776,28 +6873,67 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
     };
     let mut ctrl = ControlPlane::default();
     for &fi in &reachable {
-        let f = module.functions.iter().find(|(h, _)| h.index() == fi).map(|(_, f)| f)?;
+        let f = module
+            .functions
+            .iter()
+            .find(|(h, _)| h.index() == fi)
+            .map(|(_, f)| f)?;
         let info = comp.fn_infos.get(&fi)?.clone();
         let fid = comp.func_ids[&fi];
-        if compile_function(&mut comp, &mut jit, fid, f, &info, false, &mut ctrl, false, batch).is_none() {
+        if compile_function(
+            &mut comp, &mut jit, fid, f, &info, false, &mut ctrl, false, batch,
+        )
+        .is_none()
+        {
             return None;
         }
     }
-    let entry_info_clone = FnInfo { arg_tys: entry_info.arg_tys.clone(), result_ty: entry_info.result_ty.clone() };
-    if compile_function(&mut comp, &mut jit, entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, false, batch).is_none() {
-        if batch {
-        }
+    let entry_info_clone = FnInfo {
+        arg_tys: entry_info.arg_tys.clone(),
+        result_ty: entry_info.result_ty.clone(),
+    };
+    if compile_function(
+        &mut comp,
+        &mut jit,
+        entry_id,
+        &entry.function,
+        &entry_info_clone,
+        true,
+        &mut ctrl,
+        false,
+        batch,
+    )
+    .is_none()
+    {
+        if batch {}
         return None;
     }
-    let capture_entry_id = jit.declare_function("entry_capture", Linkage::Export, &sig).ok()?;
+    let capture_entry_id = jit
+        .declare_function("entry_capture", Linkage::Export, &sig)
+        .ok()?;
     if !comp.captures.is_empty()
-        && compile_function(&mut comp, &mut jit, capture_entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, true, batch).is_none()
+        && compile_function(
+            &mut comp,
+            &mut jit,
+            capture_entry_id,
+            &entry.function,
+            &entry_info_clone,
+            true,
+            &mut ctrl,
+            true,
+            batch,
+        )
+        .is_none()
     {
         return None;
     }
     jit.finalize_definitions().ok()?;
     let raw_func_ptr = jit.get_finalized_function(entry_id) as usize;
-    let (func_ptr, batch_func_ptr) = if batch { (0, raw_func_ptr) } else { (raw_func_ptr, 0) };
+    let (func_ptr, batch_func_ptr) = if batch {
+        (0, raw_func_ptr)
+    } else {
+        (raw_func_ptr, 0)
+    };
     let capture_func_ptr = if comp.captures.is_empty() {
         0
     } else {
@@ -5805,7 +6941,11 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
     };
     let arg_tys = entry_info.arg_tys.clone();
     let uniform_base_slot: usize = arg_tys.iter().map(|t| t.lane_count()).sum::<usize>()
-        + comp.deriv_sites.iter().map(|s| s.ty.lane_count() * 2).sum::<usize>()
+        + comp
+            .deriv_sites
+            .iter()
+            .map(|s| s.ty.lane_count() * 2)
+            .sum::<usize>()
         + comp.deriv_sites.len()
         + 1;
     let mut uniform_regions_final = comp.uniform_regions.clone();
@@ -5823,7 +6963,11 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
         .as_ref()
         .map(|t| t.lane_count())
         .unwrap_or(0)
-        + comp.captures.iter().map(|c| c.ty.lane_count()).sum::<usize>();
+        + comp
+            .captures
+            .iter()
+            .map(|c| c.ty.lane_count())
+            .sum::<usize>();
     let outputs = {
         let mut v: Vec<OutputSlot> = Vec::new();
         if let Some(r) = &entry.function.result {
@@ -5836,7 +6980,11 @@ pub(crate) fn compile_entry_inner(module: &NagaModule, entry_idx: usize, capture
     let arg_slots: usize = arg_tys.iter().map(|t| t.lane_count()).sum();
     let deriv_site_lanes: Vec<usize> = comp.deriv_sites.iter().map(|s| s.ty.lane_count()).collect();
     let deriv_presence_base = arg_slots + deriv_site_lanes.iter().map(|n| n * 2).sum::<usize>();
-    let result_lanes: usize = entry_info.result_ty.as_ref().map(|t| t.lane_count()).unwrap_or(0);
+    let result_lanes: usize = entry_info
+        .result_ty
+        .as_ref()
+        .map(|t| t.lane_count())
+        .unwrap_or(0);
     let capture_lanes: Vec<usize> = comp.captures.iter().map(|c| c.ty.lane_count()).collect();
     Some(Arc::new(CompiledEntry {
         func_ptr,
@@ -5901,7 +7049,13 @@ extern "C" fn recwgpu_tex_load_host(
     } else {
         Some(layer)
     };
-    let result = crate::texture::image_load(&Val::Texture(view), &coord, layer_opt, mip.max(0) as u32, None);
+    let result = crate::texture::image_load(
+        &Val::Texture(view),
+        &coord,
+        layer_opt,
+        mip.max(0) as u32,
+        None,
+    );
     for (i, s) in result.flat_scalars().iter().enumerate() {
         unsafe {
             *out.add(i) = scalar_slot(s, val_lane_kind(s));
@@ -5950,7 +7104,14 @@ extern "C" fn recwgpu_tex_sample_host(
         ),
         _ => lod,
     };
-    let sampled = crate::texture::sample_texture_level(&view, &sampler, lod_val, [u, v, w], layer, clamp_to_edge != 0);
+    let sampled = crate::texture::sample_texture_level(
+        &view,
+        &sampler,
+        lod_val,
+        [u, v, w],
+        layer,
+        clamp_to_edge != 0,
+    );
     if has_depth_ref != 0 {
         if let Some(cmp) = sampler.compare {
             let pass = crate::texture::compare_fn(cmp, sampled[0], depth_ref);
@@ -5968,7 +7129,12 @@ extern "C" fn recwgpu_tex_sample_host(
     0
 }
 
-extern "C" fn recwgpu_image_query_host(tex: *const crate::types::TextureViewInner, kind: i32, level: i32, out: *mut u64) -> i32 {
+extern "C" fn recwgpu_image_query_host(
+    tex: *const crate::types::TextureViewInner,
+    kind: i32,
+    level: i32,
+    out: *mut u64,
+) -> i32 {
     if tex.is_null() {
         return 0;
     }
@@ -5976,12 +7142,21 @@ extern "C" fn recwgpu_image_query_host(tex: *const crate::types::TextureViewInne
     let values: [u64; 3] = match kind {
         0 => {
             let mip = level.max(0) as u32;
-            let idx = ((view.base_mip_level + mip) as usize).min(view.texture.levels.len().saturating_sub(1));
+            let idx = ((view.base_mip_level + mip) as usize)
+                .min(view.texture.levels.len().saturating_sub(1));
             let (w, h, d) = view.texture.level_dims(idx as u32);
             [w as u64, h as u64, d as u64]
         }
         1 => [view.texture.mip_level_count as u64, 0, 0],
-        2 => [view.texture.levels.first().map(|l| l.depth_layers).unwrap_or(1) as u64, 0, 0],
+        2 => [
+            view.texture
+                .levels
+                .first()
+                .map(|l| l.depth_layers)
+                .unwrap_or(1) as u64,
+            0,
+            0,
+        ],
         _ => [view.texture.sample_count as u64, 0, 0],
     };
     for (i, v) in values.iter().enumerate() {
@@ -6002,7 +7177,6 @@ extern "C" fn recwgpu_f32_to_half_bits_host(x: f32) -> i32 {
 
 #[derive(Clone)]
 struct FnInfoClone(FnInfo);
-
 
 fn local_pointee(module: &NagaModule, ty: Handle<naga::ir::Type>) -> Option<JType> {
     match &module.types[ty].inner {
@@ -6073,7 +7247,11 @@ fn compile_function<'m>(
             pred_ret_mask_slot: None,
             pred_kill_slot: None,
         };
-        let result_lanes: Vec<Lane> = info.result_ty.as_ref().map(|t| t.lane_kinds()).unwrap_or_default();
+        let result_lanes: Vec<Lane> = info
+            .result_ty
+            .as_ref()
+            .map(|t| t.lane_kinds())
+            .unwrap_or_default();
         tr.exit_result_lanes = result_lanes.clone();
         tr.call_result_tys = collect_call_result_tys(tr.module, func, &tr.comp.fn_infos);
         let entry_block = entry_block0;
@@ -6084,7 +7262,11 @@ fn compile_function<'m>(
         let exit_block = tr.exit_block;
         tr.builder.append_block_param(exit_block, types::I32);
         for lane in &result_lanes {
-            let pt = if batch { lane.batch_type().expect("batch lane") } else { lane.crtype() };
+            let pt = if batch {
+                lane.batch_type().expect("batch lane")
+            } else {
+                lane.crtype()
+            };
             tr.builder.append_block_param(exit_block, pt);
         }
         let mut arg_vals = Vec::with_capacity(info.arg_tys.len());
@@ -6096,21 +7278,28 @@ fn compile_function<'m>(
                 .enumerate()
                 .map(|(i, l)| tr.ld(in_ptr, off + (i * 8) as u32, *l))
                 .collect();
-            arg_vals.push(JVal { ty: aty.clone(), lanes });
+            arg_vals.push(JVal {
+                ty: aty.clone(),
+                lanes,
+            });
             off += (aty.lane_count() * 8) as u32;
         }
         tr.arg_vals = arg_vals;
         if batch && !result_lanes.is_empty() {
-            let rs = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                (result_lanes.len() * 32) as u32,
-                4,
-            ));
-            let ms = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                (result_lanes.len() * 32) as u32,
-                4,
-            ));
+            let rs =
+                tr.builder
+                    .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                        cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                        (result_lanes.len() * 32) as u32,
+                        4,
+                    ));
+            let ms =
+                tr.builder
+                    .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                        cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                        (result_lanes.len() * 32) as u32,
+                        4,
+                    ));
             let raddr = tr.builder.ins().stack_addr(types::I64, rs, 0);
             let maddr = tr.builder.ins().stack_addr(types::I64, ms, 0);
             for (i, lane) in result_lanes.iter().enumerate() {
@@ -6123,11 +7312,13 @@ fn compile_function<'m>(
             tr.pred_ret_mask_slot = Some(ms);
         }
         if batch && is_entry {
-            let ks = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                32,
-                4,
-            ));
+            let ks =
+                tr.builder
+                    .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                        cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                        32,
+                        4,
+                    ));
             let kaddr = tr.builder.ins().stack_addr(types::I64, ks, 0);
             let kz = tr.lz(Lane::S32);
             tr.st(kaddr, 0, Lane::S32, kz);
@@ -6139,11 +7330,13 @@ fn compile_function<'m>(
         }
         for (lh, local) in func.local_variables.iter() {
             let pointee = local_pointee(tr.module, local.ty)?;
-            let slot = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                (pointee.packed_size().max(8) * if batch { 4 } else { 1 }) as u32,
-                3,
-            ));
+            let slot =
+                tr.builder
+                    .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                        cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                        (pointee.packed_size().max(8) * if batch { 4 } else { 1 }) as u32,
+                        3,
+                    ));
             tr.local_map.insert(lh.index(), (slot, pointee.clone()));
         }
         tr.use_neighbour = tr.builder.ins().iconst(types::I32, 0);
@@ -6154,11 +7347,14 @@ fn compile_function<'m>(
             for (h, e) in tr.arena.iter() {
                 let operand: Option<Handle<Expression>> = match e {
                     Expression::Derivative { expr, .. } => Some(*expr),
-                    Expression::ImageSample { coordinate, level, .. }
-                        if matches!(
-                            level,
-                            naga::ir::SampleLevel::Auto | naga::ir::SampleLevel::Bias(_) | naga::ir::SampleLevel::Gradient { .. }
-                        ) =>
+                    Expression::ImageSample {
+                        coordinate, level, ..
+                    } if matches!(
+                        level,
+                        naga::ir::SampleLevel::Auto
+                            | naga::ir::SampleLevel::Bias(_)
+                            | naga::ir::SampleLevel::Gradient { .. }
+                    ) =>
                     {
                         Some(*coordinate)
                     }
@@ -6172,7 +7368,10 @@ fn compile_function<'m>(
                         };
                         by_operand.insert(oi, sites.len());
                         operand_tys.insert(oi, ty.clone());
-                        sites.push(DerivSpec { operand_expr: oi, ty });
+                        sites.push(DerivSpec {
+                            operand_expr: oi,
+                            ty,
+                        });
                     }
                     let _ = h;
                 }
@@ -6197,16 +7396,32 @@ fn compile_function<'m>(
             for site in &sites {
                 let n = site.ty.lane_count();
                 let kinds = site.ty.lane_kinds();
-                let x = kinds.iter().enumerate().map(|(i, l)| tr.ld(in_ptr, (doff + i * 8) as u32, *l)).collect();
-                let y = kinds.iter().enumerate().map(|(i, l)| tr.ld(in_ptr, (doff + n * 8 + i * 8) as u32, *l)).collect();
-                loaded.push(DerivLoaded { x, y, present: tr.builder.ins().iconst(types::I32, 0) });
+                let x = kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| tr.ld(in_ptr, (doff + i * 8) as u32, *l))
+                    .collect();
+                let y = kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| tr.ld(in_ptr, (doff + n * 8 + i * 8) as u32, *l))
+                    .collect();
+                loaded.push(DerivLoaded {
+                    x,
+                    y,
+                    present: tr.builder.ins().iconst(types::I32, 0),
+                });
                 doff += 2 * n * 8;
             }
             let presence_base = arg_total / 8 + total_deriv_lanes * 2;
             for (i, l) in loaded.iter_mut().enumerate() {
                 l.present = tr.ld(in_ptr, ((presence_base + i) * 8) as u32, Lane::S32);
             }
-            tr.use_neighbour = tr.ld(in_ptr, ((presence_base + sites.len()) * 8) as u32, Lane::S32);
+            tr.use_neighbour = tr.ld(
+                in_ptr,
+                ((presence_base + sites.len()) * 8) as u32,
+                Lane::S32,
+            );
             tr.uniform_base_bytes = ((presence_base + sites.len() + 1) * 8) as i64;
             tr.handle_base_bytes = tr.uniform_base_bytes + tr.comp.uniform_total_bytes as i64;
             tr.deriv_loaded = loaded;
@@ -6214,11 +7429,14 @@ fn compile_function<'m>(
             let mut slots = Vec::with_capacity(specs.len());
             for (si, spec) in specs.iter().enumerate() {
                 by_expr.insert(spec.key.2, si);
-                let slot = tr.builder.create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
-                    cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
-                    (((spec.ty.lane_count() + 1) * 8).max(8) * if batch { 4 } else { 1 }) as u32,
-                    3,
-                ));
+                let slot =
+                    tr.builder
+                        .create_sized_stack_slot(cranelift::codegen::ir::StackSlotData::new(
+                            cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
+                            (((spec.ty.lane_count() + 1) * 8).max(8) * if batch { 4 } else { 1 })
+                                as u32,
+                            3,
+                        ));
                 let addr = tr.builder.ins().stack_addr(types::I64, slot, 0);
                 for (i, lane) in spec.ty.lane_kinds().iter().enumerate() {
                     let z = tr.lz(*lane);
@@ -6226,7 +7444,11 @@ fn compile_function<'m>(
                 }
                 let z = tr.lz(Lane::S32);
                 tr.st(addr, (spec.ty.lane_count() * 8) as u32, Lane::S32, z);
-                slots.push(CaptureSlot { spec_idx: si, slot, ty: spec.ty.clone() });
+                slots.push(CaptureSlot {
+                    spec_idx: si,
+                    slot,
+                    ty: spec.ty.clone(),
+                });
             }
             tr.capture_by_expr = by_expr;
             tr.capture_slots = slots;
@@ -6235,7 +7457,10 @@ fn compile_function<'m>(
             let (slot, pointee) = tr.local_map.get(&lh.index())?.clone();
             let addr = tr.builder.ins().stack_addr(types::I64, slot, 0);
             let zeros = tr.zero_lanes(&pointee);
-            let zv = JVal { ty: pointee.clone(), lanes: zeros };
+            let zv = JVal {
+                ty: pointee.clone(),
+                lanes: zeros,
+            };
             tr.store_to(addr, &zv);
             if let Some(init) = local.init {
                 let v = tr.eval(tr.arena, init)?;
@@ -6271,8 +7496,15 @@ fn compile_function<'m>(
                 if batch {
                     for (i, lane) in cs.ty.lane_kinds().iter().enumerate() {
                         for px in 0..4u32 {
-                            let v = load_lane(&mut tr.builder, addr, (i * 32) as u32 + px * 4, *lane);
-                            store_lane(&mut tr.builder, out_ptr, ((coff + i) * 32) as u32 + px * 4, *lane, v);
+                            let v =
+                                load_lane(&mut tr.builder, addr, (i * 32) as u32 + px * 4, *lane);
+                            store_lane(
+                                &mut tr.builder,
+                                out_ptr,
+                                ((coff + i) * 32) as u32 + px * 4,
+                                *lane,
+                                v,
+                            );
                         }
                     }
                 } else {
@@ -6317,9 +7549,13 @@ mod vector_spike_tests {
         sig.params.push(AbiParam::new(types::I64));
         sig.params.push(AbiParam::new(types::I64));
         sig.params.push(AbiParam::new(types::I64));
-        let builder = cranelift_jit::JITBuilder::with_flags(&[], cranelift_module::default_libcall_names()).expect("jit builder");
+        let builder =
+            cranelift_jit::JITBuilder::with_flags(&[], cranelift_module::default_libcall_names())
+                .expect("jit builder");
         let mut module = cranelift_jit::JITModule::new(builder);
-        let func_id = module.declare_function("vec4_op", Linkage::Export, &sig).expect("declare");
+        let func_id = module
+            .declare_function("vec4_op", Linkage::Export, &sig)
+            .expect("declare");
         let mut ctx = cranelift::codegen::Context::new();
         ctx.func.signature = sig;
         let mut fctx = FunctionBuilderContext::new();
@@ -6386,9 +7622,16 @@ mod vector_spike_tests {
             .expect("derivative operand");
         let capture_keys: std::collections::HashSet<(u8, usize, usize)> =
             std::collections::HashSet::from([(0u8, entry_idx, deriv_operand)]);
-        let scalar = crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
-        let batch = crate::jit::compile_entry_batch(&module, entry_idx, &capture_keys).expect("batch compile");
-        let ps: [(f32, f32); 4] = [(0.0, 0.0), (0.03125, 0.0), (0.0, 0.0416667), (0.03125, 0.0416667)];
+        let scalar =
+            crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
+        let batch = crate::jit::compile_entry_batch(&module, entry_idx, &capture_keys)
+            .expect("batch compile");
+        let ps: [(f32, f32); 4] = [
+            (0.0, 0.0),
+            (0.03125, 0.0),
+            (0.0, 0.0416667),
+            (0.03125, 0.0416667),
+        ];
         let d_of = |p: (f32, f32)| -> f32 {
             let x = p.0 * 32.0;
             let y = p.1 * 24.0;
@@ -6407,7 +7650,8 @@ mod vector_spike_tests {
             let xm = vec![((0u8, entry_idx, deriv_operand), Val::F32(dx))];
             let ym = vec![((0u8, entry_idx, deriv_operand), Val::F32(dy))];
             let mut out = vec![0u64; scalar.out_slots()];
-            let (result, killed, _) = scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
+            let (result, killed, _) =
+                scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
             assert!(!killed);
             let elems = result.expect("scalar result").flat_scalars();
             scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
@@ -6450,7 +7694,11 @@ mod vector_spike_tests {
             for i in 0..4 {
                 let want = scalar_out[px][i];
                 let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
-                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+                assert!(
+                    dbits <= 1,
+                    "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})",
+                    got[i]
+                );
             }
         }
     }
@@ -6487,8 +7735,16 @@ mod vector_spike_tests {
             .iter()
             .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == "fs_main")
             .expect("fragment entry");
-        let scalar = crate::jit::compile_entry(&module, entry_idx, &std::collections::HashSet::new()).expect("scalar compile");
-        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &std::collections::HashSet::new(), true).expect("batch compile");
+        let scalar =
+            crate::jit::compile_entry(&module, entry_idx, &std::collections::HashSet::new())
+                .expect("scalar compile");
+        let batch = crate::jit::compile_entry_inner(
+            &module,
+            entry_idx,
+            &std::collections::HashSet::new(),
+            true,
+        )
+        .expect("batch compile");
         let pixels: [([f32; 4], [f32; 4]); 4] = [
             ([0.0, 0.0, 0.0, 1.0], [0.2, 0.4, 0.6, 1.0]),
             ([0.5, 0.25, 0.0, 1.0], [0.5, 0.25, 0.75, 1.0]),
@@ -6508,21 +7764,30 @@ mod vector_spike_tests {
         }
         let mut in_packet = vec![0u64; batch.batch_in_slots()];
         for (px, (pos, col)) in pixels.iter().enumerate() {
-            let vals = [pos[0], pos[1], pos[2], pos[3], col[0], col[1], col[2], col[3]];
+            let vals = [
+                pos[0], pos[1], pos[2], pos[3], col[0], col[1], col[2], col[3],
+            ];
             for (lane, v) in vals.iter().enumerate() {
                 in_packet[lane * 4 + px / 2] |= (v.to_bits() as u64) << ((px % 2) * 32);
             }
         }
         let mut out_packet = vec![0u64; batch.batch_out_slots()];
         let killed = batch.run_batch4(&in_packet, &mut out_packet);
-        assert!(!killed, "batch killed (loop overflow fallback expected to be false here)");
+        assert!(
+            !killed,
+            "batch killed (loop overflow fallback expected to be false here)"
+        );
         let outcomes = batch.outcome_from_packet_batch(&out_packet);
         for px in 0..4 {
             let got = outcomes[px].colors[0].1;
             for i in 0..4 {
                 let want = scalar_out[px][i];
                 let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
-                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+                assert!(
+                    dbits <= 1,
+                    "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})",
+                    got[i]
+                );
             }
         }
     }
@@ -6554,8 +7819,16 @@ mod vector_spike_tests {
             .iter()
             .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == "fs_main")
             .expect("fragment entry");
-        let scalar = crate::jit::compile_entry(&module, entry_idx, &std::collections::HashSet::new()).expect("scalar compile");
-        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &std::collections::HashSet::new(), true).expect("batch compile");
+        let scalar =
+            crate::jit::compile_entry(&module, entry_idx, &std::collections::HashSet::new())
+                .expect("scalar compile");
+        let batch = crate::jit::compile_entry_inner(
+            &module,
+            entry_idx,
+            &std::collections::HashSet::new(),
+            true,
+        )
+        .expect("batch compile");
         let pixels: [([f32; 4], [f32; 4]); 4] = [
             ([0.0, 0.1, 0.0, 1.0], [0.0, 0.1, 0.5, 1.0]),
             ([0.002, 0.2, 0.0, 1.0], [0.002, 0.2, 0.5, 1.0]),
@@ -6589,7 +7862,11 @@ mod vector_spike_tests {
             for i in 0..4 {
                 let want = scalar_out[px][i];
                 let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
-                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+                assert!(
+                    dbits <= 1,
+                    "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})",
+                    got[i]
+                );
             }
         }
     }
@@ -6644,8 +7921,10 @@ mod vector_spike_tests {
             .expect("derivative operand");
         let capture_keys: std::collections::HashSet<(u8, usize, usize)> =
             std::collections::HashSet::from([(0u8, entry_idx, deriv_operand)]);
-        let scalar = crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
-        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &capture_keys, true).expect("batch compile");
+        let scalar =
+            crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
+        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &capture_keys, true)
+            .expect("batch compile");
         let half = (28.0f32, 20.0f32);
         let d_of = |p: (f32, f32)| -> f32 {
             let ri = 16.0f32;
@@ -6670,7 +7949,8 @@ mod vector_spike_tests {
             let xm = vec![((0u8, entry_idx, deriv_operand), Val::F32(dx))];
             let ym = vec![((0u8, entry_idx, deriv_operand), Val::F32(dy))];
             let mut out = vec![0u64; scalar.out_slots()];
-            let (result, killed, _) = scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
+            let (result, killed, _) =
+                scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
             assert!(!killed);
             let elems = result.expect("scalar result").flat_scalars();
             scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
@@ -6712,7 +7992,11 @@ mod vector_spike_tests {
             for i in 0..4 {
                 let want = scalar_out[px][i];
                 let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
-                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+                assert!(
+                    dbits <= 1,
+                    "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})",
+                    got[i]
+                );
             }
         }
     }
@@ -6795,8 +8079,10 @@ mod vector_spike_tests {
             .expect("derivative operand");
         let capture_keys: std::collections::HashSet<(u8, usize, usize)> =
             std::collections::HashSet::from([(0u8, entry_idx, deriv_operand)]);
-        let scalar = crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
-        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &capture_keys, true).expect("batch compile");
+        let scalar =
+            crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
+        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &capture_keys, true)
+            .expect("batch compile");
         let radii = (0.0625f32, 0.075f32);
         let d_of = |p: (f32, f32)| -> f32 {
             let x = p.0 / radii.0;
@@ -6808,13 +8094,8 @@ mod vector_spike_tests {
         for &p in &ps {
             let mut packet = vec![0u64; scalar.total_in_slots()];
             let arg_vals: [f32; 26] = [
-                p.0, p.1, 0.0, 1.0,
-                0.9, 0.5, 0.2, 1.0,
-                0.1, 0.2, 0.3, 1.0,
-                0.0, 0.0, 0.125, 0.15,
-                1.0, 0.0, 0.0, 1.0,
-                0.0, 0.0, 0.0, 0.0,
-                p.0, p.1,
+                p.0, p.1, 0.0, 1.0, 0.9, 0.5, 0.2, 1.0, 0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.125, 0.15,
+                1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, p.0, p.1,
             ];
             for (i, v) in arg_vals.iter().enumerate() {
                 packet[i] = v.to_bits() as u64;
@@ -6827,7 +8108,8 @@ mod vector_spike_tests {
             let xm = vec![((0u8, entry_idx, deriv_operand), Val::F32(dx))];
             let ym = vec![((0u8, entry_idx, deriv_operand), Val::F32(dy))];
             let mut out = vec![0u64; scalar.out_slots()];
-            let (result, killed, _) = scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
+            let (result, killed, _) =
+                scalar.invoke_packet_buf(&mut packet, &mut out, Some((&xm, &ym)));
             assert!(!killed);
             let elems = result.expect("scalar result").flat_scalars();
             scalar_out.push(elems.iter().map(|v| v.as_f32()).collect::<Vec<f32>>());
@@ -6883,7 +8165,11 @@ mod vector_spike_tests {
             for i in 0..4 {
                 let want = scalar_out[px][i];
                 let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
-                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+                assert!(
+                    dbits <= 1,
+                    "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})",
+                    got[i]
+                );
             }
         }
     }
@@ -6925,8 +8211,10 @@ mod vector_spike_tests {
             .expect("derivative operand");
         let capture_keys: std::collections::HashSet<(u8, usize, usize)> =
             std::collections::HashSet::from([(0u8, entry_idx, deriv_operand)]);
-        let scalar = crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
-        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &capture_keys, true).expect("batch compile");
+        let scalar =
+            crate::jit::compile_entry(&module, entry_idx, &capture_keys).expect("scalar compile");
+        let batch = crate::jit::compile_entry_inner(&module, entry_idx, &capture_keys, true)
+            .expect("batch compile");
         let pixels: [([f32; 4], [f32; 4]); 4] = [
             ([1.0, 2.0, 0.0, 1.0], [0.2, 0.4, 0.6, 1.0]),
             ([2.5, 2.0, 0.0, 1.0], [0.5, 0.25, 0.75, 1.0]),
@@ -6972,12 +8260,19 @@ mod vector_spike_tests {
                 .map(|(_, v)| v.as_f32())
                 .expect("batch capture");
             let dcaps = (got_cap.to_bits() as i32).abs_diff(want_cap.to_bits() as i32);
-            assert!(dcaps <= 1, "capture pixel {px}: batch {got_cap} scalar {want_cap}");
+            assert!(
+                dcaps <= 1,
+                "capture pixel {px}: batch {got_cap} scalar {want_cap}"
+            );
             let got = outcomes[px].colors[0].1;
             for i in 0..4 {
                 let want = scalar_out[px][i];
                 let dbits = (got[i].to_bits() as i32).abs_diff(want.to_bits() as i32);
-                assert!(dbits <= 1, "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})", got[i]);
+                assert!(
+                    dbits <= 1,
+                    "pixel {px} lane {i}: batch {} scalar {want} (bits diff {dbits})",
+                    got[i]
+                );
             }
         }
     }

@@ -134,7 +134,10 @@ fn storage_format_to_wgpu(f: naga::ir::StorageFormat) -> wgpu::TextureFormat {
     }
 }
 
-fn reflect_global_type(module: &naga::Module, ty: naga::Handle<naga::ir::Type>) -> Option<wgpu::BindingType> {
+fn reflect_global_type(
+    module: &naga::Module,
+    ty: naga::Handle<naga::ir::Type>,
+) -> Option<wgpu::BindingType> {
     use naga::ir::{AddressSpace, ImageClass, ImageDimension, ScalarKind, TypeInner};
     let inner = &module.types[ty].inner;
     let pointee = match inner {
@@ -142,7 +145,11 @@ fn reflect_global_type(module: &naga::Module, ty: naga::Handle<naga::ir::Type>) 
         other => other,
     };
     match pointee {
-        TypeInner::Image { dim, arrayed, class } => {
+        TypeInner::Image {
+            dim,
+            arrayed,
+            class,
+        } => {
             let view_dimension = match dim {
                 ImageDimension::D1 => wgpu::TextureViewDimension::D1,
                 ImageDimension::D2 => {
@@ -213,7 +220,8 @@ pub fn reflect_bind_group_layout(
     group: u32,
 ) -> Arc<BindGroupLayoutBody> {
     use naga::ir::AddressSpace;
-    let mut by_binding: std::collections::HashMap<u32, wgpu::BindGroupLayoutEntry> = std::collections::HashMap::new();
+    let mut by_binding: std::collections::HashMap<u32, wgpu::BindGroupLayoutEntry> =
+        std::collections::HashMap::new();
     for (module, stage) in modules {
         let visibility = match stage {
             naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
@@ -222,7 +230,9 @@ pub fn reflect_bind_group_layout(
             _ => wgpu::ShaderStages::NONE,
         };
         for (_, global) in module.global_variables.iter() {
-            let Some(binding) = &global.binding else { continue };
+            let Some(binding) = &global.binding else {
+                continue;
+            };
             if binding.group != group {
                 continue;
             }
@@ -240,17 +250,21 @@ pub fn reflect_bind_group_layout(
                     min_binding_size: None,
                 },
                 AddressSpace::Handle => {
-                    let Some(t) = reflect_global_type(module, global.ty) else { continue };
+                    let Some(t) = reflect_global_type(module, global.ty) else {
+                        continue;
+                    };
                     t
                 }
                 _ => continue,
             };
-            let entry = by_binding.entry(binding.binding).or_insert(wgpu::BindGroupLayoutEntry {
-                binding: binding.binding,
-                visibility: wgpu::ShaderStages::NONE,
-                ty,
-                count: None,
-            });
+            let entry = by_binding
+                .entry(binding.binding)
+                .or_insert(wgpu::BindGroupLayoutEntry {
+                    binding: binding.binding,
+                    visibility: wgpu::ShaderStages::NONE,
+                    ty,
+                    count: None,
+                });
             entry.visibility |= visibility;
         }
     }
@@ -329,9 +343,7 @@ pub fn parse_wgsl(source: &str) -> Result<naga::Module, String> {
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
     );
-    validator
-        .validate(&module)
-        .map_err(|e| format!("{e:?}"))?;
+    validator.validate(&module).map_err(|e| format!("{e:?}"))?;
     Ok(module)
 }
 
@@ -342,15 +354,12 @@ pub fn parse_spirv(words: &[u32]) -> Result<naga::Module, String> {
         ..Default::default()
     };
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let module =
-        naga::front::spv::parse_u8_slice(&bytes, &opts).map_err(|e| format!("{e:?}"))?;
+    let module = naga::front::spv::parse_u8_slice(&bytes, &opts).map_err(|e| format!("{e:?}"))?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
     );
-    validator
-        .validate(&module)
-        .map_err(|e| format!("{e:?}"))?;
+    validator.validate(&module).map_err(|e| format!("{e:?}"))?;
     Ok(module)
 }
 
@@ -367,7 +376,10 @@ pub fn module_body_from_source(
             Ok(m) => (Some(m), None),
             Err(e) => (None, Some(e)),
         },
-        other => (None, Some(format!("recwgpu: unsupported shader source {other:?}"))),
+        other => (
+            None,
+            Some(format!("recwgpu: unsupported shader source {other:?}")),
+        ),
     };
     Arc::new(ShaderModuleBody {
         label,
@@ -467,7 +479,9 @@ impl BufferInterface for BufferBody {
     }
 
     fn destroy(&self) {
-        self.inner.destroyed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .destroyed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut data) = self.inner.data.lock() {
             data.clear();
             data.shrink_to_fit();
@@ -484,10 +498,7 @@ impl BufferInterface for BufferBody {
 }
 
 impl TextureInterface for TextureBody {
-    fn create_view(
-        &self,
-        desc: &wgpu::TextureViewDescriptor<'_>,
-    ) -> DispatchTextureView {
+    fn create_view(&self, desc: &wgpu::TextureViewDescriptor<'_>) -> DispatchTextureView {
         DispatchTextureView::custom(TextureViewBody {
             inner: make_view_inner(self.inner.clone(), desc),
         })
@@ -603,9 +614,7 @@ pub fn constants_map(
         .collect()
 }
 
-pub fn render_pipeline_body(
-    desc: &wgpu::RenderPipelineDescriptor<'_>,
-) -> Arc<RenderPipelineBody> {
+pub fn render_pipeline_body(desc: &wgpu::RenderPipelineDescriptor<'_>) -> Arc<RenderPipelineBody> {
     let vertex_module = expand_module_public(desc.vertex.module);
     let layout = match desc.layout {
         Some(l) => l
@@ -659,17 +668,16 @@ pub fn render_pipeline_body(
             None
         } else {
             module_body.module.as_ref().and_then(|m| {
-            let idx = m
-                .entry_points
-                .iter()
-                .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == entry_point)?;
-            let empty_keys = std::collections::HashSet::new();
-            let keys = capture_keys.as_deref().unwrap_or(&empty_keys);
-            if std::env::var("RECWGPU_BATCH_FORCE").as_deref() == Ok("1") {
-                crate::jit::compile_entry_inner(m, idx, keys, true)
-            } else {
-                crate::jit::compile_entry_batch(m, idx, keys)
-            }
+                let idx = m.entry_points.iter().position(|e| {
+                    e.stage == naga::ShaderStage::Fragment && e.name == entry_point
+                })?;
+                let empty_keys = std::collections::HashSet::new();
+                let keys = capture_keys.as_deref().unwrap_or(&empty_keys);
+                if std::env::var("RECWGPU_BATCH_FORCE").as_deref() == Ok("1") {
+                    crate::jit::compile_entry_inner(m, idx, keys, true)
+                } else {
+                    crate::jit::compile_entry_batch(m, idx, keys)
+                }
             })
         };
         FragmentStateOwned {
@@ -718,7 +726,11 @@ impl RayTracingPipelineInterface for RayTracingPipelineBody {
             .layout
             .as_ref()
             .and_then(|l| l.bind_group_layouts.get(index as usize).cloned())
-            .unwrap_or_else(|| Arc::new(BindGroupLayoutBody { entries: Vec::new() }));
+            .unwrap_or_else(|| {
+                Arc::new(BindGroupLayoutBody {
+                    entries: Vec::new(),
+                })
+            });
         DispatchBindGroupLayout::custom(BindGroupLayoutWrapper { inner: bgl })
     }
 }
