@@ -522,6 +522,7 @@ pub struct CompiledEntry {
     deriv_site_lanes: Vec<usize>,
     result_lanes: usize,
     capture_lanes: Vec<usize>,
+    capture_func_ptr: usize,
 }
 
 type JitFn = unsafe extern "C" fn(*const u64, *mut u64) -> i32;
@@ -620,6 +621,12 @@ impl CompiledEntry {
 
     pub fn run_jit(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
         let f: JitFn = unsafe { std::mem::transmute(self.func_ptr) };
+        (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
+    }
+
+    pub fn run_jit_capture(&self, in_packet: &[u64], out_packet: &mut [u64]) -> bool {
+        let ptr = if self.capture_func_ptr != 0 { self.capture_func_ptr } else { self.func_ptr };
+        let f: JitFn = unsafe { std::mem::transmute(ptr) };
         (unsafe { f(in_packet.as_ptr(), out_packet.as_mut_ptr()) }) != 0
     }
 
@@ -1103,6 +1110,7 @@ struct FnTranslator<'a, 'm> {
     in_ptr: Value,
     uniform_base_bytes: i64,
     handle_base_bytes: i64,
+    early_exit: bool,
 }
 
 impl<'a, 'm> FnTranslator<'a, 'm> {
@@ -3573,8 +3581,33 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             if self.tr_stmt(stmt)? {
                 return Some(true);
             }
+            if self.early_exit && !self.capture_slots.is_empty() {
+                self.emit_capture_exit_check()?;
+            }
         }
         Some(false)
+    }
+
+    fn emit_capture_exit_check(&mut self) -> Option<()> {
+        let slots: Vec<(StackSlot, u32)> = self
+            .capture_slots
+            .iter()
+            .map(|cs| (cs.slot, (cs.ty.lane_count() * 8) as u32))
+            .collect();
+        let mut acc = self.builder.ins().iconst(types::I32, 1);
+        for (slot, flag_off) in slots {
+            let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
+            let flag = load_lane(&mut self.builder, addr, flag_off, Lane::S32);
+            acc = self.builder.ins().band(acc, flag);
+        }
+        let cont = self.builder.create_block();
+        let zeros = self.zero_result_lanes();
+        let mut args: Vec<BlockArg> = vec![BlockArg::Value(self.builder.ins().iconst(types::I32, 0))];
+        args.extend(zeros.iter().map(|v| BlockArg::Value(*v)));
+        self.builder.ins().brif(acc, self.exit_block, &args, cont, &[]);
+        self.builder.switch_to_block(cont);
+        self.builder.seal_block(cont);
+        Some(())
     }
 
     fn tr_stmt(&mut self, stmt: &naga::ir::Statement) -> Option<bool> {
@@ -4205,16 +4238,27 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         let f = module.functions.iter().find(|(h, _)| h.index() == fi).map(|(_, f)| f)?;
         let info = comp.fn_infos.get(&fi)?.clone();
         let fid = comp.func_ids[&fi];
-        if compile_function(&mut comp, &mut jit, fid, f, &info, false, &mut ctrl).is_none() {
+        if compile_function(&mut comp, &mut jit, fid, f, &info, false, &mut ctrl, false).is_none() {
             return None;
         }
     }
     let entry_info_clone = FnInfo { arg_tys: entry_info.arg_tys.clone(), result_ty: entry_info.result_ty.clone() };
-    if compile_function(&mut comp, &mut jit, entry_id, &entry.function, &entry_info_clone, true, &mut ctrl).is_none() {
+    if compile_function(&mut comp, &mut jit, entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, false).is_none() {
+        return None;
+    }
+    let capture_entry_id = jit.declare_function("entry_capture", Linkage::Export, &sig).ok()?;
+    if !comp.captures.is_empty()
+        && compile_function(&mut comp, &mut jit, capture_entry_id, &entry.function, &entry_info_clone, true, &mut ctrl, true).is_none()
+    {
         return None;
     }
     jit.finalize_definitions().ok()?;
     let func_ptr = jit.get_finalized_function(entry_id) as usize;
+    let capture_func_ptr = if comp.captures.is_empty() {
+        0
+    } else {
+        jit.get_finalized_function(capture_entry_id) as usize
+    };
     let arg_tys = entry_info.arg_tys.clone();
     let uniform_base_slot: usize = arg_tys.iter().map(|t| t.lane_count()).sum::<usize>()
         + comp.deriv_sites.iter().map(|s| s.ty.lane_count() * 2).sum::<usize>()
@@ -4267,6 +4311,7 @@ pub fn compile_entry(module: &NagaModule, entry_idx: usize, capture_keys: &HashS
         deriv_site_lanes,
         result_lanes,
         capture_lanes,
+        capture_func_ptr,
     }))
 }
 
@@ -4428,6 +4473,7 @@ fn compile_function<'m>(
     info: &FnInfo,
     is_entry: bool,
     ctrl: &mut ControlPlane,
+    early_exit: bool,
 ) -> Option<()> {
     let mut ctx = Context::new();
     ctx.func = Function::new();
@@ -4471,6 +4517,7 @@ fn compile_function<'m>(
             in_ptr: dummy_val,
             uniform_base_bytes: 0,
             handle_base_bytes: 0,
+            early_exit,
         };
         let result_lanes: Vec<Lane> = info.result_ty.as_ref().map(|t| t.lane_kinds()).unwrap_or_default();
         tr.exit_result_lanes = result_lanes.clone();

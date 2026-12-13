@@ -651,7 +651,11 @@ fn execute_fragment(
             }
             outp.clear();
             outp.resize(jit.out_slots(), 0);
-            let killed = jit.run_jit(inp, outp);
+            let killed = if matches!(mode, ExecMode::CaptureOnly) {
+                jit.run_jit_capture(inp, outp)
+            } else {
+                jit.run_jit(inp, outp)
+            };
             let jo = jit.outcome_from_packet(outp);
             (killed, jo)
         });
