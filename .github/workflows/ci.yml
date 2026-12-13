@@ -40,6 +40,6 @@ jobs:
         run: cargo clippy --all-targets --locked
       - name: Run tests
         run: cargo test --release --locked --no-fail-fast
-      - name:informational bench (non-blocking)
+      - name: Informational bench (non-blocking)
         continue-on-error: true
         run: BENCH_QUADS=4000 BENCH_FRAMES=10 ./target/release/examples/bench
