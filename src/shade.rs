@@ -1016,6 +1016,7 @@ fn execute_fragment(
             runner.neighbour_values = None;
             runner.in_neighbour = false;
             runner.capture_keys = None;
+            runner.barrier = None;
             match mode {
                 ExecMode::Legacy => {
                     runner.neighbour = legacy_neighbour;
@@ -1035,6 +1036,7 @@ fn execute_fragment(
             runner.neighbour_values = None;
             runner.capture_keys = None;
             runner.in_neighbour = false;
+            runner.barrier = None;
             runner.reset();
             (result, killed, captures)
         }),

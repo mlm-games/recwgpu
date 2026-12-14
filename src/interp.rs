@@ -703,6 +703,7 @@ struct WorkgroupBarrierState {
     generation: u64,
     arrived: usize,
     finished: usize,
+    aborted: bool,
 }
 
 pub struct WorkgroupBarrier {
@@ -713,6 +714,7 @@ pub struct WorkgroupBarrier {
 
 pub struct WorkgroupBarrierGuard {
     barrier: Arc<WorkgroupBarrier>,
+    released: bool,
 }
 
 impl WorkgroupBarrier {
@@ -723,6 +725,7 @@ impl WorkgroupBarrier {
                 generation: 0,
                 arrived: 0,
                 finished: 0,
+                aborted: false,
             }),
             released: Condvar::new(),
         })
@@ -731,6 +734,7 @@ impl WorkgroupBarrier {
     pub fn participant(self: &Arc<Self>) -> WorkgroupBarrierGuard {
         WorkgroupBarrierGuard {
             barrier: self.clone(),
+            released: false,
         }
     }
 
@@ -751,8 +755,23 @@ impl WorkgroupBarrier {
             self.released.notify_all();
             return;
         }
-        while state.generation == generation {
+        while state.generation == generation && !state.aborted {
             state = self.released.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.aborted {
+            panic!("compute invocation panicked before workgroup barrier");
+        }
+    }
+
+    fn abort(&self) {
+        if self.participants <= 1 {
+            return;
+        }
+        let mut state = self.lock_state();
+        if !state.aborted {
+            state.aborted = true;
+            state.generation += 1;
+            self.released.notify_all();
         }
     }
 
@@ -761,6 +780,9 @@ impl WorkgroupBarrier {
             return;
         }
         let mut state = self.lock_state();
+        if state.aborted {
+            return;
+        }
         state.finished += 1;
         if state.arrived > 0 && state.arrived + state.finished >= self.participants {
             state.arrived = 0;
@@ -770,9 +792,18 @@ impl WorkgroupBarrier {
     }
 }
 
+impl WorkgroupBarrierGuard {
+    pub fn abort(&mut self) {
+        self.released = true;
+        self.barrier.abort();
+    }
+}
+
 impl Drop for WorkgroupBarrierGuard {
     fn drop(&mut self) {
-        self.barrier.finish();
+        if !self.released {
+            self.barrier.finish();
+        }
     }
 }
 

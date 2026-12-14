@@ -472,7 +472,7 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                 }
             }
         }
-        let (has_any_barrier, barrier_sync) = module_barrier_kinds(&module);
+        let (has_any_barrier, barrier_sync) = module_barrier_kinds(&module, entry_idx);
         if has_any_barrier && !barrier_sync {
             state.note_unsupported("compute subgroup/memory barriers execute sequentially (subgroup reductions may be incorrect)");
         }
@@ -545,10 +545,17 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                                 let wg_map = wg_map.clone();
                                 let barrier = barrier.clone();
                                 scope.spawn(move || {
-                                    let _guard = guard;
+                                    let mut guard = guard;
                                     let mut runner = Runner::with_workgroup(shared, wg_map);
                                     runner.barrier = Some(barrier);
-                                    let _ = runner.run_entry_idx(entry, entry_idx, args);
+                                    let result =
+                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                            || runner.run_entry_idx(entry, entry_idx, args),
+                                        ));
+                                    if let Err(payload) = result {
+                                        guard.abort();
+                                        std::panic::resume_unwind(payload);
+                                    }
                                 });
                             }
                         });
@@ -576,7 +583,7 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
     let _ = &pass.pipeline;
 }
 
-fn module_barrier_kinds(module: &Module) -> (bool, bool) {
+fn module_barrier_kinds(module: &Module, entry_idx: usize) -> (bool, bool) {
     fn block_kinds(block: &naga::ir::Block, any: &mut bool, sync: &mut bool) {
         const SYNC: naga::ir::Barrier = naga::ir::Barrier::WORK_GROUP
             .union(naga::ir::Barrier::STORAGE)
@@ -612,15 +619,57 @@ fn module_barrier_kinds(module: &Module) -> (bool, bool) {
             }
         }
     }
-    let mut any = false;
-    let mut sync = false;
-    for e in &module.entry_points {
-        if e.stage == naga::ShaderStage::Compute {
-            block_kinds(&e.function.body, &mut any, &mut sync);
+    fn collect_calls(
+        block: &naga::ir::Block,
+        out: &mut Vec<usize>,
+        seen: &mut std::collections::HashSet<usize>,
+    ) {
+        for s in block.iter() {
+            match s {
+                naga::ir::Statement::Call { function, .. } => {
+                    if seen.insert(function.index()) {
+                        out.push(function.index());
+                    }
+                }
+                naga::ir::Statement::Block(b) => collect_calls(b, out, seen),
+                naga::ir::Statement::If { accept, reject, .. } => {
+                    collect_calls(accept, out, seen);
+                    collect_calls(reject, out, seen);
+                }
+                naga::ir::Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    collect_calls(body, out, seen);
+                    collect_calls(continuing, out, seen);
+                }
+                naga::ir::Statement::Switch { cases, .. } => {
+                    for c in cases {
+                        collect_calls(&c.body, out, seen);
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    for (_, f) in module.functions.iter() {
-        block_kinds(&f.body, &mut any, &mut sync);
+    let mut any = false;
+    let mut sync = false;
+    let Some(entry) = module.entry_points.get(entry_idx) else {
+        return (false, false);
+    };
+    let mut reachable: Vec<usize> = Vec::new();
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    collect_calls(&entry.function.body, &mut reachable, &mut seen);
+    block_kinds(&entry.function.body, &mut any, &mut sync);
+    let mut reach_i = 0;
+    while reach_i < reachable.len() {
+        let idx = reachable[reach_i];
+        reach_i += 1;
+        if let Some((_, f)) = module.functions.iter().find(|(h, _)| h.index() == idx) {
+            let mut nested: Vec<usize> = Vec::new();
+            collect_calls(&f.body, &mut nested, &mut seen);
+            reachable.extend(nested);
+            block_kinds(&f.body, &mut any, &mut sync);
+        }
     }
     (any, sync)
 }
