@@ -445,6 +445,157 @@ fn compute_workgroup_barrier_phases() {
     );
 }
 
+fn run_compute_u32(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    shader_src: &str,
+    init: &[u32],
+) -> Vec<u32> {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("compute-data"),
+        size: (init.len() * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(init));
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("compute-test"),
+        source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("compute-test-pipe"),
+        layout: Some(&layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: None,
+            }),
+        }],
+    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, Some(&bind_group), &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = sender.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    receiver.recv().unwrap().unwrap();
+    let data = slice.get_mapped_range().expect("mapped range");
+    let out: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
+    drop(data);
+    buffer.unmap();
+    out
+}
+
+#[test]
+fn compute_subgroup_barrier_phases() {
+    let (_instance, _adapter, device, queue) = device();
+    let mut init: Vec<u32> = (1..=64).collect();
+    init.push(0);
+    init.push(0);
+    let out = run_compute_u32(
+        &device,
+        &queue,
+        r#"
+        @group(0) @binding(0) var<storage, read_write> data: array<u32, 66>;
+        var<workgroup> partial: array<u32, 64>;
+        @compute @workgroup_size(64)
+        fn main(
+            @builtin(local_invocation_id) lid: vec3<u32>,
+            @builtin(global_invocation_id) gid: vec3<u32>,
+        ) {
+            partial[lid.x] = data[gid.x];
+            subgroupBarrier();
+            if (lid.x % 32u == 0u) {
+                var sum = 0u;
+                for (var i = 0u; i < 32u; i = i + 1u) {
+                    sum = sum + partial[lid.x + i];
+                }
+                partial[lid.x] = sum;
+            }
+            subgroupBarrier();
+            if (lid.x % 32u == 0u) {
+                data[64u + lid.x / 32u] = partial[lid.x];
+            }
+        }
+        "#,
+        &init,
+    );
+    assert_eq!(out[64], 528, "subgroup 0 sum 1..=32");
+    assert_eq!(out[65], 1552, "subgroup 1 sum 33..=64");
+}
+
+#[test]
+fn compute_atomic_spin_progress() {
+    let (_instance, _adapter, device, queue) = device();
+    let out = run_compute_u32(
+        &device,
+        &queue,
+        r#"
+        @group(0) @binding(0) var<storage, read_write> data: array<u32, 64>;
+        var<workgroup> flag: atomic<u32>;
+        var<workgroup> payload: atomic<u32>;
+        @compute @workgroup_size(64)
+        fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+            if (lid.x == 5u) {
+                atomicStore(&payload, 12345u);
+                atomicStore(&flag, 1u);
+            }
+            if (lid.x == 0u) {
+                while (atomicLoad(&flag) == 0u) {}
+                data[0] = atomicLoad(&payload);
+            }
+        }
+        "#,
+        &vec![0u32; 64],
+    );
+    assert_eq!(out[0], 12345, "spin consumer observed producer payload");
+}
+
 #[test]
 fn sdf_fwidth_aa() {
     let (_instance, _adapter, device, queue) = device();

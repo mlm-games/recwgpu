@@ -432,7 +432,7 @@ impl ComputePipelineInterface for ComputePipelineWrapper {
         DispatchBindGroupLayout::custom(BindGroupLayoutWrapper { inner: bgl })
     }
     fn get_subgroup_size(&self) -> Option<u32> {
-        None
+        Some(32)
     }
 }
 

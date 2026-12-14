@@ -472,10 +472,7 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                 }
             }
         }
-        let (has_any_barrier, barrier_sync) = module_barrier_kinds(&module, entry_idx);
-        if has_any_barrier && !barrier_sync {
-            state.note_unsupported("compute subgroup/memory barriers execute sequentially (subgroup reductions may be incorrect)");
-        }
+        let (wg_sync, subgroup_sync, needs_threads) = module_barrier_kinds(&module, entry_idx);
         let invocation_count = workgroup_size
             .iter()
             .fold(1usize, |acc, &n| acc.saturating_mul(n.max(1) as usize));
@@ -522,6 +519,18 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                                         Binding::BuiltIn(BuiltIn::WorkGroupSize) => Some(Val::Vec(
                                             workgroup_size.iter().map(|v| Val::U32(*v)).collect(),
                                         )),
+                                        Binding::BuiltIn(BuiltIn::SubgroupSize) => {
+                                            Some(Val::U32(32))
+                                        }
+                                        Binding::BuiltIn(BuiltIn::SubgroupInvocationId) => {
+                                            Some(Val::U32(local_idx % 32))
+                                        }
+                                        Binding::BuiltIn(BuiltIn::SubgroupId) => {
+                                            Some(Val::U32(local_idx / 32))
+                                        }
+                                        Binding::BuiltIn(BuiltIn::NumSubgroups) => {
+                                            Some(Val::U32(invocation_count.div_ceil(32) as u32))
+                                        }
                                         _ => None,
                                     }
                                 };
@@ -535,36 +544,59 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                             }
                         }
                     }
-                    if barrier_sync && invocation_count > 1 {
-                        let barrier = WorkgroupBarrier::new(invocation_count);
-                        let guards: Vec<_> =
-                            invocations.iter().map(|_| barrier.participant()).collect();
-                        std::thread::scope(|scope| {
-                            for (args, guard) in invocations.into_iter().zip(guards) {
-                                let shared = shared.clone();
-                                let wg_map = wg_map.clone();
-                                let barrier = barrier.clone();
-                                scope.spawn(move || {
-                                    let mut guard = guard;
-                                    let mut runner = Runner::with_workgroup(shared, wg_map);
-                                    runner.barrier = Some(barrier);
-                                    let result =
-                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                            || runner.run_entry_idx(entry, entry_idx, args),
-                                        ));
-                                    if let Err(payload) = result {
-                                        guard.abort();
-                                        std::panic::resume_unwind(payload);
+                    if needs_threads && invocation_count > 1 {
+                        let wg_barrier = wg_sync.then(|| WorkgroupBarrier::new(invocation_count));
+                        let subgroup_barriers: Vec<Arc<WorkgroupBarrier>> = if subgroup_sync {
+                            (0..invocation_count.div_ceil(32))
+                                .map(|i| WorkgroupBarrier::new((invocation_count - i * 32).min(32)))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut jobs: Vec<Box<dyn FnOnce() + Send>> =
+                            Vec::with_capacity(invocations.len());
+                        for (idx, args) in invocations.into_iter().enumerate() {
+                            let module = module.clone();
+                            let shared = shared.clone();
+                            let wg_map = wg_map.clone();
+                            let wg_barrier = wg_barrier.clone();
+                            let subgroup_barrier =
+                                subgroup_sync.then(|| subgroup_barriers[idx / 32].clone());
+                            let mut wg_guard = wg_barrier.as_ref().map(|b| b.participant());
+                            let mut subgroup_guard =
+                                subgroup_barrier.as_ref().map(|b| b.participant());
+                            jobs.push(Box::new(move || {
+                                let mut runner = Runner::with_workgroup(shared, wg_map);
+                                runner.barrier = wg_barrier;
+                                runner.subgroup_barrier = subgroup_barrier;
+                                let entry = &module.entry_points[entry_idx];
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        runner.run_entry_idx(entry, entry_idx, args)
+                                    }));
+                                if let Err(payload) = result {
+                                    if let Some(g) = wg_guard.as_mut() {
+                                        g.abort();
                                     }
-                                });
-                            }
-                        });
+                                    if let Some(g) = subgroup_guard.as_mut() {
+                                        g.abort();
+                                    }
+                                    std::panic::resume_unwind(payload);
+                                }
+                            }));
+                        }
+                        state.compute_pool.run_batch(jobs);
                     } else {
-                        let barrier = barrier_sync.then(|| WorkgroupBarrier::new(invocation_count));
+                        let barrier = wg_sync.then(|| WorkgroupBarrier::new(invocation_count));
+                        let subgroup_barrier =
+                            subgroup_sync.then(|| WorkgroupBarrier::new(invocation_count.min(32)));
                         for args in invocations {
                             let mut runner = Runner::with_workgroup(shared.clone(), wg_map.clone());
                             runner.barrier = barrier.clone();
-                            let _guard = barrier.as_ref().map(|b| b.participant());
+                            runner.subgroup_barrier = subgroup_barrier.clone();
+                            let _wg_guard = barrier.as_ref().map(|b| b.participant());
+                            let _subgroup_guard =
+                                subgroup_barrier.as_ref().map(|b| b.participant());
                             let _ = runner.run_entry_idx(entry, entry_idx, args);
                         }
                     }
@@ -583,8 +615,14 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
     let _ = &pass.pipeline;
 }
 
-fn module_barrier_kinds(module: &Module, entry_idx: usize) -> (bool, bool) {
-    fn block_kinds(block: &naga::ir::Block, any: &mut bool, sync: &mut bool) {
+fn module_barrier_kinds(module: &Module, entry_idx: usize) -> (bool, bool, bool) {
+    fn block_kinds(
+        block: &naga::ir::Block,
+        any: &mut bool,
+        wg_sync: &mut bool,
+        subgroup_sync: &mut bool,
+        has_atomic: &mut bool,
+    ) {
         const SYNC: naga::ir::Barrier = naga::ir::Barrier::WORK_GROUP
             .union(naga::ir::Barrier::STORAGE)
             .union(naga::ir::Barrier::TEXTURE);
@@ -593,26 +631,33 @@ fn module_barrier_kinds(module: &Module, entry_idx: usize) -> (bool, bool) {
                 naga::ir::Statement::ControlBarrier(flags) => {
                     *any = true;
                     if flags.intersects(SYNC) {
-                        *sync = true;
+                        *wg_sync = true;
+                    } else if flags.contains(naga::ir::Barrier::SUB_GROUP) {
+                        *subgroup_sync = true;
                     }
                 }
                 naga::ir::Statement::MemoryBarrier(_) => {
                     *any = true;
                 }
-                naga::ir::Statement::Block(b) => block_kinds(b, any, sync),
+                naga::ir::Statement::Atomic { .. } | naga::ir::Statement::ImageAtomic { .. } => {
+                    *has_atomic = true;
+                }
+                naga::ir::Statement::Block(b) => {
+                    block_kinds(b, any, wg_sync, subgroup_sync, has_atomic)
+                }
                 naga::ir::Statement::If { accept, reject, .. } => {
-                    block_kinds(accept, any, sync);
-                    block_kinds(reject, any, sync);
+                    block_kinds(accept, any, wg_sync, subgroup_sync, has_atomic);
+                    block_kinds(reject, any, wg_sync, subgroup_sync, has_atomic);
                 }
                 naga::ir::Statement::Loop {
                     body, continuing, ..
                 } => {
-                    block_kinds(body, any, sync);
-                    block_kinds(continuing, any, sync);
+                    block_kinds(body, any, wg_sync, subgroup_sync, has_atomic);
+                    block_kinds(continuing, any, wg_sync, subgroup_sync, has_atomic);
                 }
                 naga::ir::Statement::Switch { cases, .. } => {
                     for c in cases {
-                        block_kinds(&c.body, any, sync);
+                        block_kinds(&c.body, any, wg_sync, subgroup_sync, has_atomic);
                     }
                 }
                 _ => {}
@@ -652,14 +697,22 @@ fn module_barrier_kinds(module: &Module, entry_idx: usize) -> (bool, bool) {
         }
     }
     let mut any = false;
-    let mut sync = false;
+    let mut wg_sync = false;
+    let mut subgroup_sync = false;
+    let mut has_atomic = false;
     let Some(entry) = module.entry_points.get(entry_idx) else {
-        return (false, false);
+        return (false, false, false);
     };
     let mut reachable: Vec<usize> = Vec::new();
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     collect_calls(&entry.function.body, &mut reachable, &mut seen);
-    block_kinds(&entry.function.body, &mut any, &mut sync);
+    block_kinds(
+        &entry.function.body,
+        &mut any,
+        &mut wg_sync,
+        &mut subgroup_sync,
+        &mut has_atomic,
+    );
     let mut reach_i = 0;
     while reach_i < reachable.len() {
         let idx = reachable[reach_i];
@@ -668,10 +721,47 @@ fn module_barrier_kinds(module: &Module, entry_idx: usize) -> (bool, bool) {
             let mut nested: Vec<usize> = Vec::new();
             collect_calls(&f.body, &mut nested, &mut seen);
             reachable.extend(nested);
-            block_kinds(&f.body, &mut any, &mut sync);
+            block_kinds(
+                &f.body,
+                &mut any,
+                &mut wg_sync,
+                &mut subgroup_sync,
+                &mut has_atomic,
+            );
         }
     }
-    (any, sync)
+    fn type_has_atomic(module: &Module, ty: naga::Handle<naga::ir::Type>) -> bool {
+        match &module.types[ty].inner {
+            naga::ir::TypeInner::Atomic(_) => true,
+            naga::ir::TypeInner::Pointer { base, .. } => type_has_atomic(module, *base),
+            naga::ir::TypeInner::Array { base, .. } => type_has_atomic(module, *base),
+            naga::ir::TypeInner::Struct { members, .. } => {
+                members.iter().any(|m| type_has_atomic(module, m.ty))
+            }
+            naga::ir::TypeInner::Vector { .. } | naga::ir::TypeInner::Matrix { .. } => false,
+            _ => false,
+        }
+    }
+    if !has_atomic {
+        let mut scan_arena = |arena: &Arena<naga::ir::Expression>| {
+            for (_, e) in arena.iter() {
+                if let naga::ir::Expression::GlobalVariable(g) = e {
+                    let pointee =
+                        crate::interp::pointee_handle(module, module.global_variables[*g].ty);
+                    if type_has_atomic(module, pointee) {
+                        has_atomic = true;
+                    }
+                }
+            }
+        };
+        scan_arena(&entry.function.expressions);
+        for idx in &reachable {
+            if let Some((_, f)) = module.functions.iter().find(|(h, _)| h.index() == *idx) {
+                scan_arena(&f.expressions);
+            }
+        }
+    }
+    (wg_sync, subgroup_sync, any || has_atomic)
 }
 
 pub(crate) fn module_has_derivative(module: &Module) -> bool {

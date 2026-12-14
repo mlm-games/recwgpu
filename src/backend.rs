@@ -66,6 +66,7 @@ fn make_device_state(template: &DeviceTemplate, features: wgpu::Features) -> Arc
         destroyed: Default::default(),
         error_scopes: Mutex::new(Vec::new()),
         unsupported: Mutex::new(UnsupportedLog::default()),
+        compute_pool: Arc::new(crate::types::ComputeThreadPool::new()),
     })
 }
 

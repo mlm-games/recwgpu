@@ -820,6 +820,7 @@ pub struct Runner {
     pub neighbour: Option<Arc<Neighbour>>,
     pub in_neighbour: bool,
     pub barrier: Option<Arc<WorkgroupBarrier>>,
+    pub subgroup_barrier: Option<Arc<WorkgroupBarrier>>,
 }
 
 impl Runner {
@@ -837,6 +838,7 @@ impl Runner {
             neighbour: None,
             in_neighbour: false,
             barrier: None,
+            subgroup_barrier: None,
         }
     }
 
@@ -1052,17 +1054,26 @@ impl Runner {
             }
             Statement::Kill => Flow::Kill,
             Statement::ControlBarrier(flags) => {
-                if let Some(barrier) = &self.barrier {
-                    const SYNC: naga::ir::Barrier = naga::ir::Barrier::WORK_GROUP
-                        .union(naga::ir::Barrier::STORAGE)
-                        .union(naga::ir::Barrier::TEXTURE);
-                    if flags.intersects(SYNC) {
+                const SYNC: naga::ir::Barrier = naga::ir::Barrier::WORK_GROUP
+                    .union(naga::ir::Barrier::STORAGE)
+                    .union(naga::ir::Barrier::TEXTURE);
+                if flags.intersects(SYNC) {
+                    if let Some(barrier) = &self.barrier {
+                        barrier.wait();
+                    }
+                } else if flags.contains(naga::ir::Barrier::SUB_GROUP) {
+                    if let Some(barrier) = &self.subgroup_barrier {
                         barrier.wait();
                     }
                 }
                 Flow::Normal
             }
-            Statement::MemoryBarrier(_) => Flow::Normal,
+            Statement::MemoryBarrier(_) => {
+                if self.barrier.is_some() || self.subgroup_barrier.is_some() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
+                Flow::Normal
+            }
             Statement::Store { pointer, value } => {
                 let ptr = match self.eval(Some(frame_id), arena, *pointer) {
                     Val::Ptr(p) => p,

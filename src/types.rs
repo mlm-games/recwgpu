@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use wgpu::custom::*;
 
@@ -28,6 +28,131 @@ pub struct DeviceState {
     pub destroyed: AtomicBool,
     pub error_scopes: Mutex<Vec<(wgpu::ErrorFilter, Vec<wgpu::Error>)>>,
     pub unsupported: Mutex<UnsupportedLog>,
+    pub compute_pool: Arc<ComputeThreadPool>,
+}
+
+struct ComputePoolState {
+    queue: VecDeque<Box<dyn FnOnce() + Send>>,
+    shutdown: bool,
+}
+
+struct ComputePoolInner {
+    state: Mutex<ComputePoolState>,
+    available: Condvar,
+}
+
+pub struct ComputeThreadPool {
+    inner: Arc<ComputePoolInner>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    batch_lock: Mutex<()>,
+}
+
+impl ComputeThreadPool {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(ComputePoolInner {
+                state: Mutex::new(ComputePoolState {
+                    queue: VecDeque::new(),
+                    shutdown: false,
+                }),
+                available: Condvar::new(),
+            }),
+            workers: Mutex::new(Vec::new()),
+            batch_lock: Mutex::new(()),
+        }
+    }
+
+    fn ensure_workers(&self, n: usize) {
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        while workers.len() < n {
+            let inner = self.inner.clone();
+            workers.push(std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(job) = state.queue.pop_front() {
+                                break job;
+                            }
+                            if state.shutdown {
+                                return;
+                            }
+                            state = inner
+                                .available
+                                .wait(state)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    job();
+                }
+            }));
+        }
+    }
+
+    pub fn run_batch(&self, jobs: Vec<Box<dyn FnOnce() + Send>>) {
+        let _batch_guard = self.batch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.is_empty() {
+            return;
+        }
+        self.ensure_workers(jobs.len());
+        struct LatchState {
+            remaining: usize,
+            payload: Option<Box<dyn std::any::Any + Send>>,
+        }
+        let latch = Arc::new((
+            Mutex::new(LatchState {
+                remaining: jobs.len(),
+                payload: None,
+            }),
+            Condvar::new(),
+        ));
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            for job in jobs {
+                let latch = latch.clone();
+                state.queue.push_back(Box::new(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    let mut st = latch.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(payload) = result {
+                        if st.payload.is_none() {
+                            st.payload = Some(payload);
+                        }
+                    }
+                    st.remaining -= 1;
+                    latch.1.notify_all();
+                }));
+            }
+        }
+        self.inner.available.notify_all();
+        let mut st = latch.0.lock().unwrap_or_else(|e| e.into_inner());
+        while st.remaining > 0 {
+            st = latch.1.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(payload) = st.payload.take() {
+            drop(st);
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+impl Default for ComputeThreadPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ComputeThreadPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+        }
+        self.inner.available.notify_all();
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Default)]
