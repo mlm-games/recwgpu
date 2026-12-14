@@ -323,6 +323,129 @@ fn compute_square() {
 }
 
 #[test]
+fn compute_workgroup_barrier_phases() {
+    let (_instance, _adapter, device, queue) = device();
+    let n = 66u32;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("barrier-data"),
+        size: (n * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut init: Vec<u32> = (1..=64).collect();
+    init.push(0);
+    init.push(0);
+    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&init));
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("compute-barrier"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            @group(0) @binding(0) var<storage, read_write> data: array<u32, 66>;
+            var<workgroup> partial: array<u32, 64>;
+            var<workgroup> total: atomic<u32>;
+            @compute @workgroup_size(64)
+            fn main(
+                @builtin(local_invocation_id) lid: vec3<u32>,
+                @builtin(global_invocation_id) gid: vec3<u32>,
+            ) {
+                partial[lid.x] = data[gid.x];
+                _ = atomicAdd(&total, 1u);
+                for (var iter = 0u; iter < 3u; iter = iter + 1u) {
+                    workgroupBarrier();
+                    if (lid.x == 0u) {
+                        var sum = 0u;
+                        for (var i = 0u; i < 64u; i = i + 1u) {
+                            sum = sum + partial[i];
+                        }
+                        partial[0] = sum;
+                    }
+                    workgroupBarrier();
+                    partial[lid.x] = partial[0];
+                }
+                workgroupBarrier();
+                if (lid.x == 0u) {
+                    data[64] = partial[0];
+                    data[65] = atomicLoad(&total);
+                }
+            }
+            "#
+            .into(),
+        ),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("compute-barrier-pipe"),
+        layout: Some(&layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: None,
+            }),
+        }],
+    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, Some(&bind_group), &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = sender.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    receiver.recv().unwrap().unwrap();
+    let data = slice.get_mapped_range().expect("mapped range");
+    let out: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
+    drop(data);
+    buffer.unmap();
+    assert_eq!(out[64], 8_519_680, "barrier-phase broadcast reduction");
+    assert_eq!(
+        out[65], 64,
+        "workgroup atomic count under threaded barriers"
+    );
+}
+
+#[test]
 fn sdf_fwidth_aa() {
     let (_instance, _adapter, device, queue) = device();
     let (w, h) = (64u32, 48u32);

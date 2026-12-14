@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use naga::Handle;
 use naga::ir::{
@@ -641,6 +640,7 @@ pub struct ExecShared {
     pub bindings: Bindings,
     pub overrides: HashMap<String, f64>,
     pub immediates: Arc<Mutex<Vec<u8>>>,
+    pub atomic_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -671,7 +671,7 @@ pub enum Flow {
 pub struct Capture {
     pub func_key: FuncKey,
     pub expr_idx: usize,
-    pub cell: Rc<RefCell<Option<Val>>>,
+    pub cell: Arc<Mutex<Option<Val>>>,
 }
 
 pub struct Neighbour {
@@ -695,8 +695,85 @@ pub fn capture_key(fk: FuncKey, expr_idx: usize) -> CaptureKey {
 pub type Captures = Vec<(CaptureKey, Val)>;
 
 pub struct NeighbourValues {
-    pub x: Option<Rc<Captures>>,
-    pub y: Option<Rc<Captures>>,
+    pub x: Option<Arc<Captures>>,
+    pub y: Option<Arc<Captures>>,
+}
+
+struct WorkgroupBarrierState {
+    generation: u64,
+    arrived: usize,
+    finished: usize,
+}
+
+pub struct WorkgroupBarrier {
+    participants: usize,
+    state: Mutex<WorkgroupBarrierState>,
+    released: Condvar,
+}
+
+pub struct WorkgroupBarrierGuard {
+    barrier: Arc<WorkgroupBarrier>,
+}
+
+impl WorkgroupBarrier {
+    pub fn new(participants: usize) -> Arc<Self> {
+        Arc::new(Self {
+            participants,
+            state: Mutex::new(WorkgroupBarrierState {
+                generation: 0,
+                arrived: 0,
+                finished: 0,
+            }),
+            released: Condvar::new(),
+        })
+    }
+
+    pub fn participant(self: &Arc<Self>) -> WorkgroupBarrierGuard {
+        WorkgroupBarrierGuard {
+            barrier: self.clone(),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, WorkgroupBarrierState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn wait(&self) {
+        if self.participants <= 1 {
+            return;
+        }
+        let mut state = self.lock_state();
+        let generation = state.generation;
+        state.arrived += 1;
+        if state.arrived + state.finished >= self.participants {
+            state.arrived = 0;
+            state.generation += 1;
+            self.released.notify_all();
+            return;
+        }
+        while state.generation == generation {
+            state = self.released.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish(&self) {
+        if self.participants <= 1 {
+            return;
+        }
+        let mut state = self.lock_state();
+        state.finished += 1;
+        if state.arrived > 0 && state.arrived + state.finished >= self.participants {
+            state.arrived = 0;
+            state.generation += 1;
+            self.released.notify_all();
+        }
+    }
+}
+
+impl Drop for WorkgroupBarrierGuard {
+    fn drop(&mut self) {
+        self.barrier.finish();
+    }
 }
 
 pub struct Runner {
@@ -708,9 +785,10 @@ pub struct Runner {
     pub capture: Option<Capture>,
     pub capture_keys: Option<Arc<std::collections::HashSet<CaptureKey>>>,
     pub captured: RefCell<Captures>,
-    pub neighbour_values: Option<Rc<NeighbourValues>>,
+    pub neighbour_values: Option<Arc<NeighbourValues>>,
     pub neighbour: Option<Arc<Neighbour>>,
     pub in_neighbour: bool,
+    pub barrier: Option<Arc<WorkgroupBarrier>>,
 }
 
 impl Runner {
@@ -727,6 +805,7 @@ impl Runner {
             neighbour_values: None,
             neighbour: None,
             in_neighbour: false,
+            barrier: None,
         }
     }
 
@@ -941,7 +1020,18 @@ impl Runner {
                 Flow::Return(v)
             }
             Statement::Kill => Flow::Kill,
-            Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => Flow::Normal,
+            Statement::ControlBarrier(flags) => {
+                if let Some(barrier) = &self.barrier {
+                    const SYNC: naga::ir::Barrier = naga::ir::Barrier::WORK_GROUP
+                        .union(naga::ir::Barrier::STORAGE)
+                        .union(naga::ir::Barrier::TEXTURE);
+                    if flags.intersects(SYNC) {
+                        barrier.wait();
+                    }
+                }
+                Flow::Normal
+            }
+            Statement::MemoryBarrier(_) => Flow::Normal,
             Statement::Store { pointer, value } => {
                 let ptr = match self.eval(Some(frame_id), arena, *pointer) {
                     Val::Ptr(p) => p,
@@ -1019,6 +1109,11 @@ impl Runner {
                 let layer =
                     array_index.map(|h| self.eval(Some(frame_id), arena, h).as_i64() as i32);
                 let v = self.eval(Some(frame_id), arena, *value);
+                let _atomic_guard = self
+                    .shared
+                    .atomic_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 crate::texture::image_atomic(&img, &coord, layer, *fun, &v);
                 self.clear_cache(frame_id);
                 Flow::Normal
@@ -1085,6 +1180,11 @@ impl Runner {
         arena: &Arena<Expression>,
         frame_id: u32,
     ) -> Val {
+        let _atomic_guard = self
+            .shared
+            .atomic_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let module = &self.shared.module;
         let pointee = ptr_pointee(module, &ptr.ty);
         let old = decode_value(module, pointee, &ptr.backing, ptr.offset, ptr.space);
@@ -1116,7 +1216,7 @@ impl Runner {
             .unwrap_or(false);
         if capture_hit {
             let cell = self.capture.as_ref().unwrap().cell.clone();
-            let mut slot = cell.borrow_mut();
+            let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 *slot = Some(v.clone());
             }
@@ -1517,7 +1617,7 @@ impl Runner {
         }
         let fid = frame_id?;
         let cur_func_key = self.frames.borrow().get(&fid)?.func_key;
-        let cell: Rc<RefCell<Option<Val>>> = Rc::new(RefCell::new(None));
+        let cell: Arc<Mutex<Option<Val>>> = Arc::new(Mutex::new(None));
         let mut runner = Runner::new(neighbour.shared.clone());
         runner.in_neighbour = true;
         runner.capture = Some(Capture {
@@ -1534,7 +1634,7 @@ impl Runner {
         };
         let _ = arena;
         runner.run_entry_idx(entry, neighbour.entry_index, args);
-        let out = cell.borrow_mut().take();
+        let out = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
         out
     }
 

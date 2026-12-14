@@ -152,7 +152,7 @@ pub(crate) struct FragOutcome {
 pub(crate) enum ExecMode {
     Legacy,
     CaptureOnly,
-    Tile(std::rc::Rc<NeighbourValues>),
+    Tile(std::sync::Arc<NeighbourValues>),
 }
 
 pub(crate) struct FragSetup {
@@ -931,7 +931,7 @@ fn execute_fragment(
         && area_for_interp >= 1e-12
         && ctx.frag.tile_ok
     {
-        let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+        let mut outside: Vec<((i64, i64), std::sync::Arc<Vec<(CaptureKey, Val)>>)> = Vec::new();
         let x_map = capture_only_map(
             ctx,
             setup,
@@ -954,7 +954,7 @@ fn execute_fragment(
             template,
             &mut outside,
         );
-        let values = std::rc::Rc::new(NeighbourValues {
+        let values = std::sync::Arc::new(NeighbourValues {
             x: Some(x_map),
             y: Some(y_map),
         });
@@ -1287,8 +1287,8 @@ fn capture_only_map(
     prim_index: u32,
     front_facing: bool,
     template: Option<&PacketTemplate>,
-    outside: &mut Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)>,
-) -> std::rc::Rc<Vec<(CaptureKey, Val)>> {
+    outside: &mut Vec<((i64, i64), std::sync::Arc<Vec<(CaptureKey, Val)>>)>,
+) -> std::sync::Arc<Vec<(CaptureKey, Val)>> {
     if let Some((_, found)) = outside.iter().find(|(k, _)| *k == (px, py)) {
         return found.clone();
     }
@@ -1318,7 +1318,7 @@ fn capture_only_map(
         &ExecMode::CaptureOnly,
         template,
     );
-    let map = std::rc::Rc::new(outcome.captures);
+    let map = std::sync::Arc::new(outcome.captures);
     outside.push(((px, py), map.clone()));
     map
 }
@@ -1555,10 +1555,11 @@ fn execute_tile_batch(
             neighbourhoods_src[i] = (xs, ys);
         }
     }
-    let mut fallback_owned: Vec<Option<std::rc::Rc<Vec<(CaptureKey, Val)>>>> =
+    let mut fallback_owned: Vec<Option<std::sync::Arc<Vec<(CaptureKey, Val)>>>> =
         vec![None; fallback_coords.len()];
     if !fallback_coords.is_empty() {
-        let mut outside_cache: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+        let mut outside_cache: Vec<((i64, i64), std::sync::Arc<Vec<(CaptureKey, Val)>>)> =
+            Vec::new();
         for (k, &(nx, ny)) in fallback_coords.iter().enumerate() {
             fallback_owned[k] = Some(capture_only_map(
                 ctx,
@@ -1660,8 +1661,8 @@ pub(crate) fn execute_tile(
         }
     }
     let mut outcomes: [Option<FragOutcome>; 4] = [None, None, None, None];
-    let mut caps: [Option<std::rc::Rc<Vec<(CaptureKey, Val)>>>; 4] = [None, None, None, None];
-    let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+    let mut caps: [Option<std::sync::Arc<Vec<(CaptureKey, Val)>>>; 4] = [None, None, None, None];
+    let mut outside: Vec<((i64, i64), std::sync::Arc<Vec<(CaptureKey, Val)>>)> = Vec::new();
     for idx in [3usize, 1, 2, 0] {
         let Some(pix) = pixels[idx].as_ref() else {
             continue;
@@ -1669,8 +1670,8 @@ pub(crate) fn execute_tile(
         let (dx, dy): (i64, i64) = [(0, 0), (1, 0), (0, 1), (1, 1)][idx];
         let resolve = |mate_dx: i64,
                        mate_dy: i64,
-                       outside: &mut Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)>|
-         -> std::rc::Rc<Vec<(CaptureKey, Val)>> {
+                       outside: &mut Vec<((i64, i64), std::sync::Arc<Vec<(CaptureKey, Val)>>)>|
+         -> std::sync::Arc<Vec<(CaptureKey, Val)>> {
             if (0..=1).contains(&mate_dx) && (0..=1).contains(&mate_dy) {
                 let mi = (mate_dy * 2 + mate_dx) as usize;
                 if pixels[mi].is_some() {
@@ -1695,7 +1696,7 @@ pub(crate) fn execute_tile(
         };
         let x_map = resolve(dx + 1, dy, &mut outside);
         let y_map = resolve(dx, dy + 1, &mut outside);
-        let values = std::rc::Rc::new(NeighbourValues {
+        let values = std::sync::Arc::new(NeighbourValues {
             x: Some(x_map),
             y: Some(y_map),
         });
@@ -1713,7 +1714,7 @@ pub(crate) fn execute_tile(
             template,
         );
         if idx != 0 {
-            caps[idx] = Some(std::rc::Rc::new(std::mem::take(&mut outcome.captures)));
+            caps[idx] = Some(std::sync::Arc::new(std::mem::take(&mut outcome.captures)));
         }
         outcomes[idx] = Some(outcome);
     }
@@ -3280,7 +3281,7 @@ pub(crate) fn try_interval_fill(
                 exec_py as u32,
             ));
         }
-        let mut outside: Vec<((i64, i64), std::rc::Rc<Vec<(CaptureKey, Val)>>)> = Vec::new();
+        let mut outside: Vec<((i64, i64), std::sync::Arc<Vec<(CaptureKey, Val)>>)> = Vec::new();
         let x_map = capture_only_map(
             ctx,
             &setup,
@@ -3303,7 +3304,7 @@ pub(crate) fn try_interval_fill(
             template,
             &mut outside,
         );
-        let values = std::rc::Rc::new(NeighbourValues {
+        let values = std::sync::Arc::new(NeighbourValues {
             x: Some(x_map),
             y: Some(y_map),
         });
@@ -3380,7 +3381,7 @@ pub(crate) fn execute_probe_no_deriv(
         return Some(shape_outcome(sp, verts, bary, px, py));
     }
     let setup = frag_setup(ctx)?;
-    let values = std::rc::Rc::new(NeighbourValues { x: None, y: None });
+    let values = std::sync::Arc::new(NeighbourValues { x: None, y: None });
     Some(execute_fragment(
         ctx,
         &setup,

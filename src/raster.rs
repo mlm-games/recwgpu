@@ -407,6 +407,7 @@ pub(crate) fn make_shared(
         bindings: Bindings::from_pass(pass_groups, layout),
         overrides: overrides.clone(),
         immediates: Arc::new(Mutex::new(immediates.to_vec())),
+        atomic_lock: Arc::new(Mutex::new(())),
     })
 }
 
@@ -471,14 +472,20 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                 }
             }
         }
-        if module_has_barrier(entry) {
-            state.note_unsupported("compute workgroup barriers execute sequentially (workgroup-shared reductions may be incorrect)");
+        let (has_any_barrier, barrier_sync) = module_barrier_kinds(&module);
+        if has_any_barrier && !barrier_sync {
+            state.note_unsupported("compute subgroup/memory barriers execute sequentially (subgroup reductions may be incorrect)");
         }
+        let invocation_count = workgroup_size
+            .iter()
+            .fold(1usize, |acc, &n| acc.saturating_mul(n.max(1) as usize));
         let [dx, dy, dz] = dims;
         for wz in 0..dz.max(1) {
             for wy in 0..dy.max(1) {
                 for wx in 0..dx.max(1) {
                     let wg_map = Runner::fresh_workgroup();
+                    let mut invocations: Vec<Vec<Val>> =
+                        Vec::with_capacity(invocation_count.min(256));
                     for lz in 0..workgroup_size[2].max(1) {
                         for ly in 0..workgroup_size[1].max(1) {
                             for lx in 0..workgroup_size[0].max(1) {
@@ -524,9 +531,34 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                                     .iter()
                                     .map(|a| build_io(&module, a.ty, a.binding.as_ref(), &resolver))
                                     .collect();
-                                let runner = Runner::with_workgroup(shared.clone(), wg_map.clone());
-                                let _ = runner.run_entry_idx(entry, entry_idx, args);
+                                invocations.push(args);
                             }
+                        }
+                    }
+                    if barrier_sync && invocation_count > 1 {
+                        let barrier = WorkgroupBarrier::new(invocation_count);
+                        let guards: Vec<_> =
+                            invocations.iter().map(|_| barrier.participant()).collect();
+                        std::thread::scope(|scope| {
+                            for (args, guard) in invocations.into_iter().zip(guards) {
+                                let shared = shared.clone();
+                                let wg_map = wg_map.clone();
+                                let barrier = barrier.clone();
+                                scope.spawn(move || {
+                                    let _guard = guard;
+                                    let mut runner = Runner::with_workgroup(shared, wg_map);
+                                    runner.barrier = Some(barrier);
+                                    let _ = runner.run_entry_idx(entry, entry_idx, args);
+                                });
+                            }
+                        });
+                    } else {
+                        let barrier = barrier_sync.then(|| WorkgroupBarrier::new(invocation_count));
+                        for args in invocations {
+                            let mut runner = Runner::with_workgroup(shared.clone(), wg_map.clone());
+                            runner.barrier = barrier.clone();
+                            let _guard = barrier.as_ref().map(|b| b.participant());
+                            let _ = runner.run_entry_idx(entry, entry_idx, args);
                         }
                     }
                 }
@@ -544,22 +576,53 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
     let _ = &pass.pipeline;
 }
 
-fn module_has_barrier(entry: &naga::ir::EntryPoint) -> bool {
-    fn block_has(block: &naga::ir::Block) -> bool {
-        block.iter().any(|s| match s {
-            naga::ir::Statement::ControlBarrier(_) | naga::ir::Statement::MemoryBarrier(_) => true,
-            naga::ir::Statement::Block(b) => block_has(b),
-            naga::ir::Statement::If { accept, reject, .. } => {
-                block_has(accept) || block_has(reject)
+fn module_barrier_kinds(module: &Module) -> (bool, bool) {
+    fn block_kinds(block: &naga::ir::Block, any: &mut bool, sync: &mut bool) {
+        const SYNC: naga::ir::Barrier = naga::ir::Barrier::WORK_GROUP
+            .union(naga::ir::Barrier::STORAGE)
+            .union(naga::ir::Barrier::TEXTURE);
+        for s in block.iter() {
+            match s {
+                naga::ir::Statement::ControlBarrier(flags) => {
+                    *any = true;
+                    if flags.intersects(SYNC) {
+                        *sync = true;
+                    }
+                }
+                naga::ir::Statement::MemoryBarrier(_) => {
+                    *any = true;
+                }
+                naga::ir::Statement::Block(b) => block_kinds(b, any, sync),
+                naga::ir::Statement::If { accept, reject, .. } => {
+                    block_kinds(accept, any, sync);
+                    block_kinds(reject, any, sync);
+                }
+                naga::ir::Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    block_kinds(body, any, sync);
+                    block_kinds(continuing, any, sync);
+                }
+                naga::ir::Statement::Switch { cases, .. } => {
+                    for c in cases {
+                        block_kinds(&c.body, any, sync);
+                    }
+                }
+                _ => {}
             }
-            naga::ir::Statement::Loop {
-                body, continuing, ..
-            } => block_has(body) || block_has(continuing),
-            naga::ir::Statement::Switch { cases, .. } => cases.iter().any(|c| block_has(&c.body)),
-            _ => false,
-        })
+        }
     }
-    block_has(&entry.function.body)
+    let mut any = false;
+    let mut sync = false;
+    for e in &module.entry_points {
+        if e.stage == naga::ShaderStage::Compute {
+            block_kinds(&e.function.body, &mut any, &mut sync);
+        }
+    }
+    for (_, f) in module.functions.iter() {
+        block_kinds(&f.body, &mut any, &mut sync);
+    }
+    (any, sync)
 }
 
 pub(crate) fn module_has_derivative(module: &Module) -> bool {
