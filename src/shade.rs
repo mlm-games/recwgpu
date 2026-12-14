@@ -2121,6 +2121,7 @@ fn shape_v<const N: usize>(v: &Val) -> Option<[f32; N]> {
     Some(out)
 }
 
+#[allow(clippy::approx_constant)]
 pub(crate) fn build_shape_params(ctx: &DrawCtx, verts: &[ScreenVert; 3]) -> Option<ShapeParams> {
     let kind = ctx.frag.shape_kind;
     if kind == 0 || ctx.frag.failed {
@@ -2512,6 +2513,7 @@ fn shape_eval_stops(p: &ShapeParams, t: f32, table: u32) -> [f32; 4] {
     col(last)
 }
 
+#[allow(clippy::approx_constant)]
 fn shape_eval_brush(p: &ShapeParams, local: [f32; 2]) -> [f32; 4] {
     let bits = p.bits;
     if bits & 3 == 0 {
