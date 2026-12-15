@@ -1362,6 +1362,14 @@ impl Runner {
         arena: &Arena<Expression>,
         frame_id: u32,
     ) -> Val {
+        let compare_cached = if let naga::ir::AtomicFunction::Exchange {
+            compare: Some(cmp_expr),
+        } = fun
+        {
+            Some(self.eval(Some(frame_id), arena, cmp_expr))
+        } else {
+            None
+        };
         let _atomic_guard = self
             .shared
             .atomic_lock
@@ -1370,8 +1378,9 @@ impl Runner {
         let module = &self.shared.module;
         let pointee = ptr_pointee(module, &ptr.ty);
         let old = decode_value(module, pointee, &ptr.backing, ptr.offset, ptr.space);
-        let (new_val, result) =
-            atomic_apply(&old, &val, fun, |h| self.eval(Some(frame_id), arena, h));
+        let (new_val, result) = atomic_apply(&old, &val, fun, |_| {
+            compare_cached.clone().unwrap_or(Val::U32(0))
+        });
         encode_value(
             module,
             pointee,

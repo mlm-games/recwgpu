@@ -64,7 +64,7 @@ impl ComputeThreadPool {
 
     fn ensure_workers(&self, n: usize) {
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        while workers.len() < n {
+        while workers.len() < n.min(1024) {
             let inner = self.inner.clone();
             workers.push(std::thread::spawn(move || {
                 loop {

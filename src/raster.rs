@@ -476,6 +476,12 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
         let invocation_count = workgroup_size
             .iter()
             .fold(1usize, |acc, &n| acc.saturating_mul(n.max(1) as usize));
+        let threaded = needs_threads && invocation_count <= 1024;
+        if needs_threads && invocation_count > 1024 {
+            state.note_unsupported(
+                "oversized workgroup executes sequentially (barrier results may be incorrect)",
+            );
+        }
         let [dx, dy, dz] = dims;
         for wz in 0..dz.max(1) {
             for wy in 0..dy.max(1) {
@@ -544,7 +550,7 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                             }
                         }
                     }
-                    if needs_threads && invocation_count > 1 {
+                    if threaded && invocation_count > 1 {
                         let wg_barrier = wg_sync.then(|| WorkgroupBarrier::new(invocation_count));
                         let subgroup_barriers: Vec<Arc<WorkgroupBarrier>> = if subgroup_sync {
                             (0..invocation_count.div_ceil(32))
