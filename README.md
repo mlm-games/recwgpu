@@ -27,23 +27,24 @@ fast paths (byte-identical to the interpreter).
 
 Performance: on a 1280x720 scene of 4000 SDF quads (the bench shader is
 JIT-eligible and interval-certifies at the whole-triangle level),
-recwgpu measures ~75 ms/frame auto-threaded (~225 ms single-thread) vs
-~2 ms on GPU and ~20 ms for vello_cpu solid rects. Interior fills are
-available two ways: probe-verified spans and interval-proven spans (an
-abstract interpreter propagates value intervals and per-axis derivative
-bounds and certifies constant output, e.g. saturated smoothstep
-interiors and exteriors, skipping per-pixel execution entirely).
-Interval certification runs once per triangle over its bounding box;
-for shaders or triangles it cannot certify, per-pixel JIT tile
-execution remains the cost floor. `examples/bench.rs` reproduces the
-numbers.
+recwgpu measures ~50-75 ms/frame auto-threaded (~110-135 ms
+single-thread) vs ~1-2 ms on GPU and ~45 ms for vello_cpu solid rects
+(the vello comparison draws plain solid rects without SDF evaluation).
+Interior fills are available two ways: probe-verified spans and
+interval-proven spans (an abstract interpreter propagates value
+intervals and per-axis derivative bounds and certifies constant
+output, e.g. saturated smoothstep interiors and exteriors, skipping
+per-pixel execution entirely). Interval certification runs once per
+triangle over its bounding box; for shaders or triangles it cannot
+certify, per-pixel JIT tile execution remains the cost floor.
+`examples/bench.rs` reproduces the numbers.
 
 The Repose showcase scene (134 nodes, 1280x800, offscreen through
-recwgpu) measures ~450-520 ms/frame auto-threaded vs ~8 ms on GPU;
-97.9% of output bytes match a real-GPU render exactly, with most of
-the remainder at 2px border edges. `examples/repose_showcase_bench.rs`
-reproduces it (`SHOWCASE_REAL=1` renders through the real backend for
-comparison).
+recwgpu) measures ~35-55 ms/frame auto-threaded (~75-110 ms
+single-thread, load-dependent) vs ~8 ms on GPU; 99.59% of output
+bytes match a real-GPU render exactly, with most of the remainder at
+2px border edges. `examples/repose_showcase_bench.rs` reproduces it
+(`SHOWCASE_REAL=1` renders through the real backend for comparison).
 
 Limitations:
 
@@ -64,6 +65,11 @@ Limitations:
   timestamps; `begin_occlusion_query` segments honoured) — note
   occlusion counting uses the rasterizer's >=0 barycentric fill rule,
   so pixels on shared triangle edges count once per covering triangle.
+- Compute workgroups with barriers or atomics execute one thread per
+  invocation from a persistent pool (workgroup/subgroup/storage/texture
+  barriers synchronized; subgroup ballot/gather/reduce/scan collectives
+  implemented at subgroup size 32). Buffer/image atomics are serialized
+  through one lock. Dispatches without barriers run sequentially.
 
 Upstream blocker (worked around): `wgpu::CreateSurfaceError` and
 `MapRangeError` have no constructors on stock wgpu 31, so a custom backend
