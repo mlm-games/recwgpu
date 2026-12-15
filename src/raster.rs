@@ -401,13 +401,14 @@ pub(crate) fn make_shared(
     layout: Option<&PipelineLayoutBody>,
     overrides: &HashMap<String, f64>,
     immediates: &[u8],
+    atomic_lock: Option<Arc<Mutex<()>>>,
 ) -> Arc<ExecShared> {
     Arc::new(ExecShared {
         module,
         bindings: Bindings::from_pass(pass_groups, layout),
         overrides: overrides.clone(),
         immediates: Arc::new(Mutex::new(immediates.to_vec())),
-        atomic_lock: Arc::new(Mutex::new(())),
+        atomic_lock: atomic_lock.unwrap_or_else(|| Arc::new(Mutex::new(()))),
     })
 }
 
@@ -461,6 +462,7 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
             Some(&pipeline.layout),
             &pipeline.constants,
             &snap.immediates,
+            Some(state.atomic_lock.clone()),
         );
         let mut workgroup_size = entry.workgroup_size;
         if let Some(overrides) = &entry.workgroup_size_overrides {
@@ -589,6 +591,7 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                                 runner.subgroup_exchange = subgroup_exchange;
                                 runner.subgroup_lane = subgroup_lane;
                                 runner.subgroup_size = subgroup_size;
+                                runner.concurrent = true;
                                 let entry = &module.entry_points[entry_idx];
                                 let result =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -607,21 +610,10 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                         }
                         state.compute_pool.run_batch(jobs);
                     } else {
-                        let barrier = wg_sync.then(|| WorkgroupBarrier::new(invocation_count));
-                        let subgroup_barrier =
-                            subgroup_sync.then(|| WorkgroupBarrier::new(invocation_count.min(32)));
-                        let subgroup_exchange =
-                            subgroup_sync.then(|| SubgroupExchange::new(invocation_count.min(32)));
                         for args in invocations {
                             let mut runner = Runner::with_workgroup(shared.clone(), wg_map.clone());
-                            runner.barrier = barrier.clone();
-                            runner.subgroup_barrier = subgroup_barrier.clone();
-                            runner.subgroup_exchange = subgroup_exchange.clone();
                             runner.subgroup_lane = 0;
                             runner.subgroup_size = invocation_count.min(32);
-                            let _wg_guard = barrier.as_ref().map(|b| b.participant());
-                            let _subgroup_guard =
-                                subgroup_barrier.as_ref().map(|b| b.participant());
                             let _ = runner.run_entry_idx(entry, entry_idx, args);
                         }
                     }
@@ -2574,6 +2566,7 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         Some(&pipeline.layout),
         &frag.constants,
         &snap.immediates,
+        None,
     );
     let handle_ptrs: Vec<usize> = frag
         .jit
@@ -3510,6 +3503,7 @@ fn collect_draw(
         Some(&pipeline.layout),
         &pipeline.constants,
         &snap.immediates,
+        None,
     );
     let vertex_handle_ptrs: Vec<usize> = pipeline
         .vertex_jit

@@ -709,6 +709,58 @@ fn compute_subgroup_collectives() {
 }
 
 #[test]
+fn compute_subgroup_exited_lane_no_ghost() {
+    let (_instance, _adapter, device, queue) = device();
+    let out = run_compute_u32(
+        &device,
+        &queue,
+        r#"
+        @group(0) @binding(0) var<storage, read_write> data: array<u32, 32>;
+        @compute @workgroup_size(32)
+        fn main(
+            @builtin(subgroup_invocation_id) sgid: u32,
+        ) {
+            let first = subgroupAdd(1u);
+            if (sgid == 31u) {
+                return;
+            }
+            let second = subgroupAdd(1u);
+            if (sgid == 0u) {
+                data[0] = first;
+                data[1] = second;
+            }
+        }
+        "#,
+        &vec![0u32; 32],
+    );
+    assert_eq!(out[0], 32, "first reduce over all lanes");
+    assert_eq!(out[1], 31, "exited lane contributes no ghost value");
+}
+
+#[test]
+fn compute_oversized_workgroup_sequential() {
+    let (_instance, _adapter, device, queue) = device();
+    let out = run_compute_u32(
+        &device,
+        &queue,
+        r#"
+        @group(0) @binding(0) var<storage, read_write> data: array<u32, 2048>;
+        override wg_size: u32 = 2048;
+        @compute @workgroup_size(wg_size)
+        fn main(
+            @builtin(global_invocation_id) gid: vec3<u32>,
+        ) {
+            data[gid.x] = gid.x + 1u;
+            workgroupBarrier();
+        }
+        "#,
+        &vec![0u32; 2048],
+    );
+    assert_eq!(out[0], 1);
+    assert_eq!(out[2047], 2048);
+}
+
+#[test]
 fn msaa_accept_and_resolve() {
     let (_instance, _adapter, device, queue) = device();
     let (w, h) = (32u32, 16u32);

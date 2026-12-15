@@ -29,6 +29,7 @@ pub struct DeviceState {
     pub error_scopes: Mutex<Vec<(wgpu::ErrorFilter, Vec<wgpu::Error>)>>,
     pub unsupported: Mutex<UnsupportedLog>,
     pub compute_pool: Arc<ComputeThreadPool>,
+    pub atomic_lock: Arc<Mutex<()>>,
 }
 
 struct ComputePoolState {
@@ -62,11 +63,11 @@ impl ComputeThreadPool {
         }
     }
 
-    fn ensure_workers(&self, n: usize) {
+    fn ensure_workers(&self, n: usize) -> usize {
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         while workers.len() < n.min(1024) {
             let inner = self.inner.clone();
-            workers.push(std::thread::spawn(move || {
+            match std::thread::Builder::new().spawn(move || {
                 loop {
                     let job = {
                         let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -85,8 +86,12 @@ impl ComputeThreadPool {
                     };
                     job();
                 }
-            }));
+            }) {
+                Ok(handle) => workers.push(handle),
+                Err(_) => break,
+            }
         }
+        workers.len()
     }
 
     pub fn run_batch(&self, jobs: Vec<Box<dyn FnOnce() + Send>>) {
@@ -94,7 +99,7 @@ impl ComputeThreadPool {
         if jobs.is_empty() {
             return;
         }
-        self.ensure_workers(jobs.len());
+        let worker_count = self.ensure_workers(jobs.len());
         struct LatchState {
             remaining: usize,
             payload: Option<Box<dyn std::any::Any + Send>>,
@@ -106,24 +111,43 @@ impl ComputeThreadPool {
             }),
             Condvar::new(),
         ));
-        {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            for job in jobs {
-                let latch = latch.clone();
-                state.queue.push_back(Box::new(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let wrap = |job: Box<dyn FnOnce() + Send>| -> Box<dyn FnOnce() + Send> {
+            let latch = latch.clone();
+            Box::new(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let displaced = {
                     let mut st = latch.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(payload) = result {
-                        if st.payload.is_none() {
+                    let displaced = match result {
+                        Err(payload) if st.payload.is_none() => {
                             st.payload = Some(payload);
+                            None
                         }
-                    }
+                        Err(payload) => Some(payload),
+                        Ok(_) => None,
+                    };
                     st.remaining -= 1;
                     latch.1.notify_all();
-                }));
+                    displaced
+                };
+                drop(displaced);
+            })
+        };
+        let mut overflow: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, job) in jobs.into_iter().enumerate() {
+                let wrapped = wrap(job);
+                if i < worker_count {
+                    state.queue.push_back(wrapped);
+                } else {
+                    overflow.push(wrapped);
+                }
             }
         }
         self.inner.available.notify_all();
+        for job in overflow {
+            job();
+        }
         let mut st = latch.0.lock().unwrap_or_else(|e| e.into_inner());
         while st.remaining > 0 {
             st = latch.1.wait(st).unwrap_or_else(|e| e.into_inner());

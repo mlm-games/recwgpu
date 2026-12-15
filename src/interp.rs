@@ -750,6 +750,9 @@ impl WorkgroupBarrier {
         let mut state = self.lock_state();
         let generation = state.generation;
         state.arrived += 1;
+        if state.aborted {
+            panic!("compute invocation panicked before workgroup barrier");
+        }
         if state.arrived + state.finished >= self.participants {
             state.arrived = 0;
             state.generation += 1;
@@ -829,6 +832,13 @@ impl SubgroupExchange {
     fn read_all(&self) -> Vec<Option<Val>> {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    fn clear(&self, lane: usize) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if lane < slots.len() {
+            slots[lane] = None;
+        }
+    }
 }
 
 pub struct Runner {
@@ -848,6 +858,7 @@ pub struct Runner {
     pub subgroup_exchange: Option<Arc<SubgroupExchange>>,
     pub subgroup_lane: usize,
     pub subgroup_size: usize,
+    pub concurrent: bool,
 }
 
 impl Runner {
@@ -869,6 +880,7 @@ impl Runner {
             subgroup_exchange: None,
             subgroup_lane: 0,
             subgroup_size: 32,
+            concurrent: false,
         }
     }
 
@@ -920,6 +932,7 @@ impl Runner {
                 barrier.wait();
                 let all = exchange.read_all();
                 barrier.wait();
+                exchange.clear(self.subgroup_lane);
                 all
             }
             _ => vec![Some(value)],
@@ -1121,9 +1134,7 @@ impl Runner {
                 Flow::Normal
             }
             Statement::MemoryBarrier(_) => {
-                if self.barrier.is_some() || self.subgroup_barrier.is_some() {
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 Flow::Normal
             }
             Statement::Store { pointer, value } => {
@@ -1137,7 +1148,18 @@ impl Runner {
                 };
                 let v = self.eval(Some(frame_id), arena, *value);
                 let pointee = ptr_pointee(&module, &ptr.ty);
+                let _atomic_guard = if self.concurrent {
+                    Some(
+                        self.shared
+                            .atomic_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    )
+                } else {
+                    None
+                };
                 encode_value(&module, pointee, &v, &ptr.backing, ptr.offset, ptr.space);
+                drop(_atomic_guard);
                 self.clear_cache(frame_id);
                 Flow::Normal
             }
@@ -1152,7 +1174,18 @@ impl Runner {
                 let layer =
                     array_index.map(|h| self.eval(Some(frame_id), arena, h).as_i64() as i32);
                 let v = self.eval(Some(frame_id), arena, *value);
+                let _atomic_guard = if self.concurrent {
+                    Some(
+                        self.shared
+                            .atomic_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    )
+                } else {
+                    None
+                };
                 crate::texture::image_store(&img, &coord, layer, &v, &self.shared);
+                drop(_atomic_guard);
                 self.clear_cache(frame_id);
                 Flow::Normal
             }
