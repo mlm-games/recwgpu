@@ -597,6 +597,118 @@ fn compute_atomic_spin_progress() {
 }
 
 #[test]
+fn compute_subgroup_collectives() {
+    let (_instance, _adapter, device, queue) = device();
+    let out = run_compute_u32(
+        &device,
+        &queue,
+        r#"
+        @group(0) @binding(0) var<storage, read_write> data: array<u32, 64>;
+        var<workgroup> ballot_words: array<u32, 4>;
+        @compute @workgroup_size(64)
+        fn main(
+            @builtin(local_invocation_id) lid: vec3<u32>,
+            @builtin(subgroup_invocation_id) sgid: u32,
+            @builtin(subgroup_id) sgnum: u32,
+        ) {
+            let base = sgnum * 32u;
+
+            // Ballot: even lanes set in subgroup 0.
+            let mask = subgroupBallot(sgid % 2u == 0u);
+            if (sgid == 0u) {
+                ballot_words[sgnum] = mask.x;
+            }
+
+            // Shuffle: lane i reads value of lane 31-i.
+            let shuffled = subgroupShuffle(data[base + sgid], 31u - sgid);
+
+            // Exclusive scan of 1s -> lane index; inclusive -> lane+1.
+            let excl = subgroupExclusiveAdd(1u);
+            let incl = subgroupInclusiveAdd(1u);
+            let bcast = subgroupBroadcast(shuffled, 0u);
+
+            if (sgid == 5u) {
+                data[base + 0u] = bcast;
+                data[base + 1u] = excl;
+                data[base + 2u] = incl;
+                data[base + 3u] = firstTrailingBit(mask.x);
+            }
+            workgroupBarrier();
+            if (lid.x == 0u) {
+                data[60] = ballot_words[0];
+                data[61] = ballot_words[1];
+            }
+        }
+        "#,
+        &vec![0u32; 64],
+    );
+    // subgroupShuffle in this shader reads data[] which is all zero input,
+    // so the shuffle/broadcast assertions below only check scan/ballot math.
+    assert_eq!(out[0], 0, "broadcast of shuffled zero input");
+    assert_eq!(out[1], 5, "exclusive scan at lane 5");
+    assert_eq!(out[2], 6, "inclusive scan at lane 5");
+    assert_eq!(out[3], 0, "find-bit lowest set lane (even lanes)");
+    assert_eq!(out[32], 0, "subgroup 1 broadcast");
+    assert_eq!(out[33], 5, "subgroup 1 exclusive scan");
+    assert_eq!(out[34], 6, "subgroup 1 inclusive scan");
+    assert_eq!(out[35], 0, "subgroup 1 find-bit");
+    assert_eq!(out[60], 0x5555_5555, "ballot even lanes subgroup 0");
+    assert_eq!(out[61], 0x5555_5555, "ballot even lanes subgroup 1");
+
+    let out2 = run_compute_u32(
+        &device,
+        &queue,
+        r#"
+        @group(0) @binding(0) var<storage, read_write> data: array<u32, 64>;
+        @compute @workgroup_size(64)
+        fn main(
+            @builtin(local_invocation_id) lid: vec3<u32>,
+            @builtin(subgroup_invocation_id) sgid: u32,
+            @builtin(subgroup_id) sgnum: u32,
+        ) {
+            let base = sgnum * 32u;
+            let v = sgid + 1u;
+            let red = subgroupAdd(v);
+            let sh31 = subgroupShuffle(v, 31u);
+            let shd = subgroupShuffleDown(v, 1u);
+            let shu = subgroupShuffleUp(v, 1u);
+            let shx = subgroupShuffleXor(v, 1u);
+            let bf = subgroupBroadcastFirst(v);
+            let excl = subgroupExclusiveAdd(v);
+            let incl = subgroupInclusiveAdd(v);
+            if (sgid == 0u) {
+                data[base + 0u] = red;
+                data[base + 1u] = sh31;
+                data[base + 2u] = shd;
+                data[base + 3u] = shu;
+                data[base + 4u] = shx;
+                data[base + 5u] = bf;
+            }
+            if (sgid == 3u) {
+                data[base + 6u] = excl;
+                data[base + 7u] = incl;
+            }
+        }
+        "#,
+        &vec![0u32; 64],
+    );
+    // Reduce add of 1..=32 = 528 in both subgroups; scans at lane 3: excl=1+2+3=6, incl=10.
+    assert_eq!(out2[0], 528, "subgroupAdd reduce");
+    assert_eq!(out2[1], 32, "shuffle from lane 31 gets value 32");
+    assert_eq!(out2[2], 2, "shuffleDown(1) at lane 0 reads lane 1");
+    assert_eq!(
+        out2[3], 1,
+        "shuffleUp(1) at lane 0 has no source, unchanged"
+    );
+    assert_eq!(out2[4], 2, "shuffleXor(1) at lane 0 reads lane 1");
+    assert_eq!(out2[5], 1, "broadcastFirst reads lane 0");
+    assert_eq!(out2[6], 6, "exclusive scan at lane 3");
+    assert_eq!(out2[7], 10, "inclusive scan at lane 3");
+    assert_eq!(out2[32], 528, "subgroup 1 reduce");
+    assert_eq!(out2[33], 32, "subgroup 1 shuffle");
+}
+
+#[test]
 fn sdf_fwidth_aa() {
     let (_instance, _adapter, device, queue) = device();
     let (w, h) = (64u32, 48u32);

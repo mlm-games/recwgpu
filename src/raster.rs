@@ -553,6 +553,13 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                         } else {
                             Vec::new()
                         };
+                        let subgroup_exchanges: Vec<Arc<SubgroupExchange>> = if subgroup_sync {
+                            (0..invocation_count.div_ceil(32))
+                                .map(|i| SubgroupExchange::new((invocation_count - i * 32).min(32)))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let mut jobs: Vec<Box<dyn FnOnce() + Send>> =
                             Vec::with_capacity(invocations.len());
                         for (idx, args) in invocations.into_iter().enumerate() {
@@ -562,6 +569,10 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                             let wg_barrier = wg_barrier.clone();
                             let subgroup_barrier =
                                 subgroup_sync.then(|| subgroup_barriers[idx / 32].clone());
+                            let subgroup_exchange =
+                                subgroup_sync.then(|| subgroup_exchanges[idx / 32].clone());
+                            let subgroup_lane = idx % 32;
+                            let subgroup_size = (invocation_count - (idx / 32) * 32).min(32);
                             let mut wg_guard = wg_barrier.as_ref().map(|b| b.participant());
                             let mut subgroup_guard =
                                 subgroup_barrier.as_ref().map(|b| b.participant());
@@ -569,6 +580,9 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                                 let mut runner = Runner::with_workgroup(shared, wg_map);
                                 runner.barrier = wg_barrier;
                                 runner.subgroup_barrier = subgroup_barrier;
+                                runner.subgroup_exchange = subgroup_exchange;
+                                runner.subgroup_lane = subgroup_lane;
+                                runner.subgroup_size = subgroup_size;
                                 let entry = &module.entry_points[entry_idx];
                                 let result =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -590,10 +604,15 @@ fn execute_compute_pass(state: &Arc<DeviceState>, pass: ComputePassState) {
                         let barrier = wg_sync.then(|| WorkgroupBarrier::new(invocation_count));
                         let subgroup_barrier =
                             subgroup_sync.then(|| WorkgroupBarrier::new(invocation_count.min(32)));
+                        let subgroup_exchange =
+                            subgroup_sync.then(|| SubgroupExchange::new(invocation_count.min(32)));
                         for args in invocations {
                             let mut runner = Runner::with_workgroup(shared.clone(), wg_map.clone());
                             runner.barrier = barrier.clone();
                             runner.subgroup_barrier = subgroup_barrier.clone();
+                            runner.subgroup_exchange = subgroup_exchange.clone();
+                            runner.subgroup_lane = 0;
+                            runner.subgroup_size = invocation_count.min(32);
                             let _wg_guard = barrier.as_ref().map(|b| b.participant());
                             let _subgroup_guard =
                                 subgroup_barrier.as_ref().map(|b| b.participant());
@@ -641,6 +660,12 @@ fn module_barrier_kinds(module: &Module, entry_idx: usize) -> (bool, bool, bool)
                 }
                 naga::ir::Statement::Atomic { .. } | naga::ir::Statement::ImageAtomic { .. } => {
                     *has_atomic = true;
+                }
+                naga::ir::Statement::SubgroupBallot { .. }
+                | naga::ir::Statement::SubgroupGather { .. }
+                | naga::ir::Statement::SubgroupCollectiveOperation { .. } => {
+                    *any = true;
+                    *subgroup_sync = true;
                 }
                 naga::ir::Statement::Block(b) => {
                     block_kinds(b, any, wg_sync, subgroup_sync, has_atomic)

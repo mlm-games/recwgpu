@@ -658,6 +658,7 @@ pub struct FrameData {
     pub call_results: HashMap<usize, Val>,
     pub atomic_results: HashMap<usize, Val>,
     pub wg_load_results: HashMap<usize, Val>,
+    pub subgroup_results: HashMap<usize, Val>,
 }
 
 pub enum Flow {
@@ -807,6 +808,29 @@ impl Drop for WorkgroupBarrierGuard {
     }
 }
 
+pub struct SubgroupExchange {
+    slots: Mutex<Vec<Option<Val>>>,
+}
+
+impl SubgroupExchange {
+    pub fn new(size: usize) -> Arc<Self> {
+        Arc::new(Self {
+            slots: Mutex::new(vec![None; size]),
+        })
+    }
+
+    fn write(&self, lane: usize, value: Val) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if lane < slots.len() {
+            slots[lane] = Some(value);
+        }
+    }
+
+    fn read_all(&self) -> Vec<Option<Val>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 pub struct Runner {
     pub shared: Arc<ExecShared>,
     pub workgroup: Arc<Mutex<HashMap<usize, Arc<Mutex<Vec<u8>>>>>>,
@@ -821,6 +845,9 @@ pub struct Runner {
     pub in_neighbour: bool,
     pub barrier: Option<Arc<WorkgroupBarrier>>,
     pub subgroup_barrier: Option<Arc<WorkgroupBarrier>>,
+    pub subgroup_exchange: Option<Arc<SubgroupExchange>>,
+    pub subgroup_lane: usize,
+    pub subgroup_size: usize,
 }
 
 impl Runner {
@@ -839,6 +866,9 @@ impl Runner {
             in_neighbour: false,
             barrier: None,
             subgroup_barrier: None,
+            subgroup_exchange: None,
+            subgroup_lane: 0,
+            subgroup_size: 32,
         }
     }
 
@@ -883,6 +913,27 @@ impl Runner {
         }
     }
 
+    fn subgroup_values(&self, value: Val) -> Vec<Option<Val>> {
+        match (&self.subgroup_exchange, &self.subgroup_barrier) {
+            (Some(exchange), Some(barrier)) => {
+                exchange.write(self.subgroup_lane, value);
+                barrier.wait();
+                let all = exchange.read_all();
+                barrier.wait();
+                all
+            }
+            _ => vec![Some(value)],
+        }
+    }
+
+    fn store_subgroup_result(&self, frame_id: u32, result: Handle<Expression>, value: Val) {
+        self.frames
+            .borrow_mut()
+            .get_mut(&frame_id)
+            .map(|f| f.subgroup_results.insert(result.index(), value));
+        self.clear_cache(frame_id);
+    }
+
     pub fn run_entry(&self, entry: &naga::ir::EntryPoint, args: Vec<Val>) -> (Option<Val>, bool) {
         self.run_entry_idx(entry, 0, args)
     }
@@ -920,6 +971,7 @@ impl Runner {
                 call_results: HashMap::new(),
                 atomic_results: HashMap::new(),
                 wg_load_results: HashMap::new(),
+                subgroup_results: HashMap::new(),
             },
         );
         for (handle, local) in func.local_variables.iter() {
@@ -1178,6 +1230,94 @@ impl Runner {
                     .borrow_mut()
                     .get_mut(&frame_id)
                     .map(|f| f.wg_load_results.insert(result.index(), v));
+                Flow::Normal
+            }
+            Statement::SubgroupBallot { result, predicate } => {
+                let pred = self.eval(Some(frame_id), arena, *predicate).as_bool();
+                let values = self.subgroup_values(Val::Bool(pred));
+                let mut mask = 0u32;
+                for (lane, slot) in values.iter().enumerate() {
+                    if lane < 32 && slot.as_ref().map(|v| v.as_bool()).unwrap_or(false) {
+                        mask |= 1u32 << lane;
+                    }
+                }
+                self.store_subgroup_result(
+                    frame_id,
+                    *result,
+                    Val::Vec(vec![Val::U32(mask), Val::U32(0), Val::U32(0), Val::U32(0)]),
+                );
+                Flow::Normal
+            }
+            Statement::SubgroupGather {
+                mode,
+                argument,
+                result,
+            } => {
+                let value = self.eval(Some(frame_id), arena, *argument);
+                let lane = self.subgroup_lane;
+                let eval_lane =
+                    |h: &Handle<Expression>| self.eval(Some(frame_id), arena, *h).as_u64() as usize;
+                let source = match mode {
+                    naga::ir::GatherMode::BroadcastFirst => 0,
+                    naga::ir::GatherMode::Broadcast(e) => eval_lane(e),
+                    naga::ir::GatherMode::Shuffle(e) => eval_lane(e),
+                    naga::ir::GatherMode::ShuffleDown(e) => lane + eval_lane(e),
+                    naga::ir::GatherMode::ShuffleUp(e) => lane.saturating_sub(eval_lane(e)),
+                    naga::ir::GatherMode::ShuffleXor(e) => lane ^ eval_lane(e),
+                    naga::ir::GatherMode::QuadBroadcast(e) => (lane & !3) | (eval_lane(e) & 3),
+                    naga::ir::GatherMode::QuadSwap(dir) => {
+                        let q = lane & 3;
+                        let (x, y) = (q & 1, (q >> 1) & 1);
+                        let nq = match dir {
+                            naga::ir::Direction::X => (x ^ 1) | (y << 1),
+                            naga::ir::Direction::Y => x | ((y ^ 1) << 1),
+                            naga::ir::Direction::Diagonal => y | (x << 1),
+                        };
+                        (lane & !3) | nq
+                    }
+                };
+                let values = self.subgroup_values(value.clone());
+                let out = values.get(source).cloned().flatten().unwrap_or(value);
+                self.store_subgroup_result(frame_id, *result, out);
+                Flow::Normal
+            }
+            Statement::SubgroupCollectiveOperation {
+                op,
+                collective_op,
+                argument,
+                result,
+            } => {
+                let value = self.eval(Some(frame_id), arena, *argument);
+                let values = self.subgroup_values(value.clone());
+                let lane = self.subgroup_lane;
+                let out = match collective_op {
+                    naga::ir::CollectiveOperation::Reduce => {
+                        subgroup_fold(*op, &values, usize::MAX, &value)
+                    }
+                    naga::ir::CollectiveOperation::InclusiveScan => {
+                        subgroup_fold(*op, &values, lane + 1, &value)
+                    }
+                    naga::ir::CollectiveOperation::ExclusiveScan => {
+                        subgroup_fold(*op, &values, lane, &value)
+                    }
+                };
+                self.store_subgroup_result(frame_id, *result, out);
+                Flow::Normal
+            }
+            Statement::SubgroupBallotFindBit {
+                order,
+                argument,
+                result,
+            } => {
+                let mask_val = self.eval(Some(frame_id), arena, *argument);
+                let words: Vec<u64> = mask_val.flat_scalars().iter().map(|s| s.as_u64()).collect();
+                let bit = |i: usize| (words.get(i / 32).copied().unwrap_or(0) >> (i % 32)) & 1 != 0;
+                let found = match order {
+                    naga::ir::BallotFindBitOrder::Lsb => (0..128).find(|&i| bit(i)),
+                    naga::ir::BallotFindBitOrder::Msb => (0..128).rev().find(|&i| bit(i)),
+                };
+                let idx = found.unwrap_or(self.subgroup_size);
+                self.store_subgroup_result(frame_id, *result, Val::U32(idx as u32));
                 Flow::Normal
             }
             Statement::Call {
@@ -1610,6 +1750,26 @@ impl Runner {
                     .get(&fid)
                     .and_then(|fr| fr.wg_load_results.get(&h.index()).cloned())
                     .unwrap_or(Val::U32(0))
+            }
+            Expression::SubgroupBallotResult => {
+                let Some(fid) = frame_id else {
+                    return Val::Vec(vec![Val::U32(0); 4]);
+                };
+                self.frames
+                    .borrow()
+                    .get(&fid)
+                    .and_then(|fr| fr.subgroup_results.get(&h.index()).cloned())
+                    .unwrap_or_else(|| Val::Vec(vec![Val::U32(0); 4]))
+            }
+            Expression::SubgroupOperationResult { ty } => {
+                let Some(fid) = frame_id else {
+                    return zero_val(&module, *ty);
+                };
+                self.frames
+                    .borrow()
+                    .get(&fid)
+                    .and_then(|fr| fr.subgroup_results.get(&h.index()).cloned())
+                    .unwrap_or_else(|| zero_val(&module, *ty))
             }
             Expression::ArrayLength(ptr_expr) => {
                 let ptr = match self.eval(frame_id, arena, *ptr_expr) {
@@ -3557,6 +3717,112 @@ fn scalar_ternary(fun: MathFunction, x: &Val, y: &Val, z: &Val) -> Val {
         }
         _ => x.clone(),
     }
+}
+
+pub fn subgroup_combine(op: naga::ir::SubgroupOperation, a: Val, b: Val) -> Val {
+    use naga::ir::SubgroupOperation::*;
+    match op {
+        All => Val::Bool(a.as_bool() && b.as_bool()),
+        Any => Val::Bool(a.as_bool() || b.as_bool()),
+        Mul => binary_op(BinaryOperator::Multiply, &a, &b),
+        _ => {
+            let fun = match op {
+                Add => naga::ir::AtomicFunction::Add,
+                Min => naga::ir::AtomicFunction::Min,
+                Max => naga::ir::AtomicFunction::Max,
+                And => naga::ir::AtomicFunction::And,
+                Or => naga::ir::AtomicFunction::InclusiveOr,
+                Xor => naga::ir::AtomicFunction::ExclusiveOr,
+                All | Any | Mul => unreachable!(),
+            };
+            atomic_apply(&a, &b, fun, |_| Val::U32(0)).0
+        }
+    }
+}
+
+pub fn subgroup_identity(op: naga::ir::SubgroupOperation, like: &Val) -> Val {
+    use naga::ir::SubgroupOperation::*;
+    fn fill(op: naga::ir::SubgroupOperation, v: &Val) -> Val {
+        match v {
+            Val::Bool(b) => Val::Bool(match op {
+                All => true,
+                Any => false,
+                _ => *b,
+            }),
+            Val::I32(x) => Val::I32(match op {
+                Mul | And => {
+                    if op == Mul {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+                Min => i32::MAX,
+                Max => i32::MIN,
+                _ => 0,
+            }),
+            Val::I64(x) => Val::I64(match op {
+                Mul => 1,
+                And => -1,
+                Min => i64::MAX,
+                Max => i64::MIN,
+                _ => 0,
+            }),
+            Val::U32(_) => Val::U32(match op {
+                Mul => 1,
+                And | Min => u32::MAX,
+                _ => 0,
+            }),
+            Val::U64(_) => Val::U64(match op {
+                Mul => 1,
+                And | Min => u64::MAX,
+                _ => 0,
+            }),
+            Val::F32(_) => Val::F32(match op {
+                Mul => 1.0,
+                Min => f32::INFINITY,
+                Max => f32::NEG_INFINITY,
+                _ => 0.0,
+            }),
+            Val::F64(_) => Val::F64(match op {
+                Mul => 1.0,
+                Min => f64::INFINITY,
+                Max => f64::NEG_INFINITY,
+                _ => 0.0,
+            }),
+            Val::Vec(elems) => Val::Vec(elems.iter().map(|e| fill(op, e)).collect()),
+            Val::Arr(elems) => Val::Arr(elems.iter().map(|e| fill(op, e)).collect()),
+            Val::Struct(elems) => Val::Struct(elems.iter().map(|e| fill(op, e)).collect()),
+            Val::Mat { cols, rows, elems } => Val::Mat {
+                cols: *cols,
+                rows: *rows,
+                elems: elems.iter().map(|e| fill(op, e)).collect(),
+            },
+            other => other.clone(),
+        }
+    }
+    fill(op, like)
+}
+
+pub fn subgroup_fold(
+    op: naga::ir::SubgroupOperation,
+    values: &[Option<Val>],
+    bound: usize,
+    like: &Val,
+) -> Val {
+    let mut acc: Option<Val> = None;
+    for (i, slot) in values.iter().enumerate() {
+        if i >= bound {
+            break;
+        }
+        if let Some(v) = slot {
+            acc = Some(match acc {
+                None => v.clone(),
+                Some(a) => subgroup_combine(op, a, v.clone()),
+            });
+        }
+    }
+    acc.unwrap_or_else(|| subgroup_identity(op, like))
 }
 
 pub fn atomic_apply(

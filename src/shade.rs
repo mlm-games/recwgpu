@@ -1018,6 +1018,9 @@ fn execute_fragment(
             runner.capture_keys = None;
             runner.barrier = None;
             runner.subgroup_barrier = None;
+            runner.subgroup_exchange = None;
+            runner.subgroup_lane = 0;
+            runner.subgroup_size = 32;
             match mode {
                 ExecMode::Legacy => {
                     runner.neighbour = legacy_neighbour;
@@ -1039,6 +1042,9 @@ fn execute_fragment(
             runner.in_neighbour = false;
             runner.barrier = None;
             runner.subgroup_barrier = None;
+            runner.subgroup_exchange = None;
+            runner.subgroup_lane = 0;
+            runner.subgroup_size = 32;
             runner.reset();
             (result, killed, captures)
         }),
