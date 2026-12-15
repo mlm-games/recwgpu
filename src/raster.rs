@@ -1934,7 +1934,9 @@ fn apply_color_load(t: &TargetInfo, att: &ColorAttachmentOwned) {
                 )
                 .storage_layer_stride;
                 let start = t.layer as usize * layer_stride;
-                let end = (start + layer_stride).min(data.len());
+                let plane_total =
+                    layer_stride * level.depth_layers as usize * t.tex.sample_count.max(1) as usize;
+                let end = (start + plane_total).min(data.len());
                 if start < data.len() && bytes.len() == 4 {
                     let px: [u8; 4] = bytes.try_into().unwrap();
                     let seg = &mut data[start..end];
@@ -1973,7 +1975,9 @@ fn apply_depth_load(_state: &Arc<DeviceState>, t: &TargetInfo, ds: &DepthStencil
     if start >= data.len() {
         return;
     }
-    let end = (start + pl.storage_layer_stride).min(data.len());
+    let plane_total =
+        pl.storage_layer_stride * level.depth_layers as usize * t.tex.sample_count.max(1) as usize;
+    let end = (start + plane_total).min(data.len());
     let seg = &mut data[start..end];
     let row_bytes = pl.storage_row_bytes;
     if let Some(clear) = ds.depth_clear_value {

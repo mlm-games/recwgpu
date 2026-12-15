@@ -894,6 +894,7 @@ pub fn fetch_texel_bytes(
     layer: i32,
     sampler: Option<&SamplerInner>,
     coord3d: bool,
+    sample: u32,
 ) -> Option<Vec<u8>> {
     let tex = &view.texture;
     let level_idx = (view.base_mip_level + mip) as usize;
@@ -938,9 +939,11 @@ pub fn fetch_texel_bytes(
     );
     let rb = pl.storage_row_bytes;
     let layer_idx = (view.base_array_layer as i32 + layer.max(0)) as usize;
+    let sample_off = sample as usize * pl.storage_layer_stride * level.depth_layers as usize;
     let fetch = |data: &[u8]| -> Option<Vec<u8>> {
         if bw == 1 && bh == 1 {
-            let off = layer_idx * pl.storage_layer_stride
+            let off = sample_off
+                + layer_idx * pl.storage_layer_stride
                 + (wy.max(0) as usize) * rb
                 + (wx.max(0) as usize) * texel_bytes(tex.format);
             let end = (off + texel_bytes(tex.format)).min(data.len());
@@ -953,7 +956,8 @@ pub fn fetch_texel_bytes(
         } else {
             let bx = (wx.max(0) as u32) / bw;
             let by = (wy.max(0) as u32) / bh;
-            let off = layer_idx * pl.storage_layer_stride
+            let off = sample_off
+                + layer_idx * pl.storage_layer_stride
                 + (by as usize) * rb
                 + (bx as usize) * texel_bytes(tex.format);
             let end = (off + texel_bytes(tex.format)).min(data.len());
@@ -996,7 +1000,7 @@ pub fn fetch_texel_linear(
         let (Some(wx), Some(wy)) = (wx, wy) else {
             return [0.0, 0.0, 0.0, 0.0];
         };
-        return match fetch_texel_bytes(view, mip, wx, wy, layer, sampler, false) {
+        return match fetch_texel_bytes(view, mip, wx, wy, layer, sampler, false, 0) {
             Some(block) => {
                 let raw = decode_bc_texel(view.format, &block, (wx % 4) as u32, (wy % 4) as u32);
                 if is_srgb(view.format) {
@@ -1013,7 +1017,7 @@ pub fn fetch_texel_linear(
             None => [0.0, 0.0, 0.0, 0.0],
         };
     }
-    match fetch_texel_bytes(view, mip, x, y, layer, sampler, false) {
+    match fetch_texel_bytes(view, mip, x, y, layer, sampler, false, 0) {
         Some(bytes) => decode_texel_linear(view.format, &bytes),
         None => [0.0, 0.0, 0.0, 0.0],
     }
@@ -1302,14 +1306,23 @@ pub fn image_load(
     coord: &Val,
     layer: Option<i32>,
     mip: u32,
-    _sample: Option<u32>,
+    sample: Option<u32>,
 ) -> Val {
     let view = view_of(img);
     let elems = coord.flat_scalars();
     let x = elems.first().map(|v| v.as_i64()).unwrap_or(0) as i32;
     let y = elems.get(1).map(|v| v.as_i64()).unwrap_or(0) as i32;
-    let bytes = fetch_texel_bytes(&view, mip, x, y, layer.unwrap_or(0), None, false)
-        .unwrap_or_else(|| vec![0u8; texel_bytes(view.format)]);
+    let bytes = fetch_texel_bytes(
+        &view,
+        mip,
+        x,
+        y,
+        layer.unwrap_or(0),
+        None,
+        false,
+        sample.unwrap_or(0),
+    )
+    .unwrap_or_else(|| vec![0u8; texel_bytes(view.format)]);
     if is_bc(view.format) {
         let (lw, lh, _) = view.texture.level_dims(view.base_mip_level + mip);
         let cx = x.clamp(0, lw as i32 - 1).max(0);

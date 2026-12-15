@@ -48,8 +48,11 @@ bytes match a real-GPU render exactly, with most of the remainder at
 
 Limitations:
 
-- MSAA sample counts > 1 are rejected (format features de-advertise
-  multisampling; an MSAA resolve copy exists but is unused).
+- MSAA textures are accepted and rendered at a single sample (sample 0
+  plane); resolve copies sample 0 and alpha-to-coverage is ignored, so
+  there is no AA benefit — output is aliased rather than rejected.
+  Clears fill all sample planes and `textureLoad` honours the sample
+  index.
 - BC1-BC7 textures decode (`TEXTURE_COMPRESSION_BC` is advertised);
   ETC2/ASTC formats are not advertised and do not decode.
 - External textures (e.g. DMA-BUF import) are unsupported stubs that
