@@ -172,6 +172,51 @@ fn mdiv(a: &DLane, b: &DLane, kind: Lane, konst: bool) -> Option<DLane> {
     })
 }
 
+fn mtrig(x: &DLane, f: fn(f64) -> f64, critical: f64) -> Option<DLane> {
+    if !x.lo.is_finite() || !x.hi.is_finite() {
+        return None;
+    }
+    let (a, b) = (f(x.lo), f(x.hi));
+    let (mut lo, mut hi) = (a.min(b), a.max(b));
+    let period = std::f64::consts::PI;
+    let k0 = ((x.lo - critical) / period).ceil();
+    let k1 = ((x.hi - critical) / period).floor();
+    if k0 <= k1 {
+        lo = -1.0;
+        hi = 1.0;
+    }
+    let (lo, hi) = iv(lo, hi);
+    if x.konst {
+        return Some(DLane { lo, hi, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: x.kind });
+    }
+    let m = x.dx.0.abs().max(x.dx.1.abs());
+    let my = x.dy.0.abs().max(x.dy.1.abs());
+    Some(DLane { lo, hi, dx: (-m, m), dy: (-my, my), konst: false, kind: x.kind })
+}
+
+fn mpow_int(x: &DLane, n: f64) -> Option<DLane> {
+    if !x.lo.is_finite() || !x.hi.is_finite() || n < 1.0 || n.fract() != 0.0 {
+        return None;
+    }
+    let f = |v: f64| v.powf(n);
+    let (a, b) = (f(x.lo), f(x.hi));
+    let (mut lo, mut hi) = (a.min(b), a.max(b));
+    if x.lo < 0.0 && x.hi > 0.0 {
+        lo = 0.0;
+        hi = hi.max(0.0);
+    }
+    let (lo, hi) = iv(lo, hi);
+    if x.konst {
+        return Some(DLane { lo, hi, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: x.kind });
+    }
+    let slope = |v: f64| (n * v.powf(n - 1.0)).abs();
+    let s = slope(x.lo).max(slope(x.hi));
+    if !s.is_finite() {
+        return None;
+    }
+    Some(DLane { lo, hi, dx: (x.dx.0 * s, x.dx.1 * s), dy: (x.dy.0 * s, x.dy.1 * s), konst: false, kind: x.kind })
+}
+
 fn mdiscrete(x: &DLane, f: fn(f64) -> f64, same_step: fn(f64, f64) -> bool) -> Option<DLane> {
     if !x.lo.is_finite() || !x.hi.is_finite() || !same_step(x.lo, x.hi) {
         return None;
@@ -1266,6 +1311,28 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Sin => a
+                .iter()
+                .map(|x| mtrig(x, f64::sin, std::f64::consts::FRAC_PI_2))
+                .collect::<Option<Vec<_>>>(),
+            Cos => a
+                .iter()
+                .map(|x| mtrig(x, f64::cos, 0.0))
+                .collect::<Option<Vec<_>>>(),
+            Pow => {
+                let bv = b?;
+                let n = a.len().max(bv.len());
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let x = if a.len() == 1 { a[0] } else { a[i] };
+                    let y = if bv.len() == 1 { bv[0] } else { bv[i] };
+                    if !y.konst {
+                        return None;
+                    }
+                    out.push(mpow_int(&x, y.lo)?);
+                }
+                Some(out)
+            }
             Floor => a
                 .iter()
                 .map(|x| mdiscrete(x, f64::floor, |lo, hi| lo.floor() == hi.floor()))
@@ -1681,6 +1748,20 @@ mod monotone_tests {
         assert!(inside.konst);
         assert!(mdiscrete(&lane(1.75, 2.25), f64::floor, |lo, hi| lo.floor() == hi.floor()).is_none());
         assert!(mdiscrete(&lane(f64::NAN, 2.0), f64::floor, |lo, hi| lo.floor() == hi.floor()).is_none());
+    }
+
+    #[test]
+    fn trig_and_integer_pow_bounds() {
+        let s = mtrig(&lane(0.0, 1.0), f64::sin, std::f64::consts::FRAC_PI_2).unwrap();
+        assert!(s.lo <= 0.0 && s.hi >= 1.0f64.sin(), "{s:?}");
+
+        let crossing = mtrig(&lane(1.0, 2.0), f64::sin, std::f64::consts::FRAC_PI_2).unwrap();
+        assert!(crossing.lo <= -1.0 && crossing.hi >= 1.0);
+
+        let p = mpow_int(&lane(-2.0, 3.0), 2.0).unwrap();
+        assert!(p.lo <= 0.0 && p.hi >= 9.0, "{p:?}");
+
+        assert!(mpow_int(&lane(-2.0, 3.0), 0.5).is_none());
     }
 
     #[test]
