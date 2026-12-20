@@ -72,7 +72,8 @@ fn render(disable_jit: bool) -> Vec<u8> {
     let storage_fs = r#"
         @group(0) @binding(0) var<storage, read> data: array<vec4<f32>, 4>;
         @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-            return data[1] * in.tint;
+            let i = u32(in.pos.x) % 4u;
+            return data[i] * in.tint;
         }
     "#;
     let make_pipe = |fs_src: &str| {

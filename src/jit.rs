@@ -7631,6 +7631,26 @@ mod vector_spike_tests {
     }
 
     #[test]
+    fn read_only_storage_shapes_compile() {
+        const SRC: &str = r#"
+            struct Data { values: array<vec4<f32>, 8>, scale: f32 };
+            @group(0) @binding(0) var<storage, read> data: Data;
+            @group(0) @binding(1) var<storage, read> extra: array<vec4<f32>, 4>;
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.p = pos; return o;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                let i = u32(abs(in.p.x) * 32.0) % 8u;
+                let j = u32(abs(in.p.y) * 16.0) % 4u;
+                return data.values[i] * data.scale + extra[j];
+            }
+        "#;
+
+        assert!(compile_fragment(SRC).is_some(), "dynamic storage indexing should JIT");
+    }
+
+    #[test]
     fn read_write_storage_still_bails() {
         const SRC: &str = r#"
             struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
