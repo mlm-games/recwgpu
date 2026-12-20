@@ -246,6 +246,39 @@ fn math_cross(a: &[DLane], b: &[DLane]) -> Option<Vec<DLane>> {
     Some(vec![cx, cy, cz])
 }
 
+fn mlen(a: &[DLane]) -> DLane {
+    let mut slo = 0.0f64;
+    let mut shi = 0.0f64;
+    for v in a {
+        let term_lo = if v.lo <= 0.0 && v.hi >= 0.0 {
+            0.0
+        } else {
+            v.lo.abs().min(v.hi.abs()).powi(2)
+        };
+        let term_hi = v.lo.abs().max(v.hi.abs()).powi(2);
+        slo += term_lo;
+        shi += term_hi;
+    }
+    let (lo, hi) = iv(slo.sqrt(), shi.sqrt());
+    // Euclidean derivative bound: |grad length(v)| <= |grad v|_2 per axis.
+    let mut ex = 0.0f64;
+    let mut ey = 0.0f64;
+    for v in a {
+        ex += v.dx.0.abs().max(v.dx.1.abs()).powi(2);
+        ey += v.dy.0.abs().max(v.dy.1.abs()).powi(2);
+    }
+    let bx = ex.sqrt();
+    let by = ey.sqrt();
+    DLane {
+        lo,
+        hi,
+        dx: (-bx, bx),
+        dy: (-by, by),
+        konst: a.iter().all(|v| v.konst),
+        kind: a.first().map(|v| v.kind).unwrap_or(Lane::F32),
+    }
+}
+
 fn mdiscrete(x: &DLane, f: fn(f64) -> f64, same_step: fn(f64, f64) -> bool) -> Option<DLane> {
     if !x.lo.is_finite() || !x.hi.is_finite() || !same_step(x.lo, x.hi) {
         return None;
@@ -1340,6 +1373,17 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Normalize => {
+                let len = mlen(&a);
+                if len.lo <= 0.0 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(a.len());
+                for v in &a {
+                    out.push(mdiv(v, &len, v.kind, false)?);
+                }
+                Some(out)
+            }
             Sin => a
                 .iter()
                 .map(|x| mtrig(x, f64::sin, std::f64::consts::FRAC_PI_2))
@@ -1536,45 +1580,7 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
-            Length => {
-                let mut slo = 0.0f64;
-                let mut shi = 0.0f64;
-                let mut bx = 0.0f64;
-                let mut by = 0.0f64;
-                for v in &a {
-                    let term_lo = if v.lo <= 0.0 && v.hi >= 0.0 {
-                        0.0
-                    } else {
-                        v.lo.abs().min(v.hi.abs()).powi(2)
-                    };
-                    let term_hi = v.lo.abs().max(v.hi.abs()).powi(2);
-                    slo += term_lo;
-                    shi += term_hi;
-                    bx += v.dx.0.abs().max(v.dx.1.abs());
-                    by += v.dy.0.abs().max(v.dy.1.abs());
-                }
-                let (lo, hi) = iv(slo.sqrt(), shi.sqrt());
-                // Euclidean derivative bound: |grad length(v)| <= |grad v|_2
-                // per axis (Cauchy-Schwarz), tighter than the sum bound.
-                let bx = bx; // placeholder replaced below
-                let _ = bx;
-                let mut ex = 0.0f64;
-                let mut ey = 0.0f64;
-                for v in &a {
-                    ex += v.dx.0.abs().max(v.dx.1.abs()).powi(2);
-                    ey += v.dy.0.abs().max(v.dy.1.abs()).powi(2);
-                }
-                let bx = ex.sqrt();
-                let by = ey.sqrt();
-                Some(vec![DLane {
-                    lo,
-                    hi,
-                    dx: (-bx, bx),
-                    dy: (-by, by),
-                    konst: a.iter().all(|v| v.konst),
-                    kind: a.first().map(|v| v.kind).unwrap_or(Lane::F32),
-                }])
-            }
+            Length => Some(vec![mlen(&a)]),
             Distance => {
                 let bv = b?;
                 let diffs: Vec<DLane> = a
