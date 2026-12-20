@@ -70,9 +70,10 @@ fn render(disable_jit: bool) -> Vec<u8> {
         }
     "#;
     let storage_fs = r#"
-        @group(0) @binding(0) var<storage, read> data: array<vec4<f32>, 4>;
+        @group(0) @binding(0) var<storage, read_write> data: array<vec4<f32>, 6144>;
         @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-            let i = u32(in.pos.x) % 4u;
+            let i = u32(in.pos.y) * 96u + u32(in.pos.x);
+            data[i] = data[i] + vec4<f32>(0.125, 0.25, 0.5, 0.0);
             return data[i] * in.tint;
         }
     "#;
@@ -143,12 +144,11 @@ fn render(disable_jit: bool) -> Vec<u8> {
     };
     let buf1 = mk(&quad);
     let buf2 = mk(&quad2);
-    let storage_values: [f32; 16] = [
-        0.1, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.9, 1.0, 0.2, 0.2, 0.2, 1.0,
-    ];
+    // One element per pixel, spatially varying so a wrong address shows up.
+    let storage_values: Vec<f32> = (0..6144 * 4).map(|i| ((i * 37) % 251) as f32 / 251.0).collect();
     let storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: std::mem::size_of_val(&storage_values) as u64,
+        size: (storage_values.len() * 4) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });

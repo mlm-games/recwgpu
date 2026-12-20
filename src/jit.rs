@@ -537,6 +537,8 @@ pub struct UniformRegion {
     pub pointee_handle: Handle<naga::ir::Type>,
     /// Address space the region's data lives in, which selects the layout rules.
     pub space: crate::interp::Space,
+    /// Storage region the shader writes: copied back after each invocation.
+    pub writable: bool,
 }
 
 pub struct CompiledEntry {
@@ -868,6 +870,36 @@ impl CompiledEntry {
             if region.slot_offset < packet.len() {
                 packet[region.slot_offset] = ptrs.get(i).copied().unwrap_or(0) as u64;
             }
+        }
+    }
+
+    /// Copy every writable storage region of `packet` back into its bound buffer.
+    pub fn write_back_storage(
+        &self,
+        module: &NagaModule,
+        bindings: &crate::interp::Bindings,
+        packet: &[u64],
+    ) {
+        for region in self.uniform_regions.iter().filter(|r| r.writable) {
+            let Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) =
+                bindings.get(region.group, region.binding)
+            else {
+                continue;
+            };
+            let count = region.pointee.lane_count();
+            let words: Vec<u64> = (0..count)
+                .map(|i| packet.get(region.slot_offset + i).copied().unwrap_or(0))
+                .collect();
+            let val = slots_to_val(&words, &region.pointee);
+            let backing = crate::interp::Backing::Buffer(buffer.clone(), *offset);
+            crate::interp::encode_value(
+                module,
+                crate::interp::Declar::Handle(region.pointee_handle),
+                &val,
+                &backing,
+                0,
+                region.space,
+            );
         }
     }
 
@@ -6567,10 +6599,7 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
 fn jit_global_space(space: naga::ir::AddressSpace) -> bool {
     match space {
         naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle => true,
-        naga::ir::AddressSpace::Storage { access } => {
-            access.contains(naga::ir::StorageAccess::LOAD)
-                && !access.intersects(naga::ir::StorageAccess::STORE | naga::ir::StorageAccess::ATOMIC)
-        }
+        naga::ir::AddressSpace::Storage { access } => !access.contains(naga::ir::StorageAccess::ATOMIC),
         _ => false,
     }
 }
@@ -6594,10 +6623,15 @@ pub(crate) fn compile_entry_inner(
     {
         let mut byte_offset = 0usize;
         for (h, g) in module.global_variables.iter() {
-            let space = match g.space {
-                naga::ir::AddressSpace::Uniform => crate::interp::Space::Uniform,
-                naga::ir::AddressSpace::Storage { .. } if jit_global_space(g.space) => {
-                    crate::interp::Space::Storage
+            let (space, writable) = match g.space {
+                naga::ir::AddressSpace::Uniform => (crate::interp::Space::Uniform, false),
+                naga::ir::AddressSpace::Storage { access }
+                    if !access.contains(naga::ir::StorageAccess::ATOMIC) =>
+                {
+                    (
+                        crate::interp::Space::Storage,
+                        access.contains(naga::ir::StorageAccess::STORE),
+                    )
                 }
                 _ => continue,
             };
@@ -6614,11 +6648,15 @@ pub(crate) fn compile_entry_inner(
                 pointee,
                 pointee_handle: crate::interp::pointee_handle(module, g.ty),
                 space,
+                writable,
             });
             byte_offset += byte_len;
         }
     }
     let uniform_total_bytes: usize = uniform_regions.iter().map(|r| r.byte_len).sum();
+    if batch && uniform_regions.iter().any(|r| r.writable) {
+        return None;
+    }
     let mut handle_regions: Vec<HandleRegion> = Vec::new();
     let mut handle_by_handle: HashMap<usize, usize> = HashMap::new();
     for (h, g) in module.global_variables.iter() {
@@ -7651,7 +7689,24 @@ mod vector_spike_tests {
     }
 
     #[test]
-    fn read_write_storage_still_bails() {
+    fn atomic_storage_still_bails() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
+            @group(0) @binding(0) var<storage, read_write> counter: atomic<u32>;
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.p = pos; return o;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                let old = atomicAdd(&counter, 1u);
+                return vec4<f32>(f32(old), in.p, 1.0);
+            }
+        "#;
+
+        assert!(compile_fragment(SRC).is_none(), "atomics must still bail");
+    }
+
+    #[test]
+    fn read_write_storage_compiles() {
         const SRC: &str = r#"
             struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
             @group(0) @binding(0) var<storage, read_write> data: array<vec4<f32>, 4>;
@@ -7664,7 +7719,7 @@ mod vector_spike_tests {
             }
         "#;
 
-        assert!(compile_fragment(SRC).is_none(), "read-write storage must still bail");
+        assert!(compile_fragment(SRC).is_some(), "read-write storage should JIT");
     }
 
     #[test]

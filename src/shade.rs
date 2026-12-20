@@ -911,7 +911,9 @@ fn execute_fragment(
             let killed = if matches!(mode, ExecMode::CaptureOnly) {
                 jit.run_jit_capture(inp, outp)
             } else {
-                jit.run_jit(inp, outp)
+                let killed = jit.run_jit(inp, outp);
+                jit.write_back_storage(fmodule, &setup.shared.bindings, inp);
+                killed
             };
             let jo = jit.outcome_from_packet(outp);
             (killed, jo)
