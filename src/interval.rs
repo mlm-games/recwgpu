@@ -324,6 +324,58 @@ fn face_forward(a: &[DLane], b: &[DLane], c: &[DLane]) -> Option<Vec<DLane>> {
     Some(out)
 }
 
+fn dot_bounds(a: &[DLane], b: &[DLane]) -> Option<(f64, f64, (f64, f64), (f64, f64))> {
+    if a.len() != b.len() {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0f64, 0.0f64);
+    let (mut dx_lo, mut dx_hi, mut dy_lo, mut dy_hi) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mul = |p: (f64, f64), q: (f64, f64)| {
+        let vals = [p.0 * q.0, p.0 * q.1, p.1 * q.0, p.1 * q.1];
+        (
+            vals.iter().cloned().fold(f64::INFINITY, f64::min),
+            vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
+    for (x, y) in a.iter().zip(b) {
+        let prods = [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi];
+        lo += prods.iter().cloned().fold(f64::INFINITY, f64::min);
+        hi += prods.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        for (axis, (dlo, dhi)) in [x.dx, x.dy].into_iter().enumerate() {
+            let e = [y.dx, y.dy][axis];
+            let t1 = mul((dlo, dhi), (y.lo, y.hi));
+            let t2 = mul((x.lo, x.hi), e);
+            if axis == 0 {
+                dx_lo += t1.0 + t2.0;
+                dx_hi += t1.1 + t2.1;
+            } else {
+                dy_lo += t1.0 + t2.0;
+                dy_hi += t1.1 + t2.1;
+            }
+        }
+    }
+    Some((lo, hi, (dx_lo, dx_hi), (dy_lo, dy_hi)))
+}
+
+fn reflect(i: &[DLane], n: &[DLane]) -> Option<Vec<DLane>> {
+    let (dlo, dhi, dx, dy) = dot_bounds(n, i)?;
+    let kind = i.first().map(|v| v.kind).unwrap_or(Lane::F32);
+    let two_dot = DLane {
+        lo: 2.0 * dlo,
+        hi: 2.0 * dhi,
+        dx: (2.0 * dx.0, 2.0 * dx.1),
+        dy: (2.0 * dy.0, 2.0 * dy.1),
+        konst: false,
+        kind,
+    };
+    let mut out = Vec::with_capacity(i.len());
+    for (incident, normal) in i.iter().zip(n) {
+        let scaled = mmul(&two_dot, normal, kind, false);
+        out.push(msub(incident, &scaled, kind, false));
+    }
+    Some(out)
+}
+
 fn mdiscrete(x: &DLane, f: fn(f64) -> f64, same_step: fn(f64, f64) -> bool) -> Option<DLane> {
     if !x.lo.is_finite() || !x.hi.is_finite() || !same_step(x.lo, x.hi) {
         return None;
@@ -1429,6 +1481,10 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Reflect => {
+                let bv = b?;
+                reflect(&a, &bv)
+            }
             FaceForward => {
                 let bv = b?;
                 let cv = c?;
@@ -1965,6 +2021,15 @@ mod monotone_tests {
         })
         .unwrap();
         assert!(t.lo <= (-1.0f64).atan() && t.hi >= 1.0f64.atan(), "{t:?}");
+    }
+
+    #[test]
+    fn reflect_contains_the_exact_result() {
+        let incident = [lane(1.0, 2.0)];
+        let normal = [lane(0.5, 0.5)];
+        let out = reflect(&incident, &normal).unwrap();
+        let exact = |x: f64| x - 2.0 * 0.5 * x * 0.5;
+        assert!(out[0].lo <= exact(1.0) && out[0].hi >= exact(2.0), "{:?}", out[0]);
     }
 
     #[test]
