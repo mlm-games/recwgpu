@@ -1278,10 +1278,11 @@ fn expand_indirect(state: &Arc<DeviceState>, snap: &DrawSnapshot, draw: &Draw) -
             let g =
                 |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
             if *indexed {
+                // DrawIndexedIndirectArgs: indexCount, instanceCount, firstIndex, baseVertex, firstInstance
                 vec![Draw::DrawIndexed {
-                    indices: g(3)..g(3) + g(0),
-                    base_vertex: g(4) as i32,
-                    instances: g(1)..g(1) + g(2),
+                    indices: g(2)..g(2) + g(0),
+                    base_vertex: g(3) as i32,
+                    instances: g(4)..g(4) + g(1),
                 }]
             } else {
                 vec![Draw::Draw {
