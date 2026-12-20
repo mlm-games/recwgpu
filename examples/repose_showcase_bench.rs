@@ -202,16 +202,21 @@ fn showcase_scene() -> Scene {
                 Color::from_rgba(170, 176, 192, 255),
                 13.0,
             );
-            text(
-                &mut nodes,
-                x + 16.0,
-                y + 70.0,
-                224.0,
-                40.0,
-                "Rounded rects, borders, ellipses and text rendered through the CPU backend.",
-                Color::from_rgba(190, 196, 210, 255),
-                13.0,
-            );
+            for (line, body) in [
+                (y + 70.0, "Rounded rects, borders, ellipses"),
+                (y + 86.0, "and text through the CPU backend."),
+            ] {
+                text(
+                    &mut nodes,
+                    x + 16.0,
+                    line,
+                    224.0,
+                    16.0,
+                    body,
+                    Color::from_rgba(190, 196, 210, 255),
+                    13.0,
+                );
+            }
             nodes.push(SceneNode::Rect {
                 rect: Rect {
                     x: x + 16.0,
