@@ -1367,6 +1367,21 @@ impl<'a> Evaluator<'a> {
                 let bv = b?;
                 math_cross(&a, &bv)
             }
+            Sinh => a
+                .iter()
+                .map(|x| {
+                    mmonotone(x, f64::sinh, |lo, hi| lo.abs().max(hi.abs()).cosh())
+                })
+                .collect::<Option<Vec<_>>>(),
+            Cosh => a
+                .iter()
+                .map(|x| {
+                    if x.lo < 0.0 && x.hi > 0.0 {
+                        return None;
+                    }
+                    mmonotone(x, f64::cosh, |lo, hi| lo.abs().max(hi.abs()).sinh())
+                })
+                .collect::<Option<Vec<_>>>(),
             Tanh => a
                 .iter()
                 .map(|x| {
