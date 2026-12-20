@@ -1481,6 +1481,24 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Ldexp => {
+                let bv = b?;
+                let n = a.len().max(bv.len());
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let x = if a.len() == 1 { a[0] } else { a[i] };
+                    let e = if bv.len() == 1 { bv[0] } else { bv[i] };
+                    if !e.konst || !e.lo.is_finite() || e.lo.fract() != 0.0 {
+                        return None;
+                    }
+                    let scale = e.lo.exp2();
+                    if !scale.is_finite() {
+                        return None;
+                    }
+                    out.push(mmonotone(&x, |v| v * scale, |_, _| scale)?);
+                }
+                Some(out)
+            }
             Reflect => {
                 let bv = b?;
                 reflect(&a, &bv)
