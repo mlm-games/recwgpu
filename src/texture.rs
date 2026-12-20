@@ -629,7 +629,7 @@ pub fn decode_texel_raw_f32(format: wgpu::TextureFormat, b: &[u8]) -> [f32; 4] {
                     ((v & 0x3ff) as f32) / 1023.0,
                     (((v >> 10) & 0x3ff) as f32) / 1023.0,
                     (((v >> 20) & 0x3ff) as f32) / 1023.0,
-                    if (v >> 30) & 3 == 3 { 1.0 } else { 0.0 },
+                    ((v >> 30) & 3) as f32 / 3.0,
                 ]
             } else {
                 [0.0, 0.0, 0.0, 1.0]
@@ -1523,6 +1523,16 @@ pub fn image_query(img: &Val, query: ImageQuery, level: Option<u32>) -> Val {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb10a2_alpha_spans_the_full_range() {
+        let pack = |a: u32| a << 30;
+        let alphas: Vec<f32> = (0..4)
+            .map(|a| decode_texel_raw_f32(wgpu::TextureFormat::Rgb10a2Unorm, &pack(a).to_le_bytes())[3])
+            .collect();
+        assert_eq!(alphas, vec![0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]);
+    }
     use super::*;
 
     #[test]
