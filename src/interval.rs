@@ -217,6 +217,35 @@ fn mpow_int(x: &DLane, n: f64) -> Option<DLane> {
     Some(DLane { lo, hi, dx: (x.dx.0 * s, x.dx.1 * s), dy: (x.dy.0 * s, x.dy.1 * s), konst: false, kind: x.kind })
 }
 
+fn math_sign(x: &DLane) -> Option<DLane> {
+    if !x.lo.is_finite() || !x.hi.is_finite() {
+        return None;
+    }
+    let value = if x.lo > 0.0 {
+        1.0
+    } else if x.hi < 0.0 {
+        -1.0
+    } else if x.lo == 0.0 && x.hi == 0.0 {
+        0.0
+    } else {
+        return None;
+    };
+    Some(DLane { lo: value, hi: value, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: x.kind })
+}
+
+fn math_cross(a: &[DLane], b: &[DLane]) -> Option<Vec<DLane>> {
+    if a.len() != 3 || b.len() != 3 {
+        return None;
+    }
+    let (ax, ay, az) = (a[0], a[1], a[2]);
+    let (bx, by, bz) = (b[0], b[1], b[2]);
+    let kind = ax.kind;
+    let cx = msub(&mmul(&ay, &bz, kind, false), &mmul(&az, &by, kind, false), kind, false);
+    let cy = msub(&mmul(&az, &bx, kind, false), &mmul(&ax, &bz, kind, false), kind, false);
+    let cz = msub(&mmul(&ax, &by, kind, false), &mmul(&ay, &bx, kind, false), kind, false);
+    Some(vec![cx, cy, cz])
+}
+
 fn mdiscrete(x: &DLane, f: fn(f64) -> f64, same_step: fn(f64, f64) -> bool) -> Option<DLane> {
     if !x.lo.is_finite() || !x.hi.is_finite() || !same_step(x.lo, x.hi) {
         return None;
@@ -1333,6 +1362,11 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Sign => a.iter().map(math_sign).collect::<Option<Vec<_>>>(),
+            Cross => {
+                let bv = b?;
+                math_cross(&a, &bv)
+            }
             Floor => a
                 .iter()
                 .map(|x| mdiscrete(x, f64::floor, |lo, hi| lo.floor() == hi.floor()))
@@ -1748,6 +1782,26 @@ mod monotone_tests {
         assert!(inside.konst);
         assert!(mdiscrete(&lane(1.75, 2.25), f64::floor, |lo, hi| lo.floor() == hi.floor()).is_none());
         assert!(mdiscrete(&lane(f64::NAN, 2.0), f64::floor, |lo, hi| lo.floor() == hi.floor()).is_none());
+    }
+
+    #[test]
+    fn sign_and_cross_bounds() {
+        let pos = math_sign(&lane(0.5, 2.0)).unwrap();
+        assert_eq!((pos.lo, pos.hi), (1.0, 1.0));
+        assert!(pos.konst);
+        assert!(math_sign(&lane(-1.0, 1.0)).is_none());
+        let zero = math_sign(&lane(0.0, 0.0)).unwrap();
+        assert_eq!(zero.lo, 0.0);
+
+        let ax = DLane { lo: 0.0, hi: 1.0, dx: (1.0, 1.0), dy: (0.0, 0.0), konst: false, kind: Lane::F32 };
+        let ay = DLane { lo: 0.0, hi: 0.0, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: Lane::F32 };
+        let az = DLane { lo: 0.0, hi: 0.0, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: Lane::F32 };
+        let bx = DLane { lo: 0.0, hi: 0.0, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: Lane::F32 };
+        let by = DLane { lo: 2.0, hi: 2.0, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: Lane::F32 };
+        let bz = DLane { lo: 3.0, hi: 3.0, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: Lane::F32 };
+        let out = math_cross(&[ax, ay, az], &[bx, by, bz]).unwrap();
+        assert!(out[0].lo <= 0.0 && out[0].hi >= 0.0);
+        assert!(out[2].lo <= 2.0 && out[2].hi >= 2.0, "{:?}", out[2]);
     }
 
     #[test]
