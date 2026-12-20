@@ -1372,6 +1372,7 @@ pub(crate) struct FragPlan {
     pub(crate) jit: Option<Arc<crate::jit::CompiledEntry>>,
     pub(crate) batch_jit: Option<Arc<crate::jit::CompiledEntry>>,
     pub(crate) handle_ptrs: Vec<usize>,
+    pub(crate) storage_ptrs: Vec<usize>,
     pub(crate) uniform_snapshot: (usize, Vec<u64>),
     pub(crate) packet_ops: Vec<PacketOp>,
     pub(crate) builtin_used: u16,
@@ -2578,6 +2579,11 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         .as_ref()
         .map(|jit| jit.snapshot_uniforms(&fmodule, &shared.bindings))
         .unwrap_or_default();
+    let storage_ptrs: Vec<usize> = frag
+        .jit
+        .as_ref()
+        .map(|jit| jit.snapshot_storage_pointers(&shared.bindings))
+        .unwrap_or_default();
     let packet_ops: Vec<PacketOp> = match &frag.jit {
         Some(jit) => {
             let mut ops = Vec::new();
@@ -2750,6 +2756,7 @@ fn build_frag_ctx(pipeline: &RenderPipelineBody, snap: &DrawSnapshot) -> FragPla
         jit: frag.jit.clone(),
         batch_jit: frag.batch_jit.clone(),
         handle_ptrs,
+        storage_ptrs,
         uniform_snapshot,
         packet_ops,
         builtin_used,

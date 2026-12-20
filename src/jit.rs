@@ -527,6 +527,15 @@ pub struct HandleRegion {
 }
 
 #[derive(Clone, Debug)]
+pub struct StorageRegion {
+    pub group: u32,
+    pub binding: u32,
+    pub byte_offset: usize,
+    pub slot_offset: usize,
+    pub pointee: JType,
+}
+
+#[derive(Clone, Debug)]
 pub struct UniformRegion {
     pub group: u32,
     pub binding: u32,
@@ -553,6 +562,7 @@ pub struct CompiledEntry {
     outputs: Vec<OutputSlot>,
     uniform_regions: Vec<UniformRegion>,
     handle_regions: Vec<HandleRegion>,
+    storage_regions: Vec<StorageRegion>,
     arg_slots: usize,
     deriv_presence_base: usize,
     deriv_site_lanes: Vec<usize>,
@@ -682,7 +692,8 @@ impl CompiledEntry {
     pub fn lane_slots(&self) -> usize {
         let uniform_first = self.uniform_regions.iter().map(|r| r.slot_offset).min();
         let handle_first = self.handle_regions.iter().map(|r| r.slot_offset).min();
-        [uniform_first, handle_first]
+        let storage_first = self.storage_regions.iter().map(|r| r.slot_offset).min();
+        [uniform_first, handle_first, storage_first]
             .into_iter()
             .flatten()
             .min()
@@ -867,6 +878,28 @@ impl CompiledEntry {
 
     pub fn write_handles(&self, packet: &mut [u64], ptrs: &[usize]) {
         for (i, region) in self.handle_regions.iter().enumerate() {
+            if region.slot_offset < packet.len() {
+                packet[region.slot_offset] = ptrs.get(i).copied().unwrap_or(0) as u64;
+            }
+        }
+    }
+
+    /// Host pointers for atomic storage globals, taken from the bound buffers.
+    pub fn snapshot_storage_pointers(&self, bindings: &crate::interp::Bindings) -> Vec<usize> {
+        self.storage_regions
+            .iter()
+            .map(|r| match bindings.get(r.group, r.binding) {
+                Some(crate::types::BoundResource::Buffer { buffer, offset, .. }) => {
+                    let data = buffer.data.lock().unwrap();
+                    data.as_ptr() as usize + *offset as usize
+                }
+                _ => 0,
+            })
+            .collect()
+    }
+
+    pub fn write_storage_pointers(&self, packet: &mut [u64], ptrs: &[usize]) {
+        for (i, region) in self.storage_regions.iter().enumerate() {
             if region.slot_offset < packet.len() {
                 packet[region.slot_offset] = ptrs.get(i).copied().unwrap_or(0) as u64;
             }
@@ -1174,6 +1207,9 @@ struct Compiler<'m> {
     handle_regions: Vec<HandleRegion>,
     handle_by_handle: HashMap<usize, usize>,
     handle_total_slots: usize,
+    storage_regions: Vec<StorageRegion>,
+    storage_by_handle: HashMap<usize, usize>,
+    storage_total_slots: usize,
 }
 
 impl<'m> Compiler<'m> {
@@ -1390,9 +1426,11 @@ struct FnTranslator<'a, 'm> {
     loop_stack: Vec<LoopCtx>,
     temp_in: Option<StackSlot>,
     temp_out: Option<StackSlot>,
+    atomic_results: HashMap<usize, JVal>,
     in_ptr: Value,
     uniform_base_bytes: i64,
     handle_base_bytes: i64,
+    storage_base_bytes: i64,
     early_exit: bool,
     batch: bool,
     pred_conds: Vec<JVal>,
@@ -1637,6 +1675,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 _ => JType::Scalar(Lane::U32),
             },
             Expression::CallResult(f) => self.call_result_tys.get(&f.index())?.clone(),
+            Expression::AtomicResult { ty, .. } => jtype_of(module, *ty)?,
             Expression::GlobalVariable(g) => {
                 if let Some(region) = self
                     .comp
@@ -1647,6 +1686,13 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     JType::Pointer(Box::new(region.pointee.clone()))
                 } else if self.comp.handle_by_handle.contains_key(&g.index()) {
                     JType::Scalar(Lane::U64)
+                } else if let Some(region) = self
+                    .comp
+                    .storage_by_handle
+                    .get(&g.index())
+                    .and_then(|i| self.comp.storage_regions.get(*i))
+                {
+                    JType::Pointer(Box::new(region.pointee.clone()))
                 } else {
                     return None;
                 }
@@ -3175,6 +3221,15 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         lanes: vec![addr],
                     });
                 }
+                if let Some(region_idx) = self.comp.storage_by_handle.get(&g.index()).copied() {
+                    let region = self.comp.storage_regions.get(region_idx)?.clone();
+                    let off = (self.storage_base_bytes + region.byte_offset as i64) as u32;
+                    let ptr = load_lane(&mut self.builder, self.in_ptr, off, Lane::U64);
+                    return Some(JVal {
+                        ty: JType::Pointer(Box::new(region.pointee.clone())),
+                        lanes: vec![ptr],
+                    });
+                }
                 let region_idx = *self.comp.handle_by_handle.get(&g.index())?;
                 let region = self.comp.handle_regions.get(region_idx)?.clone();
                 let off = (self.handle_base_bytes + region.byte_offset as i64) as u32;
@@ -3192,6 +3247,7 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                     lanes: vec![addr],
                 })
             }
+            Expression::AtomicResult { .. } => self.atomic_results.get(&h.index()).cloned(),
             Expression::Load { pointer } => {
                 let pv = self.eval(arena, *pointer)?;
                 let inner = match &pv.ty {
@@ -5683,6 +5739,57 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 self.cache.clear();
                 Some(false)
             }
+            Atomic {
+                pointer,
+                fun,
+                value,
+                result,
+            } => {
+                let pv = self.eval(self.arena, *pointer)?;
+                let addr = pv.lanes[0];
+                let v = self.eval(self.arena, *value)?;
+                let lane = v.ty.scalar_lane()?;
+                let val = v.lanes[0];
+                let flags = cranelift::codegen::ir::MemFlags::new();
+                let ty = lane.crtype();
+                use cranelift::codegen::ir::AtomicRmwOp as Rmw;
+                use naga::ir::AtomicFunction as Fun;
+
+                let old = match fun {
+                    Fun::Add => self.builder.ins().atomic_rmw(ty, flags, Rmw::Add, addr, val),
+                    Fun::Subtract => self.builder.ins().atomic_rmw(ty, flags, Rmw::Sub, addr, val),
+                    Fun::And => self.builder.ins().atomic_rmw(ty, flags, Rmw::And, addr, val),
+                    Fun::InclusiveOr => self.builder.ins().atomic_rmw(ty, flags, Rmw::Or, addr, val),
+                    Fun::ExclusiveOr => self.builder.ins().atomic_rmw(ty, flags, Rmw::Xor, addr, val),
+                    Fun::Min => {
+                        let op = if lane == Lane::S32 { Rmw::Smin } else { Rmw::Umin };
+                        self.builder.ins().atomic_rmw(ty, flags, op, addr, val)
+                    }
+                    Fun::Max => {
+                        let op = if lane == Lane::S32 { Rmw::Smax } else { Rmw::Umax };
+                        self.builder.ins().atomic_rmw(ty, flags, op, addr, val)
+                    }
+                    Fun::Exchange { compare } => match compare {
+                        Some(expected) => {
+                            let e = self.eval(self.arena, *expected)?;
+                            self.builder.ins().atomic_cas(flags, addr, e.lanes[0], val)
+                        }
+                        None => self.builder.ins().atomic_rmw(ty, flags, Rmw::Xchg, addr, val),
+                    },
+                };
+
+                if let Some(result) = result {
+                    self.atomic_results.insert(
+                        result.index(),
+                        JVal {
+                            ty: JType::Scalar(lane),
+                            lanes: vec![old],
+                        },
+                    );
+                }
+                self.cache.clear();
+                Some(false)
+            }
             Call {
                 function,
                 arguments,
@@ -5701,7 +5808,8 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         cranelift::codegen::ir::StackSlotKind::ExplicitSlot,
                         (((in_lanes.max(1) + 1) * 8
                             + self.comp.uniform_total_bytes
-                            + self.comp.handle_total_slots * 8)
+                            + self.comp.handle_total_slots * 8
+                            + self.comp.storage_total_slots * 8)
                             * if self.batch { 4 } else { 1 }) as u32,
                         3,
                     ),
@@ -5793,6 +5901,14 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                         let src_off = (my_handle_base + (i as i64) * 8) as u32;
                         let v = load_lane(&mut self.builder, my_in, src_off, Lane::U64);
                         let dst_off = (callee_handle_base + (i as i64) * 8) as u32;
+                        store_lane(&mut self.builder, in_addr, dst_off, Lane::U64, v);
+                    }
+                    let my_storage_base = self.storage_base_bytes;
+                    let callee_storage_base = callee_handle_base + (self.comp.handle_total_slots * 8) as i64;
+                    for i in 0..self.comp.storage_total_slots {
+                        let src_off = (my_storage_base + (i as i64) * 8) as u32;
+                        let v = load_lane(&mut self.builder, my_in, src_off, Lane::U64);
+                        let dst_off = (callee_storage_base + (i as i64) * 8) as u32;
                         store_lane(&mut self.builder, in_addr, dst_off, Lane::U64, v);
                     }
                 }
@@ -6405,6 +6521,7 @@ fn scan_bail(
     arena: &Arena<Expression>,
     body: &naga::ir::Block,
     is_entry_arena: bool,
+    allow_atomics: bool,
 ) -> Option<()> {
     for (_, e) in arena.iter() {
         match e {
@@ -6414,9 +6531,8 @@ fn scan_bail(
                 return None;
             }
             Expression::ImageLoad { sample, .. } if sample.is_some() => return None,
-            Expression::Override(_)
-            | Expression::AtomicResult { .. }
-            | Expression::WorkGroupUniformLoadResult { .. } => return None,
+            Expression::Override(_) | Expression::WorkGroupUniformLoadResult { .. } => return None,
+            Expression::AtomicResult { .. } if !allow_atomics => return None,
             Expression::GlobalVariable(g) => {
                 if !jit_global_space(module.global_variables[*g].space) {
                     return None;
@@ -6432,7 +6548,6 @@ fn scan_bail(
             match stmt {
                 ImageStore { .. }
                 | ImageAtomic { .. }
-                | Atomic { .. }
                 | WorkGroupUniformLoad { .. }
                 | ControlBarrier(_)
                 | MemoryBarrier(_) => return None,
@@ -6596,10 +6711,22 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
 
 /// Globals whose data can be snapshotted into the JIT packet: uniform
 /// buffers, resources, and read-only storage buffers.
+/// Whether a type contains an atomic anywhere, since naga does not always set
+/// the storage access bits for atomic operations.
+fn type_contains_atomic(module: &NagaModule, ty: Handle<naga::ir::Type>) -> bool {
+    match &module.types[ty].inner {
+        TypeInner::Atomic(_) => true,
+        TypeInner::Pointer { base, .. } => type_contains_atomic(module, *base),
+        TypeInner::Array { base, .. } => type_contains_atomic(module, *base),
+        TypeInner::Struct { members, .. } => members.iter().any(|m| type_contains_atomic(module, m.ty)),
+        _ => false,
+    }
+}
+
 fn jit_global_space(space: naga::ir::AddressSpace) -> bool {
     match space {
         naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle => true,
-        naga::ir::AddressSpace::Storage { access } => !access.contains(naga::ir::StorageAccess::ATOMIC),
+        naga::ir::AddressSpace::Storage { .. } => true,
         _ => false,
     }
 }
@@ -6626,7 +6753,8 @@ pub(crate) fn compile_entry_inner(
             let (space, writable) = match g.space {
                 naga::ir::AddressSpace::Uniform => (crate::interp::Space::Uniform, false),
                 naga::ir::AddressSpace::Storage { access }
-                    if !access.contains(naga::ir::StorageAccess::ATOMIC) =>
+                    if !access.contains(naga::ir::StorageAccess::ATOMIC)
+                        && !type_contains_atomic(module, g.ty) =>
                 {
                     (
                         crate::interp::Space::Storage,
@@ -6673,6 +6801,30 @@ pub(crate) fn compile_entry_inner(
         });
     }
     let handle_total_slots = handle_regions.len();
+    let mut storage_regions: Vec<StorageRegion> = Vec::new();
+    let mut storage_by_handle: HashMap<usize, usize> = HashMap::new();
+    for (h, g) in module.global_variables.iter() {
+        let naga::ir::AddressSpace::Storage { access } = g.space else {
+            continue;
+        };
+        if !access.contains(naga::ir::StorageAccess::ATOMIC) && !type_contains_atomic(module, g.ty) {
+            continue;
+        }
+        if batch {
+            return None;
+        }
+        let Some(binding) = &g.binding else { continue };
+        let pointee = pointee_jtype(module, g.ty)?;
+        storage_by_handle.insert(h.index(), storage_regions.len());
+        storage_regions.push(StorageRegion {
+            group: binding.group,
+            binding: binding.binding,
+            byte_offset: storage_regions.len() * 8,
+            slot_offset: 0,
+            pointee,
+        });
+    }
+    let storage_total_slots = storage_regions.len();
     let _ = batch;
     if capture_keys
         .iter()
@@ -6687,6 +6839,7 @@ pub(crate) fn compile_entry_inner(
         &entry.function.expressions,
         &entry.function.body,
         true,
+        !batch,
     )
     .is_none()
     {
@@ -6698,7 +6851,7 @@ pub(crate) fn compile_entry_inner(
             .iter()
             .find(|(h, _)| h.index() == fi)
             .map(|(_, f)| f)?;
-        if scan_bail(module, &f.expressions, &f.body, false).is_none() {
+        if scan_bail(module, &f.expressions, &f.body, false, !batch).is_none() {
             return None;
         }
     }
@@ -6922,6 +7075,9 @@ pub(crate) fn compile_entry_inner(
         handle_regions,
         handle_by_handle,
         handle_total_slots,
+        storage_regions,
+        storage_by_handle,
+        storage_total_slots,
     };
     let mut ctrl = ControlPlane::default();
     for &fi in &reachable {
@@ -7009,7 +7165,12 @@ pub(crate) fn compile_entry_inner(
     for (i, r) in handle_regions_final.iter_mut().enumerate() {
         r.slot_offset = handle_base_slot + i;
     }
-    let in_slots: usize = handle_base_slot + comp.handle_total_slots;
+    let storage_base_slot: usize = handle_base_slot + comp.handle_total_slots;
+    let mut storage_regions_final = comp.storage_regions.clone();
+    for (i, r) in storage_regions_final.iter_mut().enumerate() {
+        r.slot_offset = storage_base_slot + i;
+    }
+    let in_slots: usize = storage_base_slot + comp.storage_total_slots;
     let out_slots: usize = entry_info
         .result_ty
         .as_ref()
@@ -7050,6 +7211,7 @@ pub(crate) fn compile_entry_inner(
         outputs,
         uniform_regions: uniform_regions_final,
         handle_regions: handle_regions_final,
+        storage_regions: storage_regions_final,
         arg_slots,
         deriv_presence_base,
         deriv_site_lanes,
@@ -7289,8 +7451,10 @@ fn compile_function<'m>(
             temp_in: None,
             temp_out: None,
             in_ptr: dummy_val,
+            atomic_results: HashMap::new(),
             uniform_base_bytes: 0,
             handle_base_bytes: 0,
+            storage_base_bytes: 0,
             early_exit,
             batch,
             pred_conds: Vec::new(),
@@ -7379,6 +7543,7 @@ fn compile_function<'m>(
         if !is_entry {
             tr.uniform_base_bytes = off as i64 + 8;
             tr.handle_base_bytes = tr.uniform_base_bytes + tr.comp.uniform_total_bytes as i64;
+            tr.storage_base_bytes = tr.handle_base_bytes + (tr.comp.handle_total_slots * 8) as i64;
         }
         for (lh, local) in func.local_variables.iter() {
             let pointee = local_pointee(tr.module, local.ty)?;
@@ -7476,6 +7641,7 @@ fn compile_function<'m>(
             );
             tr.uniform_base_bytes = ((presence_base + sites.len() + 1) * 8) as i64;
             tr.handle_base_bytes = tr.uniform_base_bytes + tr.comp.uniform_total_bytes as i64;
+            tr.storage_base_bytes = tr.handle_base_bytes + (tr.comp.handle_total_slots * 8) as i64;
             tr.deriv_loaded = loaded;
             let mut by_expr: HashMap<usize, usize> = HashMap::new();
             let mut slots = Vec::with_capacity(specs.len());
@@ -7689,7 +7855,7 @@ mod vector_spike_tests {
     }
 
     #[test]
-    fn atomic_storage_still_bails() {
+    fn atomic_storage_compiles() {
         const SRC: &str = r#"
             struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
             @group(0) @binding(0) var<storage, read_write> counter: atomic<u32>;
@@ -7702,7 +7868,7 @@ mod vector_spike_tests {
             }
         "#;
 
-        assert!(compile_fragment(SRC).is_none(), "atomics must still bail");
+        assert!(compile_fragment(SRC).is_some(), "atomic storage should JIT");
     }
 
     #[test]

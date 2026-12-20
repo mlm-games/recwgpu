@@ -1,4 +1,4 @@
-fn render(disable_jit: bool) -> Vec<u8> {
+fn render(disable_jit: bool) -> (Vec<u8>, u32) {
     if disable_jit {
         unsafe { std::env::set_var("RECWGPU_DISABLE_JIT", "1") };
     } else {
@@ -71,9 +71,11 @@ fn render(disable_jit: bool) -> Vec<u8> {
     "#;
     let storage_fs = r#"
         @group(0) @binding(0) var<storage, read_write> data: array<vec4<f32>, 6144>;
+        @group(0) @binding(1) var<storage, read_write> counter: atomic<u32>;
         @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             let i = u32(in.pos.y) * 96u + u32(in.pos.x);
             data[i] = data[i] + vec4<f32>(0.125, 0.25, 0.5, 0.0);
+            atomicAdd(&counter, 1u);
             return data[i] * in.tint;
         }
     "#;
@@ -153,13 +155,34 @@ fn render(disable_jit: bool) -> Vec<u8> {
         mapped_at_creation: false,
     });
     queue.write_buffer(&storage_buf, 0, bytemuck::cast_slice(&storage_values));
+    let counter_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&counter_buf, 0, &[0u8; 4]);
+    let counter_readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &storage_pipe.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: storage_buf.as_entire_binding(),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: storage_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: counter_buf.as_entire_binding(),
+            },
+        ],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder =
@@ -226,6 +249,7 @@ fn render(disable_jit: bool) -> Vec<u8> {
             depth_or_array_layers: 1,
         },
     );
+    encoder.copy_buffer_to_buffer(&counter_buf, 0, &counter_readback, 0, 4);
     queue.submit([encoder.finish()]);
     let slice = readback.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -244,13 +268,34 @@ fn render(disable_jit: bool) -> Vec<u8> {
         out.extend_from_slice(&data[start..start + row_bytes as usize]);
     }
     drop(data);
-    out
+
+    let counter_slice = counter_readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    counter_slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    rx.recv().expect("map").expect("map ok");
+    let counter = {
+        let mapped = counter_slice.get_mapped_range().unwrap();
+        u32::from_ne_bytes(mapped[..4].try_into().unwrap())
+    };
+
+    (out, counter)
 }
 
 #[test]
 fn jit_matches_interpreter() {
-    let interp = render(true);
-    let jitted = render(false);
+    let (interp, interp_counter) = render(true);
+    let (jitted, jit_counter) = render(false);
+    assert!(jit_counter > 0, "the atomic counter never incremented");
+    assert_eq!(
+        jit_counter, interp_counter,
+        "atomic counter differs JIT vs interpreter"
+    );
     let clear = [13u8, 13, 13, 255];
     let non_clear = interp.chunks_exact(4).filter(|p| *p != &clear[..]).count();
     assert!(

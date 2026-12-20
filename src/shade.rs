@@ -485,6 +485,7 @@ fn build_jit_packet(
                 &ctx.frag.uniform_snapshot.1,
             );
             jit.write_handles(packet, &ctx.frag.handle_ptrs);
+            jit.write_storage_pointers(packet, &ctx.frag.storage_ptrs);
         }
     }
 }
