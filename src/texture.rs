@@ -1041,6 +1041,13 @@ pub(crate) fn sample_texture_level(
     let base = lod.floor() as u32;
     let upper = (base + 1).min(view.mip_count().saturating_sub(1));
     let frac = lod - lod.floor();
+    let layer = match view.texture.dimension {
+        wgpu::TextureDimension::D3 => {
+            let (_, _, depth) = view.texture.level_dims(view.base_mip_level);
+            ((uv[2] * depth as f32).floor() as i32).clamp(0, depth.saturating_sub(1) as i32)
+        }
+        _ => layer,
+    };
     let s0 = sample_single_level(view, sampler, base, uv, layer, clamp_to_edge, lod <= 0.0);
     if frac <= 0.0 || sampler.mipmap_filter == wgpu::MipmapFilterMode::Nearest || upper == base {
         return s0;
