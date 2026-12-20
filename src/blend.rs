@@ -18,6 +18,7 @@ pub fn level() -> Level {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum U8Blend {
     SrcOverPremult,
+    SrcOverAlpha,
     Plus,
 }
 
@@ -89,8 +90,33 @@ pub fn plus_span(dst: &mut [u8], src: &[u8]) {
 pub fn blend_span(dst: &mut [u8], src: &[u8], mode: U8Blend) {
     match mode {
         U8Blend::SrcOverPremult => src_over_span(dst, src),
+        U8Blend::SrcOverAlpha => src_alpha_span(dst, src),
         U8Blend::Plus => plus_span(dst, src),
     }
+}
+
+pub fn src_alpha_span(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = u32::from(s[3]);
+        let inv = 255 - a;
+        for i in 0..3 {
+            let v = u32::from(s[i]) * a + u32::from(d[i]) * inv;
+            d[i] = ((v + 127) / 255) as u8;
+        }
+        let v = a * 255 + u32::from(d[3]) * inv;
+        d[3] = ((v + 127) / 255) as u8;
+    }
+}
+
+pub fn src_alpha_over_pixel(dst: &mut [u8; 4], src: &[u8; 4]) {
+    let a = u32::from(src[3]);
+    let inv = 255 - a;
+    for i in 0..3 {
+        let v = u32::from(src[i]) * a + u32::from(dst[i]) * inv;
+        dst[i] = ((v + 127) / 255) as u8;
+    }
+    let v = a * 255 + u32::from(dst[3]) * inv;
+    dst[3] = ((v + 127) / 255) as u8;
 }
 
 pub fn src_over_pixel(dst: &mut [u8; 4], src: &[u8; 4]) {
@@ -112,6 +138,26 @@ mod tests {
             (state >> 24) as u8
         };
         (0..n).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn src_alpha_matches_reference() {
+        for len in [4usize, 64, 132] {
+            let src = pattern(len, 7);
+            let mut dst = pattern(len, 11);
+            let mut reference = dst.clone();
+            for (d, s) in reference.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                let a = s[3] as f32 / 255.0;
+                for i in 0..3 {
+                    d[i] = ((s[i] as f32 * a + d[i] as f32 * (1.0 - a)).round() as u8).min(255);
+                }
+                d[3] = ((a * 255.0 + d[3] as f32 * (1.0 - a)).round() as u8).min(255);
+            }
+            src_alpha_span(&mut dst, &src);
+            for (got, want) in dst.iter().zip(&reference) {
+                assert!(got.abs_diff(*want) <= 1, "{got} vs {want}");
+            }
+        }
     }
 
     #[test]

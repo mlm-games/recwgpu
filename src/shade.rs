@@ -3676,7 +3676,7 @@ fn blend_span_write(
                 && blend.alpha.operation == wgpu::BlendOperation::Add;
             if is_premult || is_plus {
                 let mode = if is_premult {
-                    crate::blend::U8Blend::SrcOverPremult
+                    crate::blend::U8Blend::SrcOverAlpha
                 } else {
                     crate::blend::U8Blend::Plus
                 };
@@ -3856,7 +3856,7 @@ fn blend_affine_span_write(
                 && blend.alpha.operation == wgpu::BlendOperation::Add;
             if is_premult || is_plus {
                 let mode = if is_premult {
-                    crate::blend::U8Blend::SrcOverPremult
+                    crate::blend::U8Blend::SrcOverAlpha
                 } else {
                     crate::blend::U8Blend::Plus
                 };
@@ -4531,7 +4531,7 @@ fn blend_write(
                         let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(base, len) };
                         let mut dst_px: [u8; 4] = data[off..off + 4].try_into().unwrap();
                         if is_premult {
-                            crate::blend::src_over_pixel(&mut dst_px, &src_px);
+                            crate::blend::src_alpha_over_pixel(&mut dst_px, &src_px);
                         } else {
                             for i in 0..4 {
                                 dst_px[i] = dst_px[i].saturating_add(src_px[i]);
@@ -4545,7 +4545,7 @@ fn blend_write(
                 if off + 4 <= data.len() {
                     let mut dst_px: [u8; 4] = data[off..off + 4].try_into().unwrap();
                     if is_premult {
-                        crate::blend::src_over_pixel(&mut dst_px, &src_px);
+                        crate::blend::src_alpha_over_pixel(&mut dst_px, &src_px);
                     } else {
                         for i in 0..4 {
                             dst_px[i] = dst_px[i].saturating_add(src_px[i]);
