@@ -1411,6 +1411,32 @@ impl<'a> Evaluator<'a> {
                 let bv = b?;
                 math_cross(&a, &bv)
             }
+            Asinh => a
+                .iter()
+                .map(|x| {
+                    mmonotone(x, f64::asinh, |lo, hi| {
+                        let closest = if lo <= 0.0 && hi >= 0.0 { 0.0 } else { lo.abs().min(hi.abs()) };
+                        1.0 / (1.0 + closest * closest).sqrt()
+                    })
+                })
+                .collect::<Option<Vec<_>>>(),
+            Acosh => a
+                .iter()
+                .map(|x| {
+                    mmonotone(x, f64::acosh, |lo, _| {
+                        if lo > 1.0 { 1.0 / (lo * lo - 1.0).sqrt() } else { f64::INFINITY }
+                    })
+                })
+                .collect::<Option<Vec<_>>>(),
+            Atanh => a
+                .iter()
+                .map(|x| {
+                    mmonotone(x, f64::atanh, |lo, hi| {
+                        let farthest = lo.abs().max(hi.abs());
+                        if farthest < 1.0 { 1.0 / (1.0 - farthest * farthest) } else { f64::INFINITY }
+                    })
+                })
+                .collect::<Option<Vec<_>>>(),
             Sinh => a
                 .iter()
                 .map(|x| {
