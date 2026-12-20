@@ -376,6 +376,47 @@ fn reflect(i: &[DLane], n: &[DLane]) -> Option<Vec<DLane>> {
     Some(out)
 }
 
+fn matan2(y: &DLane, x: &DLane) -> Option<DLane> {
+    if !y.lo.is_finite() || !y.hi.is_finite() || !x.lo.is_finite() || !x.hi.is_finite() {
+        return None;
+    }
+    let through_origin = x.lo <= 0.0 && x.hi >= 0.0 && y.lo <= 0.0 && y.hi >= 0.0;
+    let across_branch = y.lo < 0.0 && y.hi > 0.0 && x.hi < 0.0;
+    let (lo, hi) = if through_origin || across_branch {
+        (-std::f64::consts::PI, std::f64::consts::PI)
+    } else {
+        let corners = [y.lo.atan2(x.lo), y.lo.atan2(x.hi), y.hi.atan2(x.lo), y.hi.atan2(x.hi)];
+        (
+            corners.iter().cloned().fold(f64::INFINITY, f64::min),
+            corners.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
+    let (lo, hi) = iv(lo, hi);
+    if y.konst && x.konst {
+        return Some(DLane { lo, hi, dx: (0.0, 0.0), dy: (0.0, 0.0), konst: true, kind: y.kind });
+    }
+    let nearest2 = |a: f64, b: f64| if a <= 0.0 && b >= 0.0 { 0.0 } else { a.abs().min(b.abs()).powi(2) };
+    let r2 = nearest2(x.lo, x.hi) + nearest2(y.lo, y.hi);
+    if r2 <= 0.0 {
+        return None;
+    }
+    let d_y = x.lo.abs().max(x.hi.abs()) / r2;
+    let d_x = y.lo.abs().max(y.hi.abs()) / r2;
+    let combine = |dy: (f64, f64), dx: (f64, f64)| {
+        let sy = (dy.0.min(dy.1) * d_y, dy.0.max(dy.1) * d_y);
+        let sx = (dx.0.min(dx.1) * d_x, dx.0.max(dx.1) * d_x);
+        (sy.0 + sx.0, sy.1 + sx.1)
+    };
+    Some(DLane {
+        lo,
+        hi,
+        dx: combine(y.dx, x.dx),
+        dy: combine(y.dy, x.dy),
+        konst: false,
+        kind: y.kind,
+    })
+}
+
 fn mdiscrete(x: &DLane, f: fn(f64) -> f64, same_step: fn(f64, f64) -> bool) -> Option<DLane> {
     if !x.lo.is_finite() || !x.hi.is_finite() || !same_step(x.lo, x.hi) {
         return None;
@@ -1481,6 +1522,17 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Atan2 => {
+                let bv = b?;
+                let n = a.len().max(bv.len());
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let y = if a.len() == 1 { a[0] } else { a[i] };
+                    let x = if bv.len() == 1 { bv[0] } else { bv[i] };
+                    out.push(matan2(&y, &x)?);
+                }
+                Some(out)
+            }
             Ldexp => {
                 let bv = b?;
                 let n = a.len().max(bv.len());
@@ -2050,6 +2102,14 @@ mod monotone_tests {
         })
         .unwrap();
         assert!(t.lo <= (-1.0f64).atan() && t.hi >= 1.0f64.atan(), "{t:?}");
+    }
+
+    #[test]
+    fn atan2_bounds() {
+        let q = matan2(&lane(1.0, 1.0), &lane(1.0, 1.0)).unwrap();
+        assert!(q.lo <= std::f64::consts::FRAC_PI_4 && q.hi >= std::f64::consts::FRAC_PI_4, "{q:?}");
+        let full = matan2(&lane(-1.0, 1.0), &lane(-1.0, 1.0)).unwrap();
+        assert!(full.lo <= -std::f64::consts::PI && full.hi >= std::f64::consts::PI, "{full:?}");
     }
 
     #[test]
