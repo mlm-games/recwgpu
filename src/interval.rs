@@ -172,6 +172,21 @@ fn mdiv(a: &DLane, b: &DLane, kind: Lane, konst: bool) -> Option<DLane> {
     })
 }
 
+fn mdiscrete(x: &DLane, f: fn(f64) -> f64, same_step: fn(f64, f64) -> bool) -> Option<DLane> {
+    if !x.lo.is_finite() || !x.hi.is_finite() || !same_step(x.lo, x.hi) {
+        return None;
+    }
+    let v = f(x.lo);
+    Some(DLane {
+        lo: v,
+        hi: v,
+        dx: (0.0, 0.0),
+        dy: (0.0, 0.0),
+        konst: true,
+        kind: x.kind,
+    })
+}
+
 fn mmonotone(x: &DLane, f: fn(f64) -> f64, slope: fn(f64, f64) -> f64) -> Option<DLane> {
     if !x.lo.is_finite() || !x.hi.is_finite() {
         return None;
@@ -1251,6 +1266,26 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Floor => a
+                .iter()
+                .map(|x| mdiscrete(x, f64::floor, |lo, hi| lo.floor() == hi.floor()))
+                .collect::<Option<Vec<_>>>(),
+            Ceil => a
+                .iter()
+                .map(|x| mdiscrete(x, f64::ceil, |lo, hi| lo.ceil() == hi.ceil()))
+                .collect::<Option<Vec<_>>>(),
+            Round => a
+                .iter()
+                .map(|x| mdiscrete(x, f64::round, |lo, hi| lo.round() == hi.round()))
+                .collect::<Option<Vec<_>>>(),
+            Trunc => a
+                .iter()
+                .map(|x| mdiscrete(x, f64::trunc, |lo, hi| lo.trunc() == hi.trunc()))
+                .collect::<Option<Vec<_>>>(),
+            Fract => a
+                .iter()
+                .map(|x| mdiscrete(x, f64::fract, |lo, hi| lo.floor() == hi.floor()))
+                .collect::<Option<Vec<_>>>(),
             Sqrt => a
                 .iter()
                 .map(|x| {
@@ -1637,6 +1672,15 @@ mod monotone_tests {
 
     fn lane(lo: f64, hi: f64) -> DLane {
         DLane { lo, hi, dx: (0.5, 1.0), dy: (0.0, 0.5), konst: false, kind: Lane::F32 }
+    }
+
+    #[test]
+    fn discrete_math_is_certified_within_one_step() {
+        let inside = mdiscrete(&lane(1.25, 1.75), f64::floor, |lo, hi| lo.floor() == hi.floor()).unwrap();
+        assert_eq!((inside.lo, inside.hi), (1.0, 1.0));
+        assert!(inside.konst);
+        assert!(mdiscrete(&lane(1.75, 2.25), f64::floor, |lo, hi| lo.floor() == hi.floor()).is_none());
+        assert!(mdiscrete(&lane(f64::NAN, 2.0), f64::floor, |lo, hi| lo.floor() == hi.floor()).is_none());
     }
 
     #[test]
