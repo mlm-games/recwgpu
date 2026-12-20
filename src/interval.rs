@@ -1495,7 +1495,18 @@ impl<'a> Evaluator<'a> {
                     if !scale.is_finite() {
                         return None;
                     }
-                    out.push(mmonotone(&x, |v| v * scale, |_, _| scale)?);
+                    let (lo, hi) = iv(x.lo * scale, x.hi * scale);
+                    if !lo.is_finite() || !hi.is_finite() {
+                        return None;
+                    }
+                    out.push(DLane {
+                        lo,
+                        hi,
+                        dx: (x.dx.0 * scale, x.dx.1 * scale),
+                        dy: (x.dy.0 * scale, x.dy.1 * scale),
+                        konst: x.konst,
+                        kind: x.kind,
+                    });
                 }
                 Some(out)
             }
