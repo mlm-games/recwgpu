@@ -1389,6 +1389,10 @@ pub fn image_store(
     value: &Val,
     _shared: &crate::interp::ExecShared,
 ) {
+    image_store_value(img, coord, layer, value);
+}
+
+pub fn image_store_value(img: &Val, coord: &Val, layer: Option<i32>, value: &Val) {
     let view = view_of(img);
     let tex = view.texture.clone();
     let elems = coord.flat_scalars();
