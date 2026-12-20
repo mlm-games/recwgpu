@@ -1974,6 +1974,47 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
         }
     }
 
+    #[allow(clippy::type_complexity)]
+    fn image_write_operands(
+        &mut self,
+        image: Handle<Expression>,
+        coordinate: Handle<Expression>,
+        array_index: Option<Handle<Expression>>,
+        value: Handle<Expression>,
+    ) -> Option<(Value, [Value; 3], Value, [Value; 4], i64, u32)> {
+        let iv = self.eval(self.arena, image)?;
+        let tex_ptr = iv.lanes[0];
+        let cv = self.eval(self.arena, coordinate)?;
+        let vv = self.eval(self.arena, value)?;
+        let kind = match vv.ty.scalar_lane()? {
+            Lane::F32 => 0i64,
+            Lane::S32 => 1,
+            Lane::U32 => 2,
+            _ => return None,
+        };
+        let zero = self.builder.ins().iconst(types::I32, 0);
+        let x = cv.lanes.first().copied().unwrap_or(zero);
+        let y = cv.lanes.get(1).copied().unwrap_or(zero);
+        let z = cv.lanes.get(2).copied().unwrap_or(zero);
+        let layer = match array_index {
+            Some(h) => self.eval(self.arena, h)?.lanes[0],
+            None => zero,
+        };
+        let mut raw = [self.builder.ins().iconst(types::I64, 0); 4];
+        for (i, lane) in vv.ty.lane_kinds().iter().take(4).enumerate() {
+            raw[i] = match lane {
+                Lane::F32 => {
+                    let t = self.builder.ins().bitcast(types::I32, MemFlags::new(), vv.lanes[i]);
+                    self.builder.ins().uextend(types::I64, t)
+                }
+                Lane::S32 => self.builder.ins().sextend(types::I64, vv.lanes[i]),
+                Lane::U32 => self.builder.ins().uextend(types::I64, vv.lanes[i]),
+                _ => return None,
+            };
+        }
+        Some((tex_ptr, [x, y, z], layer, raw, kind, vv.ty.lane_count().min(4) as u32))
+    }
+
     fn ptr_offset(&mut self, base: &JVal, offset_bytes: Value) -> Option<JVal> {
         let inner = match &base.ty {
             JType::Pointer(inner) => (**inner).clone(),
@@ -5730,43 +5771,49 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
                 array_index,
                 value,
             } => {
-                let iv = self.eval(self.arena, *image)?;
-                let tex_ptr = iv.lanes[0];
-                let cv = self.eval(self.arena, *coordinate)?;
-                let vv = self.eval(self.arena, *value)?;
-                let kind = match vv.ty.scalar_lane()? {
-                    Lane::F32 => 0i64,
-                    Lane::S32 => 1,
-                    Lane::U32 => 2,
-                    _ => return None,
-                };
-                let zero = self.builder.ins().iconst(types::I32, 0);
-                let x = cv.lanes.first().copied().unwrap_or(zero);
-                let y = cv.lanes.get(1).copied().unwrap_or(zero);
-                let z = cv.lanes.get(2).copied().unwrap_or(zero);
-                let layer = match array_index {
-                    Some(h) => self.eval(self.arena, *h)?.lanes[0],
-                    None => zero,
-                };
-                let mut raw = [self.builder.ins().iconst(types::I64, 0); 4];
-                for (i, lane) in vv.ty.lane_kinds().iter().take(4).enumerate() {
-                    raw[i] = match lane {
-                        Lane::F32 => {
-                            let t = self.builder.ins().bitcast(types::I32, MemFlags::new(), vv.lanes[i]);
-                            self.builder.ins().uextend(types::I64, t)
-                        }
-                        Lane::S32 => self.builder.ins().sextend(types::I64, vv.lanes[i]),
-                        Lane::U32 => self.builder.ins().uextend(types::I64, vv.lanes[i]),
-                        _ => return None,
-                    };
-                }
+                let (tex_ptr, [x, y, z], layer, raw, kind, count) =
+                    self.image_write_operands(*image, *coordinate, *array_index, *value)?;
                 let id = self.comp.libcalls["recwgpu_image_store"];
                 let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
-                let count = self.builder.ins().iconst(types::I32, vv.ty.lane_count().min(4) as i64);
+                let count = self.builder.ins().iconst(types::I32, i64::from(count));
                 let kind = self.builder.ins().iconst(types::I32, kind);
                 let _ = self.builder.ins().call(
                     f,
                     &[tex_ptr, x, y, z, layer, count, kind, raw[0], raw[1], raw[2], raw[3]],
+                );
+                self.cache.clear();
+                Some(false)
+            }
+            ImageAtomic {
+                image,
+                coordinate,
+                array_index,
+                fun,
+                value,
+            } => {
+                use naga::ir::AtomicFunction as Fun;
+
+                let (tex_ptr, [x, y, z], layer, raw, kind, count) =
+                    self.image_write_operands(*image, *coordinate, *array_index, *value)?;
+                let fun = match fun {
+                    Fun::Add => 0i64,
+                    Fun::Subtract => 1,
+                    Fun::And => 2,
+                    Fun::ExclusiveOr => 3,
+                    Fun::InclusiveOr => 4,
+                    Fun::Min => 5,
+                    Fun::Max => 6,
+                    Fun::Exchange { compare: None } => 7,
+                    Fun::Exchange { compare: Some(_) } => return None,
+                };
+                let id = self.comp.libcalls["recwgpu_image_atomic"];
+                let f = self.jit.declare_func_in_func(id, &mut self.builder.func);
+                let fun = self.builder.ins().iconst(types::I32, fun);
+                let count = self.builder.ins().iconst(types::I32, i64::from(count));
+                let kind = self.builder.ins().iconst(types::I32, kind);
+                let _ = self.builder.ins().call(
+                    f,
+                    &[tex_ptr, x, y, z, layer, fun, count, kind, raw[0], raw[1], raw[2], raw[3]],
                 );
                 self.cache.clear();
                 Some(false)
@@ -6594,7 +6641,7 @@ fn scan_bail(
         for stmt in block.iter() {
             match stmt {
                 ImageStore { .. } if !allow_atomics => return None,
-                ImageAtomic { .. }
+                ImageAtomic { .. } if !allow_atomics => return None,
                 | WorkGroupUniformLoad { .. }
                 | ControlBarrier(_)
                 | MemoryBarrier(_) => return None,
@@ -6967,6 +7014,7 @@ pub(crate) fn compile_entry_inner(
     );
     builder.symbol("recwgpu_tex_load", recwgpu_tex_load_host as *const u8);
     builder.symbol("recwgpu_image_store", recwgpu_image_store_host as *const u8);
+    builder.symbol("recwgpu_image_atomic", recwgpu_image_atomic_host as *const u8);
     builder.symbol("recwgpu_tex_sample", recwgpu_tex_sample_host as *const u8);
     builder.symbol("recwgpu_image_query", recwgpu_image_query_host as *const u8);
     let mut jit = JITModule::new(builder);
@@ -7074,6 +7122,26 @@ pub(crate) fn compile_entry_inner(
         "recwgpu_image_store",
         &[
             types::I64,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+        types::I32,
+    )?;
+    declare_lib(
+        &mut jit,
+        &mut libcalls,
+        "recwgpu_image_atomic",
+        &[
+            types::I64,
+            types::I32,
             types::I32,
             types::I32,
             types::I32,
@@ -7348,6 +7416,61 @@ extern "C" fn recwgpu_image_store_host(
         Val::Vec(comps)
     };
     crate::texture::image_store_value(&Val::Texture(view), &coord, layer, &value);
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn recwgpu_image_atomic_host(
+    tex: *const crate::types::TextureViewInner,
+    x: i32,
+    y: i32,
+    z: i32,
+    layer: i32,
+    fun: i32,
+    count: i32,
+    kind: i32,
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+) -> i32 {
+    use naga::ir::AtomicFunction as Fun;
+
+    let view = arc_clone_raw(tex);
+    let coord = match view.dimension {
+        wgpu::TextureViewDimension::D1 => Val::I32(x),
+        wgpu::TextureViewDimension::D2 => Val::Vec(vec![Val::I32(x), Val::I32(y)]),
+        _ => Val::Vec(vec![Val::I32(x), Val::I32(y), Val::I32(z)]),
+    };
+    let layer = if matches!(view.dimension, wgpu::TextureViewDimension::D3) {
+        None
+    } else {
+        Some(layer)
+    };
+    let fun = match fun {
+        0 => Fun::Add,
+        1 => Fun::Subtract,
+        2 => Fun::And,
+        3 => Fun::ExclusiveOr,
+        4 => Fun::InclusiveOr,
+        5 => Fun::Min,
+        6 => Fun::Max,
+        _ => Fun::Exchange { compare: None },
+    };
+    let raw = [v0, v1, v2, v3];
+    let comps: Vec<Val> = (0..count.max(1) as usize)
+        .map(|i| match kind {
+            0 => Val::F32(f32::from_bits(raw[i] as u32)),
+            1 => Val::I32(raw[i] as i32),
+            _ => Val::U32(raw[i] as u32),
+        })
+        .collect();
+    let value = if comps.len() == 1 {
+        comps[0].clone()
+    } else {
+        Val::Vec(comps)
+    };
+    crate::texture::image_atomic(&Val::Texture(view), &coord, layer, fun, &value);
     0
 }
 
@@ -7978,6 +8101,23 @@ mod vector_spike_tests {
         "#;
 
         assert!(compile_fragment(SRC).is_some(), "image store should JIT");
+    }
+
+    #[test]
+    fn storage_texture_atomic_compiles() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
+            @group(0) @binding(0) var tex: texture_storage_2d<r32uint, atomic>;
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.p = pos; return o;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                textureAtomicAdd(tex, vec2<i32>(i32(in.pos.x), i32(in.pos.y)), 1u);
+                return vec4<f32>(in.p, 0.0, 1.0);
+            }
+        "#;
+
+        assert!(compile_fragment(SRC).is_some(), "image atomic should JIT");
     }
 
     #[test]
