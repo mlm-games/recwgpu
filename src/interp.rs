@@ -2647,7 +2647,7 @@ pub fn unary_op(op: UnaryOperator, v: &Val) -> Val {
     })
 }
 
-fn sub_scalar(a: &Val, b: &Val) -> Val {
+pub(crate) fn sub_scalar(a: &Val, b: &Val) -> Val {
     binary_op(BinaryOperator::Subtract, a, b)
 }
 fn add_scalar(a: &Val, b: &Val) -> Val {

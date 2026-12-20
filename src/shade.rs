@@ -2908,10 +2908,10 @@ fn shape_compute(
         let uvx = shape_pos_at(p, bx);
         let uvy = shape_pos_at(p, by);
         let (lw, lh, _) = view.texture.level_dims(view.base_mip_level);
-        let dudx = uvx[0] * lw as f32;
-        let dvdx = uvx[1] * lh as f32;
-        let dudy = uvy[0] * lw as f32;
-        let dvdy = uvy[1] * lh as f32;
+        let dudx = (uvx[0] - uv[0]) * lw as f32;
+        let dvdx = (uvx[1] - uv[1]) * lh as f32;
+        let dudy = (uvy[0] - uv[0]) * lw as f32;
+        let dvdy = (uvy[1] - uv[1]) * lh as f32;
         let rho_x = (dudx * dudx + dvdx * dvdx).sqrt();
         let rho_y = (dudy * dudy + dvdy * dvdy).sqrt();
         let lod = rho_x.max(rho_y).max(1e-6).log2().max(0.0);

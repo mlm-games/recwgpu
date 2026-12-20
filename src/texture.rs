@@ -1280,11 +1280,12 @@ fn auto_lod(
     let dx = runner.neighbour_value(frame_id, arena, coord_expr, naga::ir::DerivativeAxis::X);
     let dy = runner.neighbour_value(frame_id, arena, coord_expr, naga::ir::DerivativeAxis::Y);
     match (dx, dy) {
-        (Some(dx), Some(dy)) => lod_from_grads(view, &dx, &dy),
-        _ => {
-            let _ = coord;
-            0.0
+        (Some(dx), Some(dy)) => {
+            let dx = crate::interp::map2(&dx, coord, &|x, y| crate::interp::sub_scalar(x, y));
+            let dy = crate::interp::map2(&dy, coord, &|x, y| crate::interp::sub_scalar(x, y));
+            lod_from_grads(view, &dx, &dy)
         }
+        _ => 0.0,
     }
 }
 

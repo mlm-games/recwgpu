@@ -3713,18 +3713,17 @@ impl<'a, 'm> FnTranslator<'a, 'm> {
             .map(|l| (l.x.clone(), l.y.clone()))?;
         let lane = coord.ty.scalar_lane()?;
         let zero_f = self.builder.ins().f32const(0.0);
-        // Match interpreter auto_lod semantics: neighbour *values* are
-        // passed to lod_from_grads as-is (not neighbour-minus-current).
         let grad = |tr: &mut Self, neighs: &[Value], i: usize| -> Value {
             match neighs.get(i) {
                 Some(n) => {
-                    let n = *n;
-                    convert_lane(&mut tr.builder, n, lane, Lane::F32)
+                    let n = convert_lane(&mut tr.builder, *n, lane, Lane::F32);
+                    let c = coord.lanes.get(i).copied().unwrap_or(zero_f);
+                    let c = convert_lane(&mut tr.builder, c, lane, Lane::F32);
+                    tr.builder.ins().fsub(n, c)
                 }
                 _ => zero_f,
             }
         };
-        let _ = coord;
         let dudx = grad(self, &loaded.0, 0);
         let dvdx = grad(self, &loaded.0, 1);
         let dudy = grad(self, &loaded.1, 0);
