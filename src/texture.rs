@@ -1194,9 +1194,10 @@ pub fn image_sample(
     uv[1] = elems.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
     uv[2] = elems.get(2).map(|v| v.as_f32()).unwrap_or(0.0);
     if let Some(off) = offset {
+        let (bw, bh, _) = view.texture.level_dims(view.base_mip_level);
         let oe = off.flat_scalars();
-        uv[0] += oe.get(0).map(|v| v.as_f32()).unwrap_or(0.0);
-        uv[1] += oe.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
+        uv[0] += oe.first().map(|v| v.as_f32()).unwrap_or(0.0) / bw.max(1) as f32;
+        uv[1] += oe.get(1).map(|v| v.as_f32()).unwrap_or(0.0) / bh.max(1) as f32;
     }
     let layer_val = layer.unwrap_or(0);
     let tex = &view.texture;
@@ -1221,11 +1222,11 @@ pub fn image_sample(
         sampler.lod_max_clamp.max(sampler.lod_min_clamp),
     );
     if let Some(gather_comp) = gather {
-        let mip = lod as u32;
+        let mip = (lod as u32).min(view.mip_count().saturating_sub(1));
         let level_idx = (view.base_mip_level + mip) as usize;
         let (lw, lh, _) = tex.level_dims(level_idx.min(tex.levels.len() - 1) as u32);
-        let x = (uv[0] * lw as f32).floor() as i32;
-        let y = (uv[1] * lh as f32).floor() as i32;
+        let x = (uv[0] * lw as f32 - 0.5).floor() as i32;
+        let y = (uv[1] * lh as f32 - 0.5).floor() as i32;
         let comp = match gather_comp {
             SwizzleComponent::X => 0usize,
             SwizzleComponent::Y => 1,
