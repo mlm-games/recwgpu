@@ -1031,7 +1031,7 @@ pub(crate) fn sample_texture_level(
     layer: i32,
     clamp_to_edge: bool,
 ) -> [f32; 4] {
-    let max_level = (view.texture.mip_level_count.saturating_sub(1)) as f32;
+    let max_level = (view.mip_count().saturating_sub(1)) as f32;
     let lod = lod
         .clamp(
             sampler.lod_min_clamp,
@@ -1039,7 +1039,7 @@ pub(crate) fn sample_texture_level(
         )
         .clamp(0.0, max_level);
     let base = lod.floor() as u32;
-    let upper = (base + 1).min(view.texture.mip_level_count.saturating_sub(1));
+    let upper = (base + 1).min(view.mip_count().saturating_sub(1));
     let frac = lod - lod.floor();
     let s0 = sample_single_level(view, sampler, base, uv, layer, clamp_to_edge, lod <= 0.0);
     if frac <= 0.0 || sampler.mipmap_filter == wgpu::MipmapFilterMode::Nearest || upper == base {
@@ -1515,8 +1515,8 @@ pub fn image_query(img: &Val, query: ImageQuery, level: Option<u32>) -> Val {
                 _ => Val::Vec(vec![Val::U32(w), Val::U32(h)]),
             }
         }
-        ImageQuery::NumLevels => Val::U32(tex.mip_level_count),
-        ImageQuery::NumLayers => Val::U32(tex.levels.first().map(|l| l.depth_layers).unwrap_or(1)),
+        ImageQuery::NumLevels => Val::U32(view.mip_count()),
+        ImageQuery::NumLayers => Val::U32(view.layer_count()),
         ImageQuery::NumSamples => Val::U32(tex.sample_count),
     }
 }
