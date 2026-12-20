@@ -279,6 +279,51 @@ fn mlen(a: &[DLane]) -> DLane {
     }
 }
 
+fn mneg(x: &DLane) -> DLane {
+    DLane {
+        lo: -x.hi,
+        hi: -x.lo,
+        dx: (-x.dx.1, -x.dx.0),
+        dy: (-x.dy.1, -x.dy.0),
+        konst: x.konst,
+        kind: x.kind,
+    }
+}
+
+fn face_forward(a: &[DLane], b: &[DLane], c: &[DLane]) -> Option<Vec<DLane>> {
+    let n = a.len().max(b.len()).max(c.len());
+    let at = |v: &[DLane], i: usize| if v.len() == 1 { v[0] } else { v[i] };
+    let (mut dot_lo, mut dot_hi) = (0.0f64, 0.0f64);
+    for i in 0..n {
+        let x = at(c, i);
+        let y = at(b, i);
+        let prods = [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi];
+        dot_lo += prods.iter().cloned().fold(f64::INFINITY, f64::min);
+        dot_hi += prods.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = at(a, i);
+        if dot_hi < 0.0 {
+            out.push(x);
+        } else if dot_lo >= 0.0 {
+            out.push(mneg(&x));
+        } else {
+            let bound = x.lo.abs().max(x.hi.abs());
+            let (dx, dy) = (x.dx.0.abs().max(x.dx.1.abs()), x.dy.0.abs().max(x.dy.1.abs()));
+            out.push(DLane {
+                lo: -bound,
+                hi: bound,
+                dx: (-dx, dx),
+                dy: (-dy, dy),
+                konst: false,
+                kind: x.kind,
+            });
+        }
+    }
+    Some(out)
+}
+
 fn mdiscrete(x: &DLane, f: fn(f64) -> f64, same_step: fn(f64, f64) -> bool) -> Option<DLane> {
     if !x.lo.is_finite() || !x.hi.is_finite() || !same_step(x.lo, x.hi) {
         return None;
@@ -1384,6 +1429,11 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            FaceForward => {
+                let bv = b?;
+                let cv = c?;
+                face_forward(&a, &bv, &cv)
+            }
             Sin => a
                 .iter()
                 .map(|x| mtrig(x, f64::sin, std::f64::consts::FRAC_PI_2))
@@ -1915,6 +1965,18 @@ mod monotone_tests {
         })
         .unwrap();
         assert!(t.lo <= (-1.0f64).atan() && t.hi >= 1.0f64.atan(), "{t:?}");
+    }
+
+    #[test]
+    fn face_forward_follows_the_dot_sign() {
+        let a = [lane(1.0, 2.0)];
+        let b = [lane(1.0, 1.0)];
+        let out = face_forward(&a, &b, &[lane(-1.0, -1.0)]).unwrap();
+        assert_eq!((out[0].lo, out[0].hi), (a[0].lo, a[0].hi));
+        let out = face_forward(&a, &b, &[lane(1.0, 1.0)]).unwrap();
+        assert_eq!((out[0].lo, out[0].hi), (-a[0].hi, -a[0].lo));
+        let out = face_forward(&a, &b, &[lane(-1.0, 1.0)]).unwrap();
+        assert!(out[0].lo <= -2.0 && out[0].hi >= 2.0);
     }
 
     #[test]
