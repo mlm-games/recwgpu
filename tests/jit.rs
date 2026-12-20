@@ -69,6 +69,12 @@ fn render(disable_jit: bool) -> Vec<u8> {
             return vec4<f32>(m * p * (0.8 + 0.2 * s), 1.0);
         }
     "#;
+    let storage_fs = r#"
+        @group(0) @binding(0) var<storage, read> data: array<vec4<f32>, 4>;
+        @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+            return data[1] * in.tint;
+        }
+    "#;
     let make_pipe = |fs_src: &str| {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
@@ -117,6 +123,7 @@ fn render(disable_jit: bool) -> Vec<u8> {
     };
     let sdf_pipe = make_pipe(sdf_fs);
     let loop_pipe = make_pipe(loop_fs);
+    let storage_pipe = make_pipe(storage_fs);
     let quad: [f32; 12] = [
         -0.9, 0.9, 0.2, 0.9, 0.2, -0.9, -0.9, 0.9, 0.2, -0.9, -0.9, -0.9,
     ];
@@ -135,6 +142,24 @@ fn render(disable_jit: bool) -> Vec<u8> {
     };
     let buf1 = mk(&quad);
     let buf2 = mk(&quad2);
+    let storage_values: [f32; 16] = [
+        0.1, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.9, 1.0, 0.2, 0.2, 0.2, 1.0,
+    ];
+    let storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: std::mem::size_of_val(&storage_values) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&storage_buf, 0, bytemuck::cast_slice(&storage_values));
+    let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &storage_pipe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: storage_buf.as_entire_binding(),
+        }],
+    });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -164,6 +189,10 @@ fn render(disable_jit: bool) -> Vec<u8> {
         pass.set_vertex_buffer(0, buf1.slice(..));
         pass.draw(0..6, 0..1);
         pass.set_pipeline(&loop_pipe);
+        pass.set_vertex_buffer(0, buf2.slice(..));
+        pass.draw(0..6, 0..1);
+        pass.set_pipeline(&storage_pipe);
+        pass.set_bind_group(0, &storage_bg, &[]);
         pass.set_vertex_buffer(0, buf2.slice(..));
         pass.draw(0..6, 0..1);
     }

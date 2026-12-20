@@ -535,6 +535,8 @@ pub struct UniformRegion {
     pub slot_offset: usize,
     pub pointee: JType,
     pub pointee_handle: Handle<naga::ir::Type>,
+    /// Address space the region's data lives in, which selects the layout rules.
+    pub space: crate::interp::Space,
 }
 
 pub struct CompiledEntry {
@@ -832,7 +834,7 @@ impl CompiledEntry {
                 crate::interp::Declar::Handle(region.pointee_handle),
                 &backing,
                 0,
-                crate::interp::Space::Uniform,
+                region.space,
             );
             let rel = region.slot_offset - base;
             let n = region.pointee.lane_count();
@@ -6384,10 +6386,7 @@ fn scan_bail(
             | Expression::AtomicResult { .. }
             | Expression::WorkGroupUniformLoadResult { .. } => return None,
             Expression::GlobalVariable(g) => {
-                if !matches!(
-                    module.global_variables[*g].space,
-                    naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle
-                ) {
+                if !jit_global_space(module.global_variables[*g].space) {
                     return None;
                 }
             }
@@ -6519,10 +6518,7 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
                     .map(|jt| lanes_ok(&jt))
                     .unwrap_or(false),
                 Expression::Access { .. } => true,
-                Expression::GlobalVariable(g) => matches!(
-                    module.global_variables[*g].space,
-                    naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle
-                ),
+                Expression::GlobalVariable(g) => jit_global_space(module.global_variables[*g].space),
                 _ => false,
             };
             if !ok {
@@ -6566,6 +6562,19 @@ fn batch_scan_ok(module: &NagaModule, entry_idx: usize) -> bool {
     true
 }
 
+/// Globals whose data can be snapshotted into the JIT packet: uniform
+/// buffers, resources, and read-only storage buffers.
+fn jit_global_space(space: naga::ir::AddressSpace) -> bool {
+    match space {
+        naga::ir::AddressSpace::Uniform | naga::ir::AddressSpace::Handle => true,
+        naga::ir::AddressSpace::Storage { access } => {
+            access.contains(naga::ir::StorageAccess::LOAD)
+                && !access.intersects(naga::ir::StorageAccess::STORE | naga::ir::StorageAccess::ATOMIC)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn compile_entry_inner(
     module: &NagaModule,
     entry_idx: usize,
@@ -6578,16 +6587,20 @@ pub(crate) fn compile_entry_inner(
     if !module.overrides.is_empty() {
         return None;
     }
-    // Uniform globals are snapshotted into the packet at invoke time;
-    // any other global space (storage/handle/private) bails via scan.
+    // Uniform and read-only storage globals are snapshotted into the packet
+    // at invoke time; any other global space bails via scan.
     let mut uniform_regions: Vec<UniformRegion> = Vec::new();
     let mut uniform_by_handle: HashMap<usize, usize> = HashMap::new();
     {
         let mut byte_offset = 0usize;
         for (h, g) in module.global_variables.iter() {
-            if g.space != naga::ir::AddressSpace::Uniform {
-                continue;
-            }
+            let space = match g.space {
+                naga::ir::AddressSpace::Uniform => crate::interp::Space::Uniform,
+                naga::ir::AddressSpace::Storage { .. } if jit_global_space(g.space) => {
+                    crate::interp::Space::Storage
+                }
+                _ => continue,
+            };
             let Some(binding) = &g.binding else { continue };
             let pointee = pointee_jtype(module, g.ty)?;
             let byte_len = ((pointee.packed_size() + 7) / 8) * 8;
@@ -6600,6 +6613,7 @@ pub(crate) fn compile_entry_inner(
                 slot_offset: 0,
                 pointee,
                 pointee_handle: crate::interp::pointee_handle(module, g.ty),
+                space,
             });
             byte_offset += byte_len;
         }
@@ -7587,6 +7601,50 @@ mod vector_spike_tests {
         let mut out = [0.0f32; 4];
         unsafe { f(a.as_ptr(), b.as_ptr(), out.as_mut_ptr()) };
         assert_eq!(out, [10.0, -0.25, -4.25, 3.0]);
+    }
+
+    fn compile_fragment(src: &str) -> Option<std::sync::Arc<crate::jit::CompiledEntry>> {
+        let module = naga::front::wgsl::parse_str(src).expect("parse wgsl");
+        let entry_idx = module
+            .entry_points
+            .iter()
+            .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == "fs_main")
+            .expect("fragment entry");
+        let capture_keys: std::collections::HashSet<(u8, usize, usize)> = std::collections::HashSet::new();
+        crate::jit::compile_entry(&module, entry_idx, &capture_keys)
+    }
+
+    #[test]
+    fn read_only_storage_compiles() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
+            @group(0) @binding(0) var<storage, read> data: array<vec4<f32>, 4>;
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.p = pos; return o;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                return data[1] + vec4<f32>(in.p, 0.0, 0.0);
+            }
+        "#;
+
+        assert!(compile_fragment(SRC).is_some(), "read-only storage should JIT");
+    }
+
+    #[test]
+    fn read_write_storage_still_bails() {
+        const SRC: &str = r#"
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec2<f32> };
+            @group(0) @binding(0) var<storage, read_write> data: array<vec4<f32>, 4>;
+            @vertex fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+                var o: VSOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.p = pos; return o;
+            }
+            @fragment fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+                data[1] = vec4<f32>(in.p, 0.0, 1.0);
+                return data[1];
+            }
+        "#;
+
+        assert!(compile_fragment(SRC).is_none(), "read-write storage must still bail");
     }
 
     #[test]
