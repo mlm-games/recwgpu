@@ -193,7 +193,17 @@ pub fn band_acquire_read(level: &TexLevel) -> Option<(*mut u8, usize)> {
 }
 
 pub fn band_acquire_write(level: &TexLevel, y: u32) -> Option<(*mut u8, usize)> {
-    band_lookup(level, Some(y)).or_else(|| band_lookup(level, None))
+    if let Some(found) = band_lookup(level, Some(y)) {
+        return Some(found);
+    }
+    let fallback = band_lookup(level, None)?;
+    debug_assert!(
+        !BANDS.with(|bands| bands.borrow().iter().any(|b| {
+            b.level == level as *const TexLevel as usize && y >= b.y0 && y < b.y1
+        })),
+        "band write fallback overlaps an owning band"
+    );
+    Some(fallback)
 }
 
 pub fn depth_read(tex: &TextureInner, mip: u32, x: u32, y: u32, layer: u32) -> f32 {
