@@ -172,6 +172,39 @@ fn mdiv(a: &DLane, b: &DLane, kind: Lane, konst: bool) -> Option<DLane> {
     })
 }
 
+fn mmonotone(x: &DLane, f: fn(f64) -> f64, slope: fn(f64, f64) -> f64) -> Option<DLane> {
+    if !x.lo.is_finite() || !x.hi.is_finite() {
+        return None;
+    }
+    let (lo, hi) = (f(x.lo), f(x.hi));
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let (lo, hi) = iv(lo.min(hi), lo.max(hi));
+    if x.konst {
+        return Some(DLane {
+            lo,
+            hi,
+            dx: (0.0, 0.0),
+            dy: (0.0, 0.0),
+            konst: true,
+            kind: x.kind,
+        });
+    }
+    let s = slope(x.lo, x.hi);
+    if !s.is_finite() {
+        return None;
+    }
+    Some(DLane {
+        lo,
+        hi,
+        dx: (x.dx.0 * s, x.dx.1 * s),
+        dy: (x.dy.0 * s, x.dy.1 * s),
+        konst: false,
+        kind: x.kind,
+    })
+}
+
 fn mabs(a: &DLane) -> DLane {
     let (lo, hi) = if a.lo >= 0.0 {
         (a.lo, a.hi)
@@ -1218,6 +1251,32 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(out)
             }
+            Sqrt => a
+                .iter()
+                .map(|x| {
+                    mmonotone(x, f64::sqrt, |lo, _| {
+                        if lo > 0.0 { 0.5 / lo.sqrt() } else { f64::INFINITY }
+                    })
+                })
+                .collect::<Option<Vec<_>>>(),
+            Exp => a
+                .iter()
+                .map(|x| mmonotone(x, f64::exp, |_, hi| hi.exp()))
+                .collect::<Option<Vec<_>>>(),
+            Exp2 => a
+                .iter()
+                .map(|x| mmonotone(x, f64::exp2, |_, hi| std::f64::consts::LN_2 * hi.exp2()))
+                .collect::<Option<Vec<_>>>(),
+            Log => a
+                .iter()
+                .map(|x| mmonotone(x, f64::ln, |lo, _| 1.0 / lo))
+                .collect::<Option<Vec<_>>>(),
+            Log2 => a
+                .iter()
+                .map(|x| {
+                    mmonotone(x, f64::log2, |lo, _| 1.0 / (lo * std::f64::consts::LN_2))
+                })
+                .collect::<Option<Vec<_>>>(),
             Saturate => {
                 let mut out = Vec::with_capacity(a.len());
                 for x in &a {
@@ -1570,4 +1629,29 @@ pub fn interval_scan_ok(module: &naga::Module, entry_idx: usize) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod monotone_tests {
+    use super::*;
+
+    fn lane(lo: f64, hi: f64) -> DLane {
+        DLane { lo, hi, dx: (0.5, 1.0), dy: (0.0, 0.5), konst: false, kind: Lane::F32 }
+    }
+
+    #[test]
+    fn monotone_math_bounds() {
+        let r = mmonotone(&lane(4.0, 9.0), f64::sqrt, |lo, _| 0.5 / lo.sqrt()).unwrap();
+        assert!(r.lo <= 2.0 && r.hi >= 3.0, "{r:?}");
+        assert_eq!(r.dx, (0.5 / 4.0, 1.0 / 4.0));
+
+        assert!(mmonotone(&lane(-1.0, 9.0), f64::sqrt, |_, _| 1.0).is_none());
+        assert!(mmonotone(&lane(0.0, 9.0), f64::sqrt, |lo, _| 0.5 / lo.sqrt()).is_none());
+
+        let e = mmonotone(&lane(0.0, 1.0), f64::exp2, |_, hi| std::f64::consts::LN_2 * hi.exp2()).unwrap();
+        assert!(e.lo <= 1.0 && e.hi >= 2.0, "{e:?}");
+
+        let l = mmonotone(&lane(1.0, 8.0), f64::log2, |lo, _| 1.0 / (lo * std::f64::consts::LN_2)).unwrap();
+        assert!(l.lo <= 0.0 && l.hi >= 3.0, "{l:?}");
+    }
 }
