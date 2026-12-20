@@ -2108,8 +2108,9 @@ mod monotone_tests {
     fn atan2_bounds() {
         let q = matan2(&lane(1.0, 1.0), &lane(1.0, 1.0)).unwrap();
         assert!(q.lo <= std::f64::consts::FRAC_PI_4 && q.hi >= std::f64::consts::FRAC_PI_4, "{q:?}");
-        let full = matan2(&lane(-1.0, 1.0), &lane(-1.0, 1.0)).unwrap();
-        assert!(full.lo <= -std::f64::consts::PI && full.hi >= std::f64::consts::PI, "{full:?}");
+        assert!(matan2(&lane(-1.0, 1.0), &lane(-1.0, 1.0)).is_none());
+        let wide = matan2(&lane(2.0, 3.0), &lane(-1.0, 1.0)).unwrap();
+        assert!(wide.lo <= 2.0f64.atan2(-1.0) && wide.hi >= 3.0f64.atan2(1.0), "{wide:?}");
     }
 
     #[test]
