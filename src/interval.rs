@@ -1367,6 +1367,23 @@ impl<'a> Evaluator<'a> {
                 let bv = b?;
                 math_cross(&a, &bv)
             }
+            Atan => a
+                .iter()
+                .map(|x| {
+                    mmonotone(x, f64::atan, |lo, hi| {
+                        let closest = if lo <= 0.0 && hi >= 0.0 { 0.0 } else { lo.abs().min(hi.abs()) };
+                        1.0 / (1.0 + closest * closest)
+                    })
+                })
+                .collect::<Option<Vec<_>>>(),
+            Radians => a
+                .iter()
+                .map(|x| mmonotone(x, f64::to_radians, |_, _| std::f64::consts::PI / 180.0))
+                .collect::<Option<Vec<_>>>(),
+            Degrees => a
+                .iter()
+                .map(|x| mmonotone(x, f64::to_degrees, |_, _| 180.0 / std::f64::consts::PI))
+                .collect::<Option<Vec<_>>>(),
             Floor => a
                 .iter()
                 .map(|x| mdiscrete(x, f64::floor, |lo, hi| lo.floor() == hi.floor()))
@@ -1816,6 +1833,13 @@ mod monotone_tests {
         assert!(p.lo <= 0.0 && p.hi >= 9.0, "{p:?}");
 
         assert!(mpow_int(&lane(-2.0, 3.0), 0.5).is_none());
+
+        let t = mmonotone(&lane(-1.0, 1.0), f64::atan, |lo, hi| {
+            let closest = if lo <= 0.0 && hi >= 0.0 { 0.0 } else { lo.abs().min(hi.abs()) };
+            1.0 / (1.0 + closest * closest)
+        })
+        .unwrap();
+        assert!(t.lo <= (-1.0f64).atan() && t.hi >= 1.0f64.atan(), "{t:?}");
     }
 
     #[test]
