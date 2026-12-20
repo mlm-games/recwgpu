@@ -1536,16 +1536,48 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
     let expanded = expand_draws(&pass);
     let mut collected: Vec<CollectedPrim> = Vec::new();
     let mut draw_ordinal: u32 = 0;
-    for (snap, draw) in &expanded {
-        let concrete_draws = expand_indirect(state, snap, draw);
-        for cd in &concrete_draws {
-            for (ordinal, qs, idx) in &pass.timestamps {
-                if *ordinal == draw_ordinal {
-                    write_query_value(qs, *idx, state.elapsed_us());
+    let collect_one = |state: &Arc<DeviceState>, snap: &DrawSnapshot, draw: &Draw, out: &mut Vec<CollectedPrim>| {
+        for cd in expand_indirect(state, snap, draw) {
+            collect_draw(state, snap, &cd, full_dims, 0, out);
+        }
+    };
+    match state.pool.as_ref() {
+        Some(pool) if expanded.len() >= 8 => {
+            use rayon::prelude::*;
+            let chunks: Vec<Vec<CollectedPrim>> = pool.install(|| {
+                expanded
+                    .par_iter()
+                    .map(|(snap, draw)| {
+                        let mut out = Vec::new();
+                        collect_one(state, snap, draw, &mut out);
+                        out
+                    })
+                    .collect()
+            });
+            for chunk in chunks {
+                for prim in chunk {
+                    for (ordinal, qs, idx) in &pass.timestamps {
+                        if *ordinal == draw_ordinal {
+                            write_query_value(qs, *idx, state.elapsed_us());
+                        }
+                    }
+                    collected.push(CollectedPrim { draw_ordinal, ..prim });
+                    draw_ordinal += 1;
                 }
             }
-            collect_draw(state, snap, cd, full_dims, draw_ordinal, &mut collected);
-            draw_ordinal += 1;
+        }
+        _ => {
+            for (snap, draw) in &expanded {
+                for cd in expand_indirect(state, snap, draw) {
+                    for (ordinal, qs, idx) in &pass.timestamps {
+                        if *ordinal == draw_ordinal {
+                            write_query_value(qs, *idx, state.elapsed_us());
+                        }
+                    }
+                    collect_draw(state, snap, &cd, full_dims, draw_ordinal, &mut collected);
+                    draw_ordinal += 1;
+                }
+            }
         }
     }
     for (ordinal, qs, idx) in &pass.timestamps {
@@ -1590,6 +1622,7 @@ fn execute_render_pass(state: &Arc<DeviceState>, pass: RenderPassState) {
         depth_target.as_ref(),
         &occ_ranges,
     );
+
     if let Some((qs, idx)) = &pass.desc.timestamp_end {
         write_query_value(qs, *idx, state.elapsed_us());
     }
