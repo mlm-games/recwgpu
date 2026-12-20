@@ -1760,6 +1760,9 @@ pub(crate) fn kernel_row_ok(
     let Some(frag) = &ctx.pipeline.fragment else {
         return false;
     };
+    // The row kernel writes a single color target, so multi-target draws must
+    // take the per-pixel path.
+    let mut written = 0usize;
     for (i, target) in targets.iter().enumerate() {
         let Some(target) = target else { continue };
         let Some(ts) = frag.targets.get(i).and_then(|s| s.as_ref()) else {
@@ -1794,8 +1797,9 @@ pub(crate) fn kernel_row_ok(
                 return false;
             }
         }
+        written += 1;
     }
-    true
+    written <= 1
 }
 
 fn stencil_op_result(op: wgpu::StencilOperation, stored: u32, reference: u32) -> u32 {
